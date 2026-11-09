@@ -66,7 +66,7 @@ class World:
             thread=self.store._thread(tx,self.owner,row['thread_id'])
         return self.commands.receipt(self.owner,cid,account_uid=thread['account_uid'],peer_uid=thread['peer_uid'],
             content_hash=row['content_hash'],status=status,evidence='synthetic-'+status,
-            native_id=native_id,occurred_at=stamp)
+            native_id=native_id,occurred_at=self.clock() if stamp is None else stamp)
 @pytest.fixture
 def world(tmp_path):
     return World(tmp_path/'v22.sqlite')

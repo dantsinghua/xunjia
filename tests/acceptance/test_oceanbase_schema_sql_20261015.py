@@ -12,7 +12,7 @@ def test_readable_sql_is_generated_from_current_authoritative_schema():
     assert SQL_FILE.read_text(encoding="utf-8") == render()
 
 
-def test_sql_has_sixteen_v22_tables_and_fourteen_secondary_indexes():
+def test_sql_has_sixteen_v22_tables_and_fifteen_secondary_indexes():
     content = SQL_FILE.read_text(encoding="utf-8")
     executable = "\n".join(line for line in content.splitlines()
                            if line.strip() and not line.lstrip().startswith("--"))
@@ -25,7 +25,9 @@ def test_sql_has_sixteen_v22_tables_and_fourteen_secondary_indexes():
                "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" in entry
                for entry in entries)
     secondary = re.findall(r"\bKEY (idx_\w+)\s*\(", executable)
-    assert len(secondary) == len(set(secondary)) == 14
+    assert len(secondary) == len(set(secondary)) == 15
+    assert secondary.count('idx_xj2_thread_physical') == 1
+    assert 'KEY idx_xj2_thread_physical (account_uid,peer_uid)' in executable
 
 
 def test_sql_is_not_privileged_and_contains_no_password_or_customer_data():

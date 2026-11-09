@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 interface SourceState {
-  account?: string; password_set?: boolean; sid_set?: boolean; cookie_set?: boolean; device_id_set?: boolean
+  account?: string; revision?: string; password_set?: boolean; sid_set?: boolean; cookie_set?: boolean; device_id_set?: boolean
   configured?: boolean; reader_configured?: boolean
   collector_state?: string; collector_active?: boolean; note?: string; code?: string
   stats?: { quotes_received?:number; quotes_written?:number; trades_written?:number; decode_errors?:number; last_quote_at?:number|null }
@@ -14,45 +14,73 @@ const state=ref<SourceState|null>(null)
 const form=reactive({account:'',password:''})
 const busy=ref(false),loading=ref(false),error=ref(''),notice=ref('')
 const tested=ref<Probe|null>(null)
-let timer:number|undefined,disposed=false,loaded=false
-const labels:Record<string,string>={stopped:'已停止',starting:'正在启动',connecting:'正在连接',streaming:'已连接',retrying:'断线重试中',auth_failed:'认证失效',error:'启动失败'}
+let timer:number|undefined,disposed=false,version=0,readId=0,actionId=0
+let pendingKind='',actionController:AbortController|undefined
+const requests=new Set<AbortController>()
+const labels:Record<string,string>={waiting_upgrade:'等待升级完成',stopped:'已停止',starting:'正在启动',connecting:'正在连接',subscribing:'订阅待确认',subscribed:'订阅已确认，等待行情',streaming:'已收到行情',retrying:'断线重试中',auth_failed:'认证失效',error:'采集失败'}
 function clearSecrets(){form.password=''}
 function when(value?:number|null){return value?new Date(value*1000).toLocaleString():'尚未收到'}
-async function refresh(quiet=false){
-  if(loading.value || busy.value)return
-  loading.value=true
+async function bounded<T>(call:(signal:AbortSignal)=>Promise<T>,controller=new AbortController()):Promise<T>{
+  requests.add(controller)
+  let deadline:ReturnType<typeof setTimeout>|undefined
+  let aborted:()=>void=()=>{}
   try{
-    const response=await api.quoteSource() as unknown as {ok:boolean;data:SourceState;hint?:string}
+    return await Promise.race([call(controller.signal),new Promise<never>((_,reject)=>{
+      aborted=()=>reject(Error('行情请求已取消，请刷新状态后重试'))
+      controller.signal.addEventListener('abort',aborted,{once:true})
+      deadline=setTimeout(()=>{reject(Error('行情请求超时，请刷新状态后重试'));controller.abort()},55000)
+    })])
+  }finally{if(deadline!==undefined)clearTimeout(deadline);controller.signal.removeEventListener('abort',aborted);requests.delete(controller)}
+}
+function cancelTest(){
+  if(pendingKind==='test'){++actionId;actionController?.abort();pendingKind='';busy.value=false}
+}
+watch(()=>[form.account,form.password],()=>{tested.value=null;cancelTest()},{flush:'sync'})
+async function refresh(quiet=false){
+  if(loading.value || disposed)return
+  loading.value=true
+  const current=++readId,epoch=version
+  try{
+    const response=await bounded(signal=>api.quoteSource(signal)) as unknown as {ok:boolean;data:SourceState;hint?:string}
+    if(disposed || current!==readId || epoch!==version)return
     if(!response.ok || !response.data || Array.isArray(response.data))throw Error(response.hint||'行情配置读取失败')
-    if(disposed)return
+    const changed=state.value && (state.value.revision!==response.data.revision || state.value.account!==response.data.account)
+    if(!state.value || changed){
+      if(changed){++version;cancelTest();tested.value=null;notice.value='共享行情配置已更新，请核对账号后重试。'}
+      clearSecrets();form.account=response.data.account||''
+    }
     state.value=response.data
-    if(!loaded){form.account=response.data.account||'';loaded=true}
     if(!quiet)error.value=''
-  }catch(e){if(!disposed)error.value=e instanceof Error?e.message:'行情配置读取失败'}
-  finally{loading.value=false}
+  }catch(e){if(!disposed && current===readId && epoch===version)error.value=e instanceof Error?e.message:'行情配置读取失败'}
+  finally{if(current===readId)loading.value=false}
 }
 async function act(kind:'save'|'test'|'start'|'stop'){
-  if(busy.value || !state.value)return
-  busy.value=true;error.value='';notice.value=''
+  if(busy.value || !state.value || disposed)return
+  const current=++actionId
+  ++version
+  const controller=new AbortController();actionController=controller;pendingKind=kind
+  busy.value=true;error.value='';notice.value='';tested.value=null
+  const body={...form,expected_revision:state.value.revision||''}
   try{
-    const body={...form}
     if(kind==='test'){
-      const response=await api.testQuoteSource(body) as {ok:boolean;data?:Probe;hint?:string}
+      const response=await bounded(signal=>api.testQuoteSource(body,signal),controller) as {ok:boolean;data?:Probe;hint?:string}
+      if(disposed || current!==actionId)return
       if(!response.ok || !response.data)throw Error(response.hint||'连接测试没有返回结果')
       tested.value=response.data
       notice.value='测试不会保存新凭据，也不会启动常驻采集。'
     }else{
-      const response=await (kind==='save'?api.saveQuoteSource(body):kind==='start'?api.startQuoteSource():api.stopQuoteSource()) as {ok:boolean;data?:SourceState;hint?:string}
+      const response=await bounded(signal=>kind==='save'?api.saveQuoteSource(body,signal):kind==='start'?api.startQuoteSource(body.expected_revision,signal):api.stopQuoteSource(signal),controller) as {ok:boolean;data?:SourceState;hint?:string}
+      if(disposed || current!==actionId)return
       if(!response.ok || !response.data)throw Error(response.hint||'行情操作未完成')
-      state.value=response.data
-      if(kind==='save'){clearSecrets();tested.value=null;notice.value='行情配置已保存。请测试连接后启动采集；保存本身不会启动。'}
-      else notice.value=kind==='start'?'启动请求已接受，请查看连接状态及真实入库计数。':'采集已停止，历史报价和账号数据保持不变。'
+      ++version;state.value=response.data
+      if(kind==='save'){clearSecrets();form.account=response.data.account||'';notice.value='行情配置已保存。请测试连接后启动采集；保存本身不会启动。'}
+      else notice.value=kind==='start'?'启动请求已接受，请查看订阅状态及真实入库计数。':'采集已停止，历史报价和账号数据保持不变。'
     }
-  }catch(e){error.value=e instanceof Error?e.message:'行情操作失败'}
-  finally{busy.value=false}
+  }catch(e){if(!disposed && current===actionId)error.value=e instanceof Error?e.message:'行情操作失败'}
+  finally{if(current===actionId){busy.value=false;pendingKind='';actionController=undefined}}
 }
 onMounted(()=>{void refresh();timer=window.setInterval(()=>void refresh(true),3000)})
-onBeforeUnmount(()=>{disposed=true;if(timer)clearInterval(timer);clearSecrets()})
+onBeforeUnmount(()=>{disposed=true;++actionId;++readId;if(timer)clearInterval(timer);for(const request of requests)request.abort();clearSecrets()})
 </script>
 <template>
   <section class="quote-source" aria-labelledby="inno-title" data-testid="inno-config">
@@ -79,7 +107,7 @@ onBeforeUnmount(()=>{disposed=true;if(timer)clearInterval(timer);clearSecrets()}
           <button class="btn-ghost" type="button" :disabled="busy" @click="act('test')" data-testid="inno-test">测试连接</button>
           <button class="btn-primary" type="button" :disabled="busy || !!state.collector_active || !state.configured || !state.reader_configured" @click="act('start')" data-testid="inno-start">启动采集</button>
           <button class="btn-ghost" type="button" :disabled="busy || !state.collector_active" @click="act('stop')" data-testid="inno-stop">停止采集</button>
-          <button class="btn-ghost" type="button" :disabled="busy || loading" @click="refresh()">刷新行情状态</button>
+          <button class="btn-ghost" type="button" :disabled="loading" @click="refresh()">刷新行情状态</button>
         </div>
       </form>
       <div v-if="tested" class="probe" :class="{error:!tested.ok}" data-testid="inno-test-result" role="status">

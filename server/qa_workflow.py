@@ -181,6 +181,17 @@ class QAWorkflow:
                     nonce TEXT PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL,
                     used INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0,
                     receipt TEXT NOT NULL DEFAULT '', facts TEXT NOT NULL DEFAULT '{}')''')
+                db.execute('''CREATE TABLE IF NOT EXISTS qa_run_archive(
+                    nonce TEXT PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL,
+                    used INTEGER NOT NULL, closed INTEGER NOT NULL,
+                    receipt TEXT NOT NULL, facts TEXT NOT NULL)''')
+                db.execute('CREATE INDEX IF NOT EXISTS qa_run_expiry ON qa_run(expires,nonce)')
+                for table in ('qa_run', 'qa_run_archive'):
+                    db.execute(f'CREATE INDEX IF NOT EXISTS {table}_owner_expiry ON {table}(owner,expires,nonce)')
+                db.execute('''CREATE TABLE IF NOT EXISTS qa_restore_cursor(
+                    owner TEXT NOT NULL, destination TEXT NOT NULL, source_table TEXT NOT NULL,
+                    expires REAL NOT NULL, nonce TEXT NOT NULL,
+                    PRIMARY KEY(owner,destination,source_table))''')
                 yield db
         finally:db.close()
 
@@ -194,7 +205,19 @@ class QAWorkflow:
         payload = base64.urlsafe_b64encode(json.dumps({'nonce': nonce, 'exp': expires,
             'owner': hashlib.sha256(owner.encode()).hexdigest()}, separators=(',', ':')).encode()).decode().rstrip('=')
         with self._db() as db:
-            db.execute('DELETE FROM qa_run WHERE expires<?', (self.clock(),))
+            db.execute('BEGIN IMMEDIATE')
+            # Move the complete raw row atomically before retiring its expired
+            # authority. A missing receipt does not imply missing query facts.
+            rows = db.execute('SELECT * FROM qa_run WHERE expires<? ORDER BY expires,nonce LIMIT 100',
+                              (self.clock(),)).fetchall()
+            for row in rows:
+                if row['receipt'] or row['facts'] not in ('', '{}'):
+                    prior = db.execute('SELECT * FROM qa_run_archive WHERE nonce=?',(row['nonce'],)).fetchone()
+                    if prior is not None and dict(prior) != dict(row):
+                        raise WorkflowError('QA_ARCHIVE_CONFLICT')
+                    if prior is None:
+                        db.execute('INSERT INTO qa_run_archive(nonce,owner,expires,used,closed,receipt,facts) VALUES(?,?,?,?,?,?,?)',tuple(row))
+                db.execute('DELETE FROM qa_run WHERE nonce=?',(row['nonce'],))
             db.execute('INSERT INTO qa_run(nonce,owner,expires) VALUES(?,?,?)', (nonce, owner, expires))
         return nonce, payload + '.' + self._sign(payload, config['capability_secret'])
 

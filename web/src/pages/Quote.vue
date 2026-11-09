@@ -62,6 +62,7 @@ const channelNote = ref('')
 const beforeUni = ref<number | string>(0)
 const qtColumns = ref<QtColumn[]>([])
 const privateCombined = ref(false)
+let quoteConfigRevision: string | undefined
 const sourceNotice = ref('')
 const bpAdj = ref(2)
 const strategyOpen = ref(false)
@@ -74,11 +75,16 @@ const PAGE = 50
 const total = ref(0)
 const hasMore = ref(true)
 const loading = ref(false)
-const liveCount = ref(0) // 本次会话 WS 灌进来的条数
 const feedHint = ref('正在读取公共行情…')
+const latestAvailable = ref(false)
+let lastMarketSuccess = 0
+let pageController: AbortController | undefined
+let headController: AbortController | undefined
+let businessController: AbortController | undefined
+let strategyController: AbortController | undefined
+let strategyGeneration = 0
 let nextBefore = 0       // keyset 游标:下一页取 seq < nextBefore 的
 const scroller = ref<HTMLElement | null>(null)
-let stopStream: (() => void) | null = null
 
 const pageIndex = ref(0)
 const pageCursors: { before:number; uni:number | string }[] = [{ before:0, uni:0 }]
@@ -88,16 +94,32 @@ async function readPage(index: number, cursor = pageCursors[index], resetScroll 
   if (!cursor || feedStopped) return false
   const request = ++generation
   const key = scopeKey()
+  pageController?.abort()
+  headController?.abort()
+  headController = undefined
+  const controller = new AbortController()
+  pageController = controller
   loading.value = true
   try {
-    const r = pageFrames.get(index) || await quoteBonds(cursor.before, cursor.uni)
+    const cached = pageFrames.get(index)
+    let r = cached || await quoteBonds(cursor.before, cursor.uni, controller.signal)
     if (request !== generation || key !== scopeKey() || feedStopped) return false
     if (!r.ok) { feedHint.value = r.hint || '行情读取失败，保留上次成功内容'; return false }
+    if (!r.privateCombined) {
+      const live = new Map(bonds.value.map(row => [identity(row), row]))
+      r = { ...r, data:r.data.map(row => {
+        const current = live.get(identity(row))
+        return current ? mergeRestRow(current, row) : row
+      }) }
+    }
     if (feedTimer) { clearTimeout(feedTimer); feedTimer = null }
     pageFrames.set(index, r)
     pageIndex.value = index
     pageCursors[index] = cursor
+    const previousHint = feedHint.value
     takePage(r, 'replace')
+    if (cached && previousHint.startsWith('行情已过期：')) feedHint.value = previousHint
+    if (!cached) lastMarketSuccess = Date.now()
     if (resetScroll && scroller.value) { scroller.value.scrollTop = 0; syncViewport() }
     return true
   } finally { if (request === generation) loading.value = false }
@@ -146,8 +168,7 @@ function onScroll() {
  * 后台标签不 pull,消息压根不进主线程。
  *
  * 关键设计:**更新在原位闪烁,不重排**。
- * 同一只券的新报价是「同 key 新版本」,原地改字段即可;只有从没见过的券才进列表头部。
- * 这样滚动锚定问题对"更新"彻底消失 —— 而更新占了几十万条里的绝大多数。 */
+ * 同一只券原位更新；未见身份提示刷新最新，不向历史分页插行。 */
 let quote: ReturnType<typeof createQuoteClient> | null = null
 let unsub: (() => void) | null = null
 const idx = new Map<string, number>()            // bondUniCode -> bonds 数组下标
@@ -227,7 +248,10 @@ function onBatch(b: Map<string, QuoteDelta[]>) {
   if (!isAggregate()) return
   // Public worker deltas are not an owner-scoped combined best. Refresh the
   // server projection instead of overwriting a winning private QT side.
-  if (privateCombined.value) { scheduleHeadSync(); return }
+  if (privateCombined.value || activeChip['清算']) {
+    if ([...b.values()].some(deltas => deltas.some(d => !idx.has(d.u)))) latestAvailable.value = true
+    scheduleHeadSync(); return
+  }
   const t0 = performance.now()
   let n = 0
   let unseen = 0
@@ -251,7 +275,8 @@ function onBatch(b: Map<string, QuoteDelta[]>) {
       mutated = true
     }
   }
-  if (mutated) bonds.value = arr
+  if (mutated) { bonds.value = arr; cacheCurrentRows() }
+  if (unseen) latestAvailable.value = true
   if (unseen || mutated) scheduleHeadSync()
 
   const s = quote?.stats()
@@ -274,30 +299,90 @@ function scheduleHeadSync() {
   headTimer = setTimeout(() => { headTimer = null; void headSync() }, HEAD_SYNC_MS)
 }
 async function headSync() {
-  if (headBusy || loading.value || feedStopped || !bonds.value.length) return
-  headBusy = true
+  if (headController || loading.value || feedStopped) return
+  const controller = new AbortController()
+  headController = controller
   const request = generation, index = pageIndex.value, key = scopeKey()
   const current = bonds.value.slice()
+  const valid = () => !controller.signal.aborted && request === generation && index === pageIndex.value && key === scopeKey() && !feedStopped
   try {
+    // Only an empty first page can acquire members automatically. Existing and
+    // historical pages keep their cursor; only an explicit action returns to latest.
+    if (!current.length && index === 0 && nextBefore === 0) {
+      const response = await quoteBonds(0, 0, controller.signal)
+      if (!valid()) return
+      if (response.ok) {
+        pageFrames.set(0, response)
+        takePage(response, 'replace')
+        lastMarketSuccess = Date.now()
+        latestAvailable.value = false
+      } else marketFailure(response.hint)
+      await refreshBusiness()
+      return
+    }
+    if (!current.length) { latestAvailable.value = true; await refreshBusiness(); return }
     const selected: Selection = chanTab.value === 1
       ? { rowIds: current.map(row => row.rowId || '').filter(Boolean), filter: filterSpec() }
       : { windcodes: [...new Set(current.map(row => row.code))], filter: filterSpec() }
-    const response = await api.resolveBonds(selected)
-    if (request !== generation || index !== pageIndex.value || key !== scopeKey() || feedStopped) return
+    const response = await api.resolveBonds(selected, controller.signal)
+    if (!valid()) return
     if (response.ok) {
-      const identity = (row: BondRow) => chanTab.value === 1 ? row.rowId || row.code : row.code
+      const modeChanged = typeof response.privateCombined === 'boolean' &&
+        (privateCombined.value !== response.privateCombined ||
+          (quoteConfigRevision !== undefined && response.quoteConfigRevision !== undefined && quoteConfigRevision !== response.quoteConfigRevision))
+      if (typeof response.privateCombined === 'boolean') {
+        privateCombined.value = response.privateCombined
+        quoteConfigRevision = response.quoteConfigRevision
+      }
       const updated = new Map(response.data.map(row => [identity(row), row]))
-      // Update existing identities in place. The next-page boundary belongs to
-      // the page snapshot, not the moving latest quote versions.
-      bonds.value = freezeRows(current.filter(row => updated.has(identity(row))).map(row => updated.get(identity(row))!))
-      const frame = pageFrames.get(index)
-      if (frame) pageFrames.set(index, { ...frame, data: [...bonds.value] })
+      const started = new Map(current.map(row => [identity(row), row]))
+      bonds.value = freezeRows(bonds.value.flatMap(row => {
+        const incoming = updated.get(identity(row))
+        // A completed private-only projection clears expired public fields only
+        // when no WS update replaced this row while the REST request was in flight.
+        const publicCleared = incoming?.flowId === -1 && row === started.get(identity(row))
+        if (incoming) return [modeChanged || publicCleared ? incoming : mergeRestRow(row, incoming)]
+        // A filtered-out REST result cannot remove a row changed by WS while
+        // the request was in flight. The next bounded refresh settles membership.
+        return row !== started.get(identity(row)) ? [row] : []
+      }))
+      cacheCurrentRows()
       reindex()
-    }
+      lastMarketSuccess = Date.now()
+      feedHint.value = bonds.value.length ? '' : '当前页已无符合条件的报价，可刷新最新'
+    } else marketFailure(response.hint)
     await refreshBusiness()
-  } finally { headBusy = false }
+  } catch (e) { if (valid()) marketFailure(e instanceof Error ? e.message : '') }
+  finally { if (headController === controller) headController = undefined }
 }
-let headBusy = false
+function identity(row: BondRow) { return chanTab.value === 1 ? row.rowId || row.code : row.code }
+function cacheCurrentRows() {
+  const frame = pageFrames.get(pageIndex.value)
+  if (frame) pageFrames.set(pageIndex.value, { ...frame, privateCombined:privateCombined.value, quoteConfigRevision, data:[...bonds.value] })
+}
+function mergeRestRow(current: BondRow, incoming: BondRow): BondRow {
+  if (privateCombined.value || !isAggregate() || (current.flowId ?? 0) <= (incoming.flowId ?? 0)) return incoming
+  // Public flowId says nothing about the owner's projection. Always take the
+  // completed REST projection, while retaining newer public market/master data.
+  return { ...current, status:incoming.status, ib:incoming.ib, io:incoming.io,
+    ibv:incoming.ibv, iov:incoming.iov, buyMgr:incoming.buyMgr, sellMgr:incoming.sellMgr,
+    hasActiveIntent:incoming.hasActiveIntent, intentConflicts:incoming.intentConflicts }
+}
+function marketFailure(hint?: string) {
+  const last = lastMarketSuccess ? `；最近成功读取 ${new Date(lastMarketSuccess).toLocaleTimeString('zh-CN', {hour12:false})}` : ''
+  feedHint.value = `行情已过期：${hint || '刷新失败，保留上次成功内容'}${last}`
+}
+async function refreshLatest() {
+  const previous = pageFrames.get(0), request = generation + 1
+  pageFrames.delete(0)
+  clearSel()
+  if (await loadFirst()) {
+    const latest = pageFrames.get(0)!
+    pageFrames.clear(); pageFrames.set(0, latest)
+    pageCursors.splice(0, pageCursors.length, {before:0,uni:0})
+    latestAvailable.value = false
+  } else if (request === generation && previous) pageFrames.set(0, previous)
+}
 let marketTimer: ReturnType<typeof setInterval> | null = null
 
 let feedTimer: ReturnType<typeof setTimeout> | null = null
@@ -316,9 +401,7 @@ function scheduleFeedRetry() {
 onMounted(async () => {
   if (!(await loadFirst())) scheduleFeedRetry()
   api.brokers().then(res => { if (res.ok) brokerList.value = res.data || [] }).catch(() => {})
-  const sr = await api.getStrategy()
-  if (sr.ok) strategy.value = sr.data
-  else message.error(sr.hint || '策略读取失败')
+  await refreshStrategy()
   await refreshBusiness()
   if (feedStopped) return
   marketTimer = setInterval(() => void headSync(), 3000)
@@ -328,7 +411,7 @@ onMounted(async () => {
   quote = createQuoteClient({authToken:authToken(),userScope:authUserId()})
   unsub = quote.subscribe(activeGroups.value, onBatch)
 })
-onUnmounted(() => { feedStopped = true; generation++; if (marketTimer) clearInterval(marketTimer); if (filterTimer) clearTimeout(filterTimer); if (blinkTimer) clearTimeout(blinkTimer); document.removeEventListener('click', onDocClick); if (feedTimer) clearTimeout(feedTimer); unsub?.(); quote?.dispose(); if (headTimer) clearTimeout(headTimer) })
+onUnmounted(() => { feedStopped = true; generation++; pageController?.abort(); headController?.abort(); businessController?.abort(); strategyController?.abort(); if (marketTimer) clearInterval(marketTimer); if (filterTimer) clearTimeout(filterTimer); if (blinkTimer) clearTimeout(blinkTimer); document.removeEventListener('click', onDocClick); if (feedTimer) clearTimeout(feedTimer); unsub?.(); quote?.dispose(); if (headTimer) clearTimeout(headTimer) })
 
 function onDocClick(ev: MouseEvent) {
   const node = ev.target
@@ -375,14 +458,16 @@ function isAggregate() {
 function filterSpec(): FilterSpec {
   return { keyword:appliedKeyword.value, chips:{...activeChip}, prices:JSON.parse(JSON.stringify(priceApplied)), groups:[...activeGroups.value], channel:CHAN[chanTab.value], broker:chanTab.value === 2 ? brokerPick.value : '' }
 }
-function scopeKey() { const binding = imBoundAccount.value; return JSON.stringify([filterSpec(), binding?.workbench_id, binding?.account_uid, binding?.version ?? 0]) }
-function quoteBonds(before: number, uni: number | string = 0) {
+function bindingScope() { const binding = imBoundAccount.value; return JSON.stringify([authUserId(), binding?.context_id, binding?.workbench_id, binding?.account_uid, binding?.version ?? 0]) }
+function scopeKey() { return JSON.stringify([filterSpec(), bindingScope()]) }
+function quoteBonds(before: number, uni: number | string = 0, signal?: AbortSignal) {
   const filter = filterSpec()
-  return api.bonds(before, PAGE, filter.groups, filter.channel, filter.broker, uni, filter)
+  return api.bonds(before, PAGE, filter.groups, filter.channel, filter.broker, uni, filter, signal)
 }
 function takePage(r: Awaited<ReturnType<typeof api.bonds>>, mode: 'replace' | 'more') {
   qtColumns.value = r.qtColumns || []
   privateCombined.value = r.privateCombined === true
+  quoteConfigRevision = r.quoteConfigRevision
   sourceNotice.value = r.sourceNotice || ''
   if (chanTab.value === 1 && r.qtStatus?.state === 'input_error') sourceNotice.value += ' 接入日志异常，当前仅显示已保存记录。'
 
@@ -417,11 +502,30 @@ function scheduleReload() {
 }
 watch(scopeKey, () => {
   generation++; loading.value = false
+  pageController?.abort(); headController?.abort(); businessController?.abort()
+  headController = undefined
+  lastMarketSuccess = 0; latestAvailable.value = false
+  feedHint.value = '正在读取行情…'; total.value = 0; hasMore.value = false
+  nextBefore = 0; beforeUni.value = 0; privateCombined.value = false
+  quoteConfigRevision = undefined
   bonds.value = []; qtColumns.value = []; sourceNotice.value = ''; channelNote.value = ''; reindex()
   if (hasChecked.value) message.info('筛选范围已变化，已清除原选择')
   clearSel(); pageIndex.value = 0; pageCursors.splice(0, pageCursors.length, {before:0,uni:0})
   pageFrames.clear()
   scheduleReload()
+}, { flush:'sync' })
+watch(bindingScope, () => {
+  businessGeneration++
+  businessController?.abort()
+  clearBusiness()
+  strategy.value = { ...STRATEGY_DEFAULT }
+  void refreshStrategy()
+  void refreshBusiness()
+  modalBond.value = null
+  closeTipNow()
+  rfqOpen.value = false; rfqBonds.value = []; rfqOpening.value = false; rfqOpeningGeneration++
+  strategyOpen.value = false
+  blinking.clear(); blinkAt.clear()
 }, { flush:'sync' })
 function reloadNow() {
   if (filterTimer) { clearTimeout(filterTimer); filterTimer = null }
@@ -506,30 +610,26 @@ const rows = computed(() => bonds.value.filter(hasRealName).filter(b => rowMatch
   const val = parseFloat(String(b.val || '').split('/')[0])
   const kind = b.hasActiveIntent ? undefined : floorKind[b.code]
   const saved = b.hasActiveIntent ? undefined : floorValue[b.code]
-  const ov = kind === 'bp' && saved != null ? saved : undefined
-  let ib = b.ib, io = b.io
-  const blank = (v: string) => !v || v === '—' || v === '--' || v === '-'
-  if (kind === 'yield' && saved != null && Number.isFinite(saved)) {
-    ib = saved.toFixed(2)
-    io = saved.toFixed(2)
-  } else if (ov != null && Number.isFinite(ov)) {
-    if (Number.isFinite(val)) {
-      ib = (val + ov / 100).toFixed(2)
-      io = (val - ov / 100).toFixed(2)
-    } else {
-      const sign = ov >= 0 ? '+' : '−'
-      const label = `估值${sign}${Math.abs(ov)}BP`
-      if (blank(ib)) ib = label
-      if (blank(io)) io = label
+  const bpLabel = (bp: number) => `估值${bp >= 0 ? '+' : '−'}${Math.abs(bp).toFixed(1)}BP`
+  const displayIntent = (raw: string, direction: number) => {
+    const hasSaved = saved != null && Number.isFinite(saved)
+    const bp = hasSaved && kind === 'bp' ? direction * saved : undefined
+    const yieldValue = bp != null ? (Number.isFinite(val) ? val + bp / 100 : NaN)
+      : hasSaved && kind === 'yield' ? saved : Number(raw)
+    if (intentMode.value === 'bp') {
+      if (bp != null) return bpLabel(bp)
+      if (!raw.trim() || !Number.isFinite(yieldValue)) return '—'
+      return Number.isFinite(val) ? bpLabel((yieldValue - val) * 100) : '待估值'
     }
+    if (intentMode.value === 'price') {
+      const px = Number(b.val.split('/')[1]), dur = Number(b.dur)
+      return Number.isFinite(px) && Number.isFinite(val) && Number.isFinite(yieldValue) && Number.isFinite(dur)
+        ? (px - (yieldValue - val) * dur).toFixed(4) : '待估值'
+    }
+    if (bp != null && !Number.isFinite(val)) return `${bpLabel(bp)}（待估值）`
+    return hasSaved && Number.isFinite(yieldValue) ? yieldValue.toFixed(4) : raw
   }
-  const fmtBp = (v: string) => { if (v === '—') return '—'; const d = (parseFloat(v) - val) * 100; return `估值${d >= 0 ? '+' : '−'}${Math.abs(d).toFixed(1)}BP` }
-  if (intentMode.value === 'bp') { ib = fmtBp(ib); io = fmtBp(io) }
-  else if (intentMode.value === 'price') {
-    const px = parseFloat(b.val.split('/')[1]), dur = parseFloat(b.dur) || 1
-    const toPx = (v: string) => v === '—' ? '—' : (px - (parseFloat(v) - val) * dur).toFixed(4)
-    ib = toPx(ib); io = toPx(io)
-  }
+  const ib = displayIntent(b.ib, 1), io = displayIntent(b.io, -1)
   const obc = sideColor(b.obs), ooc = sideColor(b.oos), stc = STATUS_COLOR[status] || STATUS_COLOR['待询价']
   return { ...b, dispIb: ib, dispIo: io, status, obsBg: obc[0], obsColor: obc[1], oosBg: ooc[0], oosColor: ooc[1], stBg: stc[0], stColor: stc[1], stGlow: stc[2] }
 }))
@@ -582,17 +682,37 @@ const qGrid = computed(() => sideOpen.value ? '292px 10px minmax(0,1fr)' : '10px
 const rfqOpen = ref(false)
 const rfqBonds = ref<BondRow[]>([])
 const rfqOpening = ref(false)
+let rfqOpeningGeneration = 0
 const completedRfqStatuses = new Set(['待询价', '已放弃', '已撤价', '未成交', '已成交'])
+function requirePersonalBinding() {
+  if (imBoundAccount.value) return true
+  message.info('请先在系统设置中绑定本人消息账号，再使用询价和个人策略功能；公共行情不受影响。')
+  return false
+}
+function openStrategy() { if (requirePersonalBinding()) strategyOpen.value = true }
+async function refreshStrategy() {
+  const request = ++strategyGeneration, key = bindingScope()
+  strategyController?.abort()
+  if (!imBoundAccount.value || feedStopped) { strategy.value = { ...STRATEGY_DEFAULT }; return }
+  const controller = new AbortController()
+  strategyController = controller
+  const sr = await api.getStrategy(controller.signal)
+  if (controller.signal.aborted || request !== strategyGeneration || key !== bindingScope() || feedStopped) return
+  if (sr.ok) strategy.value = sr.data
+  else message.error(sr.hint || '策略读取失败')
+}
 // Detail and conversational callers share this entry; it opens the existing
 // authorized strategy/recipient/confirmation flow and never sends by itself.
 async function openRfqForBonds(requested: BondRow[]) {
   if (rfqOpening.value || rfqOpen.value || !requested.length) return
-  const key = scopeKey()
+  if (!requirePersonalBinding()) return
+  const key = scopeKey(), request = generation
+  const openingRequest = ++rfqOpeningGeneration
   rfqOpening.value = true
   try {
     const codes = [...new Set(requested.map(row => row.code))]
-    const response = await api.resolveBonds({ windcodes: codes })
-    if (feedStopped || key !== scopeKey()) return
+    const response = await api.resolveBonds({ windcodes: codes }, pageController?.signal)
+    if (feedStopped || key !== scopeKey() || request !== generation) return
     if (!response.ok || response.data.length !== codes.length) {
       message.error(response.hint || '债券当前资料不完整，请刷新后重试'); return
     }
@@ -600,28 +720,31 @@ async function openRfqForBonds(requested: BondRow[]) {
       message.info('所选债券存在未结束询价，请处理当前会话，避免重复发起。'); return
     }
     await refreshBusiness()
-    if (feedStopped || key !== scopeKey()) return
+    if (feedStopped || key !== scopeKey() || request !== generation) return
     rfqBonds.value = response.data
     rfqOpen.value = true
-  } catch (e) { message.error(e instanceof Error ? e.message : '无法读取询价准备信息') }
-  finally { rfqOpening.value = false }
+  } catch (e) { if (key === scopeKey() && request === generation && !feedStopped) message.error(e instanceof Error ? e.message : '无法读取询价准备信息') }
+  finally { if (openingRequest === rfqOpeningGeneration) rfqOpening.value = false }
 }
 defineExpose({ openRfqForBonds })
 async function resolveSelected(): Promise<BondRow[] | null> {
-  const key = scopeKey()
+  const key = scopeKey(), request = generation
   const frozenSelection = JSON.stringify(selection())
   try {
-    const r = await api.resolveBonds(selection())
-    if (key !== scopeKey() || frozenSelection !== JSON.stringify(selection())) return null
+    const r = await api.resolveBonds(selection(), pageController?.signal)
+    if (key !== scopeKey() || request !== generation || frozenSelection !== JSON.stringify(selection()) || feedStopped) return null
     if (!r.ok) { message.error(r.hint || '选择范围解析失败'); return null }
     return r.data
-  } catch (e) { message.error(e instanceof Error ? e.message : '选择范围解析失败'); return null }
+  } catch (e) { if (key === scopeKey() && request === generation && !feedStopped) message.error(e instanceof Error ? e.message : '选择范围解析失败'); return null }
 }
 async function startRfq() {
+  if (!requirePersonalBinding()) return
+  const key = scopeKey(), request = generation
   const selected = await resolveSelected()
-  if (!selected?.length) return
-  rfqBonds.value = [...new Map(selected.map(row => [row.code, row])).values()]
+  if (!selected?.length || key !== scopeKey() || request !== generation || feedStopped) return
   await refreshBusiness()
+  if (key !== scopeKey() || request !== generation || feedStopped) return
+  rfqBonds.value = [...new Map(selected.map(row => [row.code, row])).values()]
   rfqOpen.value = true
 }
 function refreshDetailAfterRfq(codes: string[]) {
@@ -631,6 +754,7 @@ async function onRfqSent(codes: string[]) { rfqOpen.value = false; await refresh
 async function onRfqPending(codes: string[]) { await refreshBusiness(); refreshDetailAfterRfq(codes) }
 async function onRfqFailed(codes: string[]) { await refreshBusiness(); refreshDetailAfterRfq(codes) }
 async function stopRfq() {
+  if (!requirePersonalBinding()) return
   const r = await api.rfqStop(selection())
   if (!r.ok) { message.error(r.hint || '停止失败'); return }
   message.success(`停止请求已确认，共 ${r.data.count ?? selCount()} 只债券`)
@@ -653,11 +777,20 @@ const floorLabels = computed(() => {
   return out
 })
 let businessGeneration = 0
+function clearBusiness() {
+  for (const code of Object.keys(serverStatus)) delete serverStatus[code]
+  for (const code of Object.keys(floorValue)) delete floorValue[code]
+  for (const code of Object.keys(floorKind)) delete floorKind[code]
+}
 async function refreshBusiness() {
   const request = ++businessGeneration
   const requestScope = scopeKey()
+  businessController?.abort()
+  if (!imBoundAccount.value || feedStopped) { clearBusiness(); return }
+  const controller = new AbortController()
+  businessController = controller
   try {
-    const [status, floors] = await Promise.all([api.imRfqStatus(), api.getFloors()])
+    const [status, floors] = await Promise.all([api.imRfqStatus(controller.signal), api.getFloors(controller.signal)])
     if (request !== businessGeneration || requestScope !== scopeKey() || feedStopped) return
     if (status.ok) {
       for (const code of Object.keys(serverStatus)) delete serverStatus[code]
@@ -675,17 +808,23 @@ async function refreshBusiness() {
       if (invalid.length) message.error(`底价数据含无效数值，未作为本批参考：${invalid.join('、')}`)
     }
     if (!status.ok || !floors.ok) message.error(status.hint || floors.hint || '业务状态刷新失败')
-  } catch (e) { message.error(e instanceof Error ? e.message : '业务状态刷新失败') }
+  } catch (e) {
+    if (!controller.signal.aborted && request === businessGeneration && requestScope === scopeKey() && !feedStopped)
+      message.error(e instanceof Error ? e.message : '业务状态刷新失败')
+  }
 }
 async function applyBp() {
+  if (!requirePersonalBinding()) return
+  const key = scopeKey(), request = generation
   if (!hasChecked.value) { message.warning('先勾选要改底价的债'); return }
   if (floorMode.value === 'yield' && !yieldText.value.trim()) { message.error('绝对收益不能为空'); return }
   const value = floorMode.value === 'yield' ? Number(yieldText.value) : bpAdj.value
   if (!Number.isFinite(value)) { message.error('底价要写成数字'); return }
   const selected = await resolveSelected()
-  if (!selected?.length) return
+  if (!selected?.length || key !== scopeKey() || request !== generation || feedStopped) return
   try {
     const r = await api.setFloor([...new Set(selected.map(b => b.code))], value, floorMode.value)
+    if (key !== scopeKey() || request !== generation || feedStopped) return
     if (!r.ok) { message.error(r.hint || '底价没有写上'); return }
     await refreshBusiness()
     message.success(`已对 ${selected.length} 只债券保存底价`)
@@ -841,7 +980,8 @@ function onJump(cpId: string, bondName: string) {
         <div class="toolbar">
           <div class="tb-l">
             <button class="strat-btn" type="button" data-testid="quote-export" :disabled="exporting" @click="exportCurrent">{{ exporting ? '正在导出…' : '导出当前筛选 XLSX' }}</button>
-            <button class="strat-btn" @click="strategyOpen = true">
+            <button class="strat-btn" type="button" data-testid="quote-return-latest" :disabled="loading" title="返回第一页并重新读取最新行情，清除当前选择" @click="refreshLatest">返回最新</button>
+            <button class="strat-btn" @click="openStrategy">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4" /></svg>
               询价策略
             </button>
@@ -931,7 +1071,7 @@ function onJump(cpId: string, bondName: string) {
             <template v-else-if="hasMore">
               本页 <b>{{ bonds.length }}</b> / <b>{{ total }}</b> 只<template v-if="rows.length !== bonds.length"> · 筛选后 <b>{{ rows.length }}</b> 只</template>
             </template>
-            <template v-else>本页 <b>{{ bonds.length }}</b> / {{ total }} 只<template v-if="rows.length !== bonds.length"> · 筛选后 <b>{{ rows.length }}</b> 只</template><template v-if="liveCount"> · 其中实时灌入 <b>{{ liveCount }}</b> 只</template></template>
+            <template v-else>本页 <b>{{ bonds.length }}</b> / {{ total }} 只<template v-if="rows.length !== bonds.length"> · 筛选后 <b>{{ rows.length }}</b> 只</template></template>
             <button class="btn-ghost" :disabled="loading || pageIndex === 0" @click="previousPage">上一页</button>
             <span>第 {{ pageIndex + 1 }} 页 · 每页 {{ PAGE }} 行</span>
             <button class="btn-ghost" :disabled="loading || !hasMore" @click="loadMore">下一页</button>

@@ -25,9 +25,9 @@ from common import (DeployError, atomic_json, config_fingerprint, effective_env,
                     safe_service, sha256, snapshot_payload, validate_config,
                     verify_bundle, verify_payload)
 TERMINAL = {'COMMITTED', 'ABORTED', 'RECOVERED'}
-def run(command: list[str], *, env=None, timeout=240) -> str:
+def run(command: list[str], *, env=None, timeout=240, pass_fds=()) -> str:
     try:
-        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=timeout, pass_fds=pass_fds)
     except (OSError, subprocess.TimeoutExpired):
         raise DeployError('SUBPROCESS_UNAVAILABLE', Path(command[0]).name) from None
     if result.returncode:
@@ -82,8 +82,31 @@ class SystemService:
                         return True
         except (OSError,ValueError):return False
         return False
-    def stop(self): run(['systemctl','stop',self.name], timeout=120)
+    def stop(self):
+        self.validate()
+        from upgrade_supervisor import unit_status, unit_quiescent, InstallerNotStopped
+        try:
+            before = unit_status(self.name)
+            if (before.get('Id') != self.name or before.get('Names', self.name).split() != [self.name]
+                    or before.get('ControlGroup', '') not in ('', '/system.slice/' + self.name)):
+                raise DeployError('SERVICE_IDENTITY_UNPROVEN')
+            if before.get('LoadState') != 'not-found':
+                run(['systemctl','stop',self.name], timeout=120)
+            after = unit_status(self.name)
+            if after.get('Id') != self.name or not unit_quiescent(self.name, after):
+                raise DeployError('SERVICE_STOP_NOT_CONFIRMED')
+        except InstallerNotStopped:
+            raise DeployError('SERVICE_STOP_NOT_CONFIRMED') from None
     def start(self): run(['systemctl','start',self.name], timeout=120)
+    def assert_quiescent(self):
+        from upgrade_supervisor import unit_status, unit_quiescent, InstallerNotStopped
+        try:
+            status = unit_status(self.name)
+            if (status.get('Id') != self.name or status.get('Names', self.name).split() != [self.name]
+                    or not unit_quiescent(self.name, status)):
+                raise DeployError('SERVICE_STOP_NOT_CONFIRMED')
+        except InstallerNotStopped:
+            raise DeployError('SERVICE_STOP_NOT_CONFIRMED') from None
 def read_health(url: str) -> dict:
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *a, **kw): return None
@@ -392,8 +415,48 @@ class Manager:
     def old_boot(self,cfg):
         try: return read_health(health_url(cfg,'/api/health')).get('boot_id')
         except DeployError: return None
+    def recover_quote_credentials(self):
+        """Deployment EX is held; repair credentials before any old-code start."""
+        if self.service.active():raise DeployError('SERVICE_STOP_NOT_CONFIRMED')
+        root=Path(__file__).resolve().parents[1]
+        code=root/'app' if (root/'app/server/quote_credentials.py').is_file() else root
+        if str(code) not in sys.path:sys.path.insert(0,str(code))
+        try:
+            from server import quote_credentials, quote_deployment
+            for module in (quote_credentials,quote_deployment):
+                if Path(module.__file__).resolve()!=code/'server'/Path(module.__file__).name:
+                    raise ValueError('QUOTE_RECOVERY_CODE_IDENTITY_MISMATCH')
+            cfg=effective_env(read_env(self.prefix/'config/xunjia.env'),self.prefix,self.prefix/'app')
+            return quote_credentials.recover_for_deployment(
+                Path(cfg.get('QB_CONFIG_DIR') or self.prefix/'config/innodealing'),
+                state_directory=Path(cfg.get('XUNJIA_STATE_DIR') or self.prefix/'state'))
+        except Exception:
+            raise DeployError('QUOTE_CREDENTIAL_RECOVERY_REQUIRED') from None
+    def restoration_receipt(self,txn,release,before,health):
+        """Bind completed restoration to this job and this verified process boot."""
+        if not txn.get('upgrade_job') or not release:return
+        meta=load_json(release/'RELEASE.json')
+        if (not health.get('boot_id') or health.get('build_id')!=meta['build_id']
+                or health.get('release_id')!=meta.get('release_id')):return
+        txn['restoration']={'job_id':txn['upgrade_job'],'transaction':txn['id'],
+            'release':str(release),'config_before_start':before,
+            'health':{key:health.get(key) for key in ('build_id','release_id','boot_id','pid')}}
     def install(self):
         with self.lock():
+            # Without a service manager, only a prefix containing this lock and
+            # nothing else can be a first, stopped installation. Establish this
+            # before creating any release or journal; never infer it from a
+            # partially prepared tree or reuse it for recovery/rollback.
+            pristine_without_systemd = False
+            if isinstance(self.service, SystemService) and not shutil.which('systemctl'):
+                pristine_without_systemd = all(path.name == '.xunjia-deploy.lock'
+                                               for path in self.prefix.iterdir())
+                unit_roots = ('/etc/systemd/system', '/run/systemd/system', '/run/systemd/transient',
+                              '/usr/lib/systemd/system', '/lib/systemd/system')
+                if any(os.path.lexists(Path(root) / (self.service.name + suffix))
+                       for root in unit_roots for suffix in ('', '.d')):
+                    pristine_without_systemd = False
+                if not pristine_without_systemd:raise DeployError('SERVICE_STOP_NOT_CONFIRMED')
             plan=self.preflight()
             version=load_json(self.bundle/'VERSION.json')
             previous=self.current()
@@ -420,6 +483,10 @@ class Manager:
                 if txn['active_before']:
                     txn['service_touched']=True; self.phase(txn,'STOPPING')
                     self.service.stop()
+                elif hasattr(self.service, 'assert_quiescent') and not pristine_without_systemd:
+                    txn['quiescence_required']=True; self.phase(txn,'STOPPING')
+                    self.service.assert_quiescent()
+                self.recover_quote_credentials()
                 self.migrate_layout(txn)
                 atomic_json(release/'RELEASE.json',{'legacy':False,'build_id':version['build_id'],
                     'release_id':rid,'previous':txn['previous'],'payload':snapshot_payload(release/'app')})
@@ -448,9 +515,14 @@ class Manager:
         try:
             # Preparation failure has not touched the running service/current pointer.
             # Do not silently overwrite an externally changed pointer during abort.
-            if not txn.get('service_touched') and not txn.get('switched') and txn['phase'] not in ('MIGRATING','LAYOUT_READY'):
+            if (not txn.get('service_touched') and not txn.get('quiescence_required')
+                    and not txn.get('switched') and txn['phase'] not in ('MIGRATING','LAYOUT_READY')):
                 self.phase(txn,'ABORTED');self.discard_failed_target(txn);return
-            if txn.get('service_touched') and self.service.active(): self.service.stop()
+            # Inactive MainPID does not prove the unit's descendants stopped.
+            # Recovery must pass the same unit/cgroup gate as forward cutover.
+            self.service.stop()
+            self.recover_quote_credentials()
+            txn.pop('restoration',None)
             previous=Path(txn['previous']) if txn.get('previous') else None
             holder=Path(txn['legacy_backup']) if txn.get('legacy_backup') else None
             if holder and not (holder/'legacy-release/RELEASE.json').is_file():
@@ -478,14 +550,16 @@ class Manager:
                 for name in ('app','venv'):
                     p=self.prefix/name
                     if p.is_symlink() and os.readlink(p)=='current/'+name:p.unlink()
+            self.discard_failed_target(txn)
             if txn.get('service_touched') and txn.get('active_before'):
+                before=config_fingerprint(self.prefix/'config')
                 self.service.start()
                 if previous:
                     cfg=effective_env(read_env(self.prefix/'config/xunjia.env'),self.prefix,previous/'app')
-                    self.check_health(previous,cfg)
+                    health=self.check_health(previous,cfg)
+                    self.restoration_receipt(txn,previous,before,health)
                 elif not self.service.active(): raise DeployError('OLD_SERVICE_RESTORE_FAILED')
             self.phase(txn,'ABORTED')
-            self.discard_failed_target(txn)
         except BaseException:
             txn['phase']='RECOVERY_REQUIRED';atomic_json(self.txn_path(txn['id']),txn)
             raise DeployError('RECOVERY_REQUIRED','automatic restoration did not complete; keep the journal') from None
@@ -510,10 +584,16 @@ class Manager:
                 oldboot=self.old_boot(cfg) if active else None
                 if active:
                     txn['service_touched']=True;self.phase(txn,'STOPPING');self.service.stop()
+                elif hasattr(self.service, 'assert_quiescent'):
+                    txn['quiescence_required']=True; self.phase(txn,'STOPPING')
+                    self.service.assert_quiescent()
+                self.recover_quote_credentials()
                 txn['switched']=True;self.phase(txn,'SWITCHING');self.set_current(previous)
                 self.phase(txn,'STARTING')
                 if active:
-                    self.service.start();self.check_health(previous,cfg,old_boot=oldboot)
+                    before=config_fingerprint(self.prefix/'config')
+                    self.service.start();health=self.check_health(previous,cfg,old_boot=oldboot)
+                    self.restoration_receipt(txn,previous,before,health)
                 self.phase(txn,'COMMITTED')
                 return {'status':'rollback_verified' if active else 'rollback_stopped',
                         'release_id':load_json(previous/'RELEASE.json').get('release_id'),
@@ -571,7 +651,9 @@ def main():
                    if args.package_only else manager.verify_installed(liveness=args.liveness))
         elif args.operation=='preflight' or args.operation=='install' and not args.apply:
             value=manager.preflight();value['mode']='plan_only'
-        elif args.operation=='install':value=manager.install()
+        elif args.operation=='install':
+            from full_install import install_full
+            value=install_full(manager)
         elif args.operation=='rollback':
             if not args.apply: raise DeployError('EXPLICIT_APPLY_REQUIRED')
             value=manager.rollback()

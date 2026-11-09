@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 NAMESPACE = "xunjia"
@@ -30,6 +31,18 @@ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z")
 
 class ProtocolError(ValueError):
     pass
+
+
+class EnvelopeRejected(ProtocolError):
+    """A deterministic rejection of immutable protocol content."""
+
+
+class EnvelopeExpired(EnvelopeRejected):
+    """Authenticated content has passed its original validity deadline."""
+
+
+class EnvelopeNotReady(ProtocolError):
+    """An authenticated, identity-checked envelope is ahead of the local clock."""
 
 
 @dataclass(frozen=True)
@@ -66,7 +79,7 @@ class OwnerKeys:
 
 def token(value: Any) -> str:
     if not isinstance(value, str) or not _ID.fullmatch(value) or value in (".", ".."):
-        raise ProtocolError("协议标识无效")
+        raise EnvelopeRejected("协议标识无效")
     return value
 
 
@@ -74,7 +87,7 @@ def canonical(value: Any) -> bytes:
     try:
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, UnicodeError):
-        raise ProtocolError("协议内容不能序列化") from None
+        raise EnvelopeRejected("协议内容不能序列化") from None
 
 
 def digest(value: Any) -> str:
@@ -89,66 +102,66 @@ def session_reset_hash(payload: dict) -> str:
 
 def validate_session_reset(payload: dict, binding: Binding, *, ack=False) -> None:
     if not isinstance(payload, dict):
-        raise ProtocolError('SESSION_RESET_REQUEST_INVALID')
+        raise EnvelopeRejected('SESSION_RESET_REQUEST_INVALID')
     token(payload.get('reset_id'))
     for key in ('owner_user_id', 'workbench_id', 'account_uid'):
         if payload.get(key) != getattr(binding, key):
-            raise ProtocolError('SESSION_RESET_IDENTITY_MISMATCH')
+            raise EnvelopeRejected('SESSION_RESET_IDENTITY_MISMATCH')
     for key in ('binding_version', 'expected_account_epoch', 'account_epoch'):
         if type(payload.get(key)) is not int or payload[key] < (1 if key == 'binding_version' else 0):
-            raise ProtocolError('SESSION_RESET_EPOCH_INVALID')
+            raise EnvelopeRejected('SESSION_RESET_EPOCH_INVALID')
     if payload['account_epoch'] != payload['expected_account_epoch'] + 1:
-        raise ProtocolError('SESSION_RESET_EPOCH_INVALID')
+        raise EnvelopeRejected('SESSION_RESET_EPOCH_INVALID')
     if payload.get('transport') not in ('oss', 'mail'):
-        raise ProtocolError('SESSION_RESET_TRANSPORT_INVALID')
+        raise EnvelopeRejected('SESSION_RESET_TRANSPORT_INVALID')
     if payload.get('request_hash') != session_reset_hash(payload):
-        raise ProtocolError('SESSION_RESET_HASH_MISMATCH')
+        raise EnvelopeRejected('SESSION_RESET_HASH_MISMATCH')
     phase = payload.get('phase')
     if 'context_id' in payload:token(payload['context_id'])
     allowed = set(RESET_FIELDS) | {'request_hash', 'phase','context_id'}
     if not ack:
         if phase not in ('request', 'applied'):
-            raise ProtocolError('SESSION_RESET_PHASE_INVALID')
+            raise EnvelopeRejected('SESSION_RESET_PHASE_INVALID')
         if phase == 'applied':
             allowed.add('snapshot_hash')
             if not re.fullmatch(r'[a-f0-9]{64}', str(payload.get('snapshot_hash', ''))):
-                raise ProtocolError('SESSION_RESET_SNAPSHOT_INVALID')
+                raise EnvelopeRejected('SESSION_RESET_SNAPSHOT_INVALID')
     else:
         allowed |= {'snapshot_hash', 'snapshot', 'code'}
         if phase not in ('waiting_native', 'barrier_ready', 'complete', 'blocked'):
-            raise ProtocolError('SESSION_RESET_PHASE_INVALID')
+            raise EnvelopeRejected('SESSION_RESET_PHASE_INVALID')
         if not isinstance(payload.get('code'), str) or not payload['code']:
-            raise ProtocolError('SESSION_RESET_CODE_INVALID')
+            raise EnvelopeRejected('SESSION_RESET_CODE_INVALID')
         snap = payload.get('snapshot')
         if phase == 'blocked' and snap is None and payload.get('snapshot_hash') == '':
             pass
         else:
             if not isinstance(snap, dict) or payload.get('snapshot_hash') != digest(snap):
-                raise ProtocolError('SESSION_RESET_SNAPSHOT_INVALID')
+                raise EnvelopeRejected('SESSION_RESET_SNAPSHOT_INVALID')
             if type(snap.get('account_epoch')) is not int or snap['account_epoch'] != payload['account_epoch']:
-                raise ProtocolError('SESSION_RESET_SNAPSHOT_EPOCH_INVALID')
+                raise EnvelopeRejected('SESSION_RESET_SNAPSHOT_EPOCH_INVALID')
             for key in ('published_source_highwater', 'pending_inbound_count', 'pending_echo_count', 'old_native_tasks_running'):
                 if type(snap.get(key)) is not int or snap[key] < 0:
-                    raise ProtocolError('SESSION_RESET_SNAPSHOT_INVALID')
+                    raise EnvelopeRejected('SESSION_RESET_SNAPSHOT_INVALID')
             if type(snap.get('snapshot_at')) not in (int, float) or not math.isfinite(snap['snapshot_at']):
-                raise ProtocolError('SESSION_RESET_SNAPSHOT_INVALID')
+                raise EnvelopeRejected('SESSION_RESET_SNAPSHOT_INVALID')
             if not isinstance(snap.get('peers'), dict) or not isinstance(snap.get('unresolved_history'), list):
-                raise ProtocolError('SESSION_RESET_SNAPSHOT_INVALID')
+                raise EnvelopeRejected('SESSION_RESET_SNAPSHOT_INVALID')
             for peer_id, peer in snap['peers'].items():
                 token(peer_id)
                 if not isinstance(peer, dict):
-                    raise ProtocolError('SESSION_RESET_PEER_INVALID')
+                    raise EnvelopeRejected('SESSION_RESET_PEER_INVALID')
                 for key in ('source_watermark', 'receiver_fence_version', 'min_control_version'):
                     if type(peer.get(key)) is not int or peer[key] < 0:
-                        raise ProtocolError('SESSION_RESET_PEER_INVALID')
+                        raise EnvelopeRejected('SESSION_RESET_PEER_INVALID')
                 validate_fence(peer, 'receiver_fence_id', 'receiver_fence_version', allow_empty=True)
                 if peer['source_watermark'] > snap['published_source_highwater']:
-                    raise ProtocolError('SESSION_RESET_PEER_WATERMARK_INVALID')
+                    raise EnvelopeRejected('SESSION_RESET_PEER_WATERMARK_INVALID')
             if phase in ('barrier_ready', 'complete') and any(snap[key] for key in
                     ('pending_inbound_count', 'pending_echo_count', 'old_native_tasks_running')):
-                raise ProtocolError('SESSION_RESET_NOT_QUIESCENT')
+                raise EnvelopeRejected('SESSION_RESET_NOT_QUIESCENT')
     if set(payload) - allowed:
-        raise ProtocolError('SESSION_RESET_FIELDS_INVALID')
+        raise EnvelopeRejected('SESSION_RESET_FIELDS_INVALID')
 
 
 def envelope(binding: Binding, kind: str, payload: dict, *, message_id: str,
@@ -165,31 +178,31 @@ def envelope(binding: Binding, kind: str, payload: dict, *, message_id: str,
 
 def validate_command(command: dict, binding: Binding) -> None:
     if not isinstance(command, dict):
-        raise ProtocolError("命令格式无效")
-    if command.get("channel", "qidian") != binding.channel:raise ProtocolError("Command native channel mismatch")
+        raise EnvelopeRejected("命令格式无效")
+    if command.get("channel", "qidian") != binding.channel:raise EnvelopeRejected("Command native channel mismatch")
     for name in ("owner_user_id", "account_uid", "workbench_id"):
         if command.get(name) != getattr(binding, name):
-            raise ProtocolError("命令身份与固定绑定不符")
+            raise EnvelopeRejected("命令身份与固定绑定不符")
     if command.get('kind','send_text') not in ('send_text','manual_send') or command.get('op','send_text')!='send_text':
-        raise ProtocolError('协议只允许已授权文本发送')
+        raise EnvelopeRejected('协议只允许已授权文本发送')
     if 'context_id' in command:token(command['context_id'])
     for name in ("command_id", "peer_id"):
         token(command.get(name))
     if not isinstance(command.get("content_hash"), str) or not re.fullmatch(r"[a-f0-9]{64}", command["content_hash"]):
-        raise ProtocolError("命令摘要无效")
+        raise EnvelopeRejected("命令摘要无效")
     if type(command.get("control_version")) is not int or command["control_version"] < 1:
-        raise ProtocolError("命令控制版本无效")
+        raise EnvelopeRejected("命令控制版本无效")
     if not isinstance(command.get("text"), str) or not command["text"] or len(command["text"]) > 1500:
-        raise ProtocolError("命令正文为空或超过1500字")
+        raise EnvelopeRejected("命令正文为空或超过1500字")
     if isinstance(command.get("expires_at"), bool) or not isinstance(command.get("expires_at"), (int, float)) or not math.isfinite(command["expires_at"]):
-        raise ProtocolError("命令有效期无效")
+        raise EnvelopeRejected("命令有效期无效")
     if command.get("transport") not in ("oss", "mail"):
-        raise ProtocolError("命令主通道无效")
+        raise EnvelopeRejected("命令主通道无效")
     if type(command.get('account_epoch', 0)) is not int or command.get('account_epoch', 0) < 0:
-        raise ProtocolError('COMMAND_ACCOUNT_EPOCH_INVALID')
+        raise EnvelopeRejected('COMMAND_ACCOUNT_EPOCH_INVALID')
     if 'business_version' in command:
         if command['business_version']!='2.2' or type(command.get('source_watermark')) is not int or command['source_watermark']<0:
-            raise ProtocolError('Unsupported business version or missing source watermark')
+            raise EnvelopeRejected('Unsupported business version or missing source watermark')
     validate_fence(command, 'receiver_fence_id', 'receiver_fence_version', allow_empty=True)
 
 
@@ -198,12 +211,12 @@ def validate_fence(value, id_key, version_key, *, allow_empty=False):
     identity, version=value.get(id_key),value.get(version_key)
     if allow_empty and identity=='' and type(version) is int and version==0:return
     token(identity)
-    if type(version) is not int or version<1:raise ProtocolError('人工屏障版本须为正整数')
+    if type(version) is not int or version<1:raise EnvelopeRejected('人工屏障版本须为正整数')
 
 
 def result(command: dict, status: str, evidence: str) -> dict:
     if status not in RESULTS or not isinstance(evidence, str) or not evidence:
-        raise ProtocolError("执行结果缺少状态或证据")
+        raise EnvelopeRejected("执行结果缺少状态或证据")
     return {**{key: command[key] for key in ("command_id", "account_uid", "peer_id", "content_hash")},
             "status": status, "evidence": evidence}
 
@@ -216,68 +229,73 @@ class Codec:
         if not isinstance(self.binding, Binding):
             raise ProtocolError('目录认证范围尚未选择具体采集端账号')
         if not isinstance(data, dict) or data.get("version") != VERSION or data.get("namespace") != NAMESPACE or data.get("kind") not in KINDS:
-            raise ProtocolError("不支持或缺失认证协议版本")
+            raise EnvelopeRejected("不支持或缺失认证协议版本")
         for key in ("owner_user_id", "account_uid", "workbench_id"):
             if data.get(key) != getattr(self.binding, key):
-                raise ProtocolError("信封身份不匹配")
-        if data.get("channel", "qidian") != self.binding.channel:raise ProtocolError("Envelope native channel mismatch")
+                raise EnvelopeRejected("信封身份不匹配")
+        if data.get("channel", "qidian") != self.binding.channel:raise EnvelopeRejected("Envelope native channel mismatch")
         token(data.get("message_id"))
         if not isinstance(data.get("payload"), dict):
-            raise ProtocolError("信封载荷无效")
-        if "channel" in data["payload"] and data["payload"]["channel"] != self.binding.channel:raise ProtocolError("Payload native channel mismatch")
+            raise EnvelopeRejected("信封载荷无效")
+        if "channel" in data["payload"] and data["payload"]["channel"] != self.binding.channel:raise EnvelopeRejected("Payload native channel mismatch")
         if data.get('payload_hash') != digest(data['payload']):
-            raise ProtocolError('载荷摘要与正文不符')
+            raise EnvelopeRejected('载荷摘要与正文不符')
         if not isinstance(data.get('content_hash'), str) or not re.fullmatch(r'[a-f0-9]{64}', data['content_hash']):
-            raise ProtocolError('业务内容摘要无效')
+            raise EnvelopeRejected('业务内容摘要无效')
         if data['kind'] in ('event', 'catalog', 'contacts', 'manifest', 'session_reset', 'session_reset_ack') and data['content_hash'] != digest(data['payload']):
-            raise ProtocolError('事件或目录摘要不符')
+            raise EnvelopeRejected('事件或目录摘要不符')
         created, expires = data.get("created_at"), data.get("expires_at")
         if any(type(v) not in (int, float) or not math.isfinite(v) for v in (created, expires)):
-            raise ProtocolError("信封时间无效")
-        if created > self.clock() + self.clock_skew or expires <= created or (not allow_expired and expires <= self.clock()):
-            raise ProtocolError("信封过期或时间无效")
+            raise EnvelopeRejected("信封时间无效")
+        if expires <= created:
+            raise EnvelopeRejected("信封过期或时间无效")
         if data["kind"] in ("command", "cancel", "query", "receipt"):
             token(data.get("command_id")); token(data.get("peer_id"))
-            if type(data.get('control_version')) is not int or data['control_version']<1:raise ProtocolError('控制版本无效')
+            if type(data.get('control_version')) is not int or data['control_version']<1:raise EnvelopeRejected('控制版本无效')
             if not re.fullmatch(r"[a-f0-9]{64}", str(data.get("content_hash", ""))):
-                raise ProtocolError("信封正文摘要无效")
+                raise EnvelopeRejected("信封正文摘要无效")
         if data["kind"] in ("command", "cancel", "query"):
             validate_command(data["payload"], self.binding)
             for key in ("command_id", "peer_id", "content_hash", "control_version"):
                 if data[key] != data["payload"][key]:
-                    raise ProtocolError("命令与信封身份不符")
+                    raise EnvelopeRejected("命令与信封身份不符")
             if data['kind']=='command' and data['expires_at']!=data['payload']['expires_at']:
-                raise ProtocolError('命令有效期与信封不符')
+                raise EnvelopeRejected('命令有效期与信封不符')
         if data['kind'] in ('session_reset', 'session_reset_ack'):
             validate_session_reset(data['payload'], self.binding, ack=data['kind'] == 'session_reset_ack')
         if data['kind']=='receipt':
-            if 'text' in data['payload']:raise ProtocolError('回执不得携带业务正文')
+            if 'text' in data['payload']:raise EnvelopeRejected('回执不得携带业务正文')
             native_id=data['payload'].get('native_id')
-            if native_id is not None and (not isinstance(native_id,str) or not native_id or len(native_id)>512 or '\x00' in native_id):raise ProtocolError('回执原生ID无效')
+            if native_id is not None and (not isinstance(native_id,str) or not native_id or len(native_id)>512 or '\x00' in native_id):raise EnvelopeRejected('回执原生ID无效')
             for key in ('command_id','account_uid','peer_id','content_hash'):
-                if data['payload'].get(key)!=data.get(key):raise ProtocolError('回执内部身份不一致')
+                if data['payload'].get(key)!=data.get(key):raise EnvelopeRejected('回执内部身份不一致')
             result(data['payload'],data['payload'].get('status'),data['payload'].get('evidence'))
         for key in ('owner_user_id','account_uid','workbench_id'):
-            if key in data['payload'] and data['payload'][key]!=data[key]:raise ProtocolError('载荷绑定身份不一致')
-        if 'transport_replay' in data and (data['kind']!='event' or type(data['transport_replay']) is not bool):raise ProtocolError('重放标记只适用于事件传输')
+            if key in data['payload'] and data['payload'][key]!=data[key]:raise EnvelopeRejected('载荷绑定身份不一致')
+        if 'transport_replay' in data and (data['kind']!='event' or type(data['transport_replay']) is not bool):raise EnvelopeRejected('重放标记只适用于事件传输')
         if 'manual_fence_id' in data or 'manual_fence_version' in data:
-            if data['kind']!='event':raise ProtocolError('人工屏障只适用于原生事件')
+            if data['kind']!='event':raise EnvelopeRejected('人工屏障只适用于原生事件')
             validate_fence(data,'manual_fence_id','manual_fence_version')
-            if data['payload'].get('peer_id')!=data.get('peer_id'):raise ProtocolError('人工屏障与事件对手身份不一致')
+            if data['payload'].get('peer_id')!=data.get('peer_id'):raise EnvelopeRejected('人工屏障与事件对手身份不一致')
             if data['payload'].get('direction',data['payload'].get('dir')) not in ('out','outgoing') or data['payload'].get('source_command_id'):
-                raise ProtocolError('人工屏障不得附于入站或已关联机器人事件')
+                raise EnvelopeRejected('人工屏障不得附于入站或已关联机器人事件')
         if data['kind']=='event':
             payload=data['payload']
-            if 'manual_fence_id' in payload or 'manual_fence_version' in payload:raise ProtocolError('人工屏障须置于签封顶层')
-            if 'event_id' in payload and payload['event_id']!=data['message_id']:raise ProtocolError('事件稳定身份不一致')
-            if 'source_seq' in payload and (type(payload['source_seq']) is not int or payload['source_seq']<1):raise ProtocolError('源序号无效')
-            if 'historical' in payload and type(payload['historical']) is not bool:raise ProtocolError('历史标记无效')
+            if 'manual_fence_id' in payload or 'manual_fence_version' in payload:raise EnvelopeRejected('人工屏障须置于签封顶层')
+            if 'event_id' in payload and payload['event_id']!=data['message_id']:raise EnvelopeRejected('事件稳定身份不一致')
+            if 'source_seq' in payload and (type(payload['source_seq']) is not int or payload['source_seq']<1):raise EnvelopeRejected('源序号无效')
+            if 'historical' in payload and type(payload['historical']) is not bool:raise EnvelopeRejected('历史标记无效')
             if payload.get('historical') is True:
                 occurred=payload.get('occurred_at')
-                if type(occurred) not in (int,float) or not math.isfinite(occurred) or occurred>self.clock()+self.clock_skew:raise ProtocolError('历史事件缺少真实秒级occurred_at')
+                if type(occurred) not in (int,float) or not math.isfinite(occurred) or occurred>self.clock()+self.clock_skew:raise EnvelopeRejected('历史事件缺少真实秒级occurred_at')
             if payload.get('source_command_id'):
                 token(payload['source_command_id'])
-                if payload.get('dir',payload.get('direction')) not in ('out','outgoing'):raise ProtocolError('原命令关联只适用于原生出站事件')
+                if payload.get('dir',payload.get('direction')) not in ('out','outgoing'):raise EnvelopeRejected('原命令关联只适用于原生出站事件')
+        # Classify clock skew only after all fixed identity and payload checks.
+        if created > self.clock() + self.clock_skew:
+            raise EnvelopeNotReady('ENVELOPE_TIME_AHEAD')
+        if not allow_expired and expires <= self.clock():
+            raise EnvelopeExpired('ENVELOPE_EXPIRED')
 
     def pack(self, data: dict) -> bytes:
         data = dict(data)
@@ -310,16 +328,17 @@ class Codec:
             if not isinstance(signature, str) or not hmac.compare_digest(expected, signature):
                 raise ValueError()
             return data
-        except Exception:
-            raise ProtocolError("信封认证、身份或有效期校验失败") from None
+        except ProtocolError:
+            raise
+        except (InvalidTag, ValueError, TypeError, AttributeError, UnicodeError):
+            raise EnvelopeRejected("信封认证、身份或有效期校验失败") from None
 
     def unpack(self, blob: bytes) -> dict:
         data = self._authenticated(blob)
-        try:
-            self._validate(data)
-            return data
-        except Exception:
-            raise ProtocolError("信封认证、身份或有效期校验失败") from None
+        # Known immutable defects carry EnvelopeRejected. Unknown validation
+        # failures must retain their type and leave the download retryable.
+        self._validate(data)
+        return data
 
     def unpack_owned(self, blob: bytes, *, allow_expired=False) -> dict:
         """Authenticate a dynamic pair for this owner; fixed consumers use unpack.

@@ -117,7 +117,7 @@ def installed(case):
     prefix=case.root/'installed'
     write(prefix,'app/server/app.py','# dedicated app')
     write(prefix,'app/VERSION.json',json.dumps({'build_id':'base-one'}))
-    write(prefix,'config/xunjia.env','SITE_SECRET=synthetic_keep_exactly\n')
+    write(prefix,'config/xunjia.env','SITE_SECRET=synthetic_keep_exactly\n').chmod(0o600)
     write(prefix,'state/journal','UNKNOWN must survive')
     config=case.root/'nginx'
     write(config,'nginx.conf',f'events {{}}\nhttp {{\n include {config}/conf.d/*.conf;\n}}\n')

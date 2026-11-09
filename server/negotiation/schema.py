@@ -9,6 +9,39 @@ TABLES = ("xj2_owner", "xj2_group", "xj2_thread", "xj2_peer", "xj2_message",
           "xj2_binding", "xj2_batch", "xj2_audit", "xj2_command_member", "xj2_reply_job", "xj2_session_reset")
 
 
+def migrate_physical_thread_index(tx, *, apply=False):
+    """Explicit deployment-only migration; callers own DB scope and DDL locks.
+
+    The default only inspects. An incompatible same-name index is never
+    dropped or rewritten. Application startup does not call this function.
+    """
+    name = 'idx_xj2_thread_physical'
+    columns = ['account_uid', 'peer_uid']
+    if tx.mysql:
+        rows = tx.execute('SELECT COLUMN_NAME,NON_UNIQUE,SEQ_IN_INDEX,SUB_PART '
+                          'FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA=DATABASE() '
+                          'AND TABLE_NAME=? AND INDEX_NAME=? ORDER BY SEQ_IN_INDEX',
+                          ('xj2_thread', name)).fetchall()
+        compatible = ([row['COLUMN_NAME'] for row in rows] == columns
+                      and [int(row['SEQ_IN_INDEX']) for row in rows] == [1, 2]
+                      and all(int(row['NON_UNIQUE']) == 1 and row['SUB_PART'] is None for row in rows))
+    else:
+        rows = [row for row in tx.execute('PRAGMA index_list(xj2_thread)').fetchall() if row['name'] == name]
+        compatible = (len(rows) == 1 and not rows[0]['unique'] and not rows[0]['partial']
+                      and [row['name'] for row in tx.execute('PRAGMA index_info('+name+')').fetchall()] == columns)
+    if rows:
+        if not compatible:
+            raise ValueError('PHYSICAL_THREAD_INDEX_INCOMPATIBLE')
+        return {'ready': True, 'changed': False}
+    if not apply:
+        return {'ready': False, 'changed': False}
+    tx.execute('CREATE INDEX '+name+' ON xj2_thread (account_uid,peer_uid)')
+    checked = migrate_physical_thread_index(tx)
+    if not checked['ready']:
+        raise ValueError('PHYSICAL_THREAD_INDEX_NOT_READY')
+    return {'ready': True, 'changed': True}
+
+
 def statements(mysql: bool = False) -> list[str]:
     text = "LONGTEXT" if mysql else "TEXT"
     plan_default = "" if mysql else " DEFAULT '{}'"
@@ -120,6 +153,7 @@ def statements(mysql: bool = False) -> list[str]:
         UNIQUE(owner_id,request_id), UNIQUE(owner_id,workbench_id,account_uid,account_epoch))""",
     ]
     indexes = [
+        ("xj2_thread", "idx_xj2_thread_physical", "account_uid,peer_uid"),
         ("xj2_session_reset", "idx_xj2_reset_scope", "owner_id,account_uid,state"),
         ("xj2_group", "idx_xj2_owner", "owner_id,bond_code"),
         ("xj2_peer", "idx_xj2_peer_thread", "thread_id,group_id"),

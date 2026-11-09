@@ -55,10 +55,16 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
         source=QBMarket(os.environ['XUNJIA_QUOTE_CACHE'],connection_options=database_options())
     if market is None and source is not None:
         market=MarketService(store,rows_provider=source.rows,static_provider=source.db.static_all,detail_provider=source.source.detail,brokers_provider=source.source.broker_choices)
-    from .quote_control import QuoteControl,quote_router
-    quote_control=quote_control or QuoteControl(reader=source)
+    from .quote_control import QuoteControl,UnavailableQuoteControl,quote_router
+    if quote_control is None:
+        try:quote_control=QuoteControl(reader=source)
+        except ValueError as exc:
+            if str(exc) not in ('QUOTE_CREDENTIAL_PATH_INVALID','QUOTE_CREDENTIAL_RUNTIME_PATH_INVALID','QUOTE_CREDENTIAL_PERMISSIONS_INVALID'):raise
+            quote_control=UnavailableQuoteControl(str(exc))
     market=market or MarketService(store)
     market.repo=store
+    if market.static_lookup is None:
+        market.static_lookup=getattr(quote_control.reader,'query_private',None)
     from .qt_control import QtControl,qt_router
     qt_config=Path(os.environ.get('XUNJIA_QT_CONFIG') or (quote_control.directory.parent/'qtrade'/'connection.json'))
     qt_control=QtControl(qt_config,state_dir or qt_config.parent/'state',clock=auth.config.clock,require_existing=bool(os.environ.get('XUNJIA_QT_CONFIG')))
@@ -142,10 +148,8 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
             if enabled and not auth.configured:raise ValueError('后台处理启动前必须配置本系统登录密钥')
             if institution and enabled:await asyncio.to_thread(institution.start)
             if enabled:
-                try:await asyncio.to_thread(upgrade.resume)
-                except Exception as exc:service.diagnostics.record('upgrade_recovery',code='UPGRADE_RECOVERY_START_FAILED',error=exc)
-                tasks.append(asyncio.create_task(repeated('download_retention',upgrade.maintain,3600)))
-                tasks.append(asyncio.create_task(repeated('upgrade_schedule',upgrade.tick,30)))
+                # Upgrade recovery, retention and scheduling belong to the
+                # persistent control daemon, independently of business startup.
                 if transport:
                     tasks.append(asyncio.create_task(repeated('inbox',inbox.poll_once,.5)))
                 # Expiry needs no transport; reconciliation continues while sending is paused.
@@ -212,7 +216,7 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
     @app.middleware('http')
     async def authenticated(request:Request,call_next):
         path=request.url.path
-        public=path.startswith(('/api/agent/tools/','/api/tools/')) or path in ('/api/auth/sso-config','/api/auth/sso','/api/health','/api/health/live','/api/health/ready','/api/health/automation')
+        public=path.startswith(('/api/agent/tools/','/api/tools/')) or path in ('/api/auth/sso-config','/api/auth/sso','/api/auth/business-sso','/api/health','/api/health/live','/api/health/ready','/api/health/automation')
         if path.startswith('/api/') and not public:
             supplied=request.headers.get('Authorization','')
             token=supplied[7:] if supplied.startswith('Bearer ') else request.headers.get('X-Auth-Token','')
@@ -257,6 +261,7 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
                 "dev_user_name": auth.config.dev_user_name if dev else "",
                 "dev_nick_name": auth.config.dev_nick_name if dev else ""}
     @app.post('/api/auth/sso')
+    @app.post('/api/auth/business-sso')
     def sso(body:dict=Body(default_factory=dict)):
         try:user=auth.verify_sso(body)
         except AuthError as exc:return JSONResponse({'ok':False,'hint':str(exc)},status_code=401 if auth.configured else 503)

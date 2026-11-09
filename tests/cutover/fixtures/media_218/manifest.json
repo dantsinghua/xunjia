@@ -1,0 +1,39 @@
+{
+  "synthetic_only": true,
+  "wheel_version": "2.2.18",
+  "wheel_sha256": "214b550a72ecdbc5c564352e9ad6d1f09a369d52e6560793d4a33457d7598c8d",
+  "generator_sha256": "91c9c789c27ec6ceeaa94930cd2b4de7f92e2c2b7131ec09ecca2676dfea2eb3",
+  "sql_sha256": "454b972810e499517411a61cbf586d6d3e42fda98845fb23184c5da91c40b03f",
+  "sql_bytes": 8215,
+  "tables": [
+    "replica_deadline",
+    "replica_policy",
+    "replica_provenance",
+    "replica_scan",
+    "tx_cursor",
+    "tx_event",
+    "tx_event_control",
+    "tx_event_route",
+    "tx_message",
+    "tx_outbox",
+    "tx_packet",
+    "tx_publication",
+    "tx_source"
+  ],
+  "writer": "real 2.2.18 _Store.event/packet/Codec.unpack/stage after explicit opt-in",
+  "binding": {
+    "owner_user_id": "synthetic-legacy-owner",
+    "account_uid": "synthetic-legacy-account",
+    "workbench_id": "synthetic-legacy-workbench",
+    "channel": "qidian",
+    "seal_key_hex": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b",
+    "sign_key_hex": "7373737373737373737373737373737373737373737373737373737373737373"
+  },
+  "start": 1800000000,
+  "source": "legacy-inline",
+  "stream": "legacy-stream",
+  "hashes": [
+    "46128db2271d552adda537498d56378a091a69cdd3df02d7873eb7ca00c96e3e",
+    "1d0e0780d7471889612cbbd48cc08beae190bd49f3bbbd23673935bdfb222c10"
+  ]
+}

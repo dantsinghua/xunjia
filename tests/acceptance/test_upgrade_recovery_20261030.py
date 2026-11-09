@@ -241,6 +241,7 @@ class SystemdBoundary:
         self.running = False
         self.stopped = False
         self.calls = []
+        self.exec_start = ''
 
     def __call__(self, command, **kwargs):
         argv = [str(part) for part in command]
@@ -250,6 +251,8 @@ class SystemdBoundary:
         name = Path(argv[0]).name
         if name == 'systemd-run':
             assert 'KillMode=control-group' in ' '.join(argv)
+            start = next(i for i,value in enumerate(argv) if value.endswith('/venv/bin/python'))
+            self.exec_start = ' '.join(argv[start:])
             self.running = not self.start_failure and not self.completed
             return SimpleNamespace(returncode=1 if self.start_failure else 0,
                                    stdout='', stderr='synthetic start failure' if self.start_failure else '')
@@ -261,6 +264,10 @@ class SystemdBoundary:
             return SimpleNamespace(returncode=1 if self.stop_failure else 0, stdout='', stderr='')
         if 'show' in argv:
             properties = {
+                'Id': 'xunjia-upgrade-apply-' + JOB + '.service',
+                'Names': 'xunjia-upgrade-apply-' + JOB + '.service',
+                'ControlGroup': '/system.slice/xunjia-upgrade-apply-' + JOB + '.service',
+                'ExecStart': self.exec_start,
                 'LoadState': 'not-found' if self.start_failure else 'loaded',
                 'ActiveState': 'active' if self.running else ('failed' if self.exit_code else 'inactive'),
                 'SubState': 'running' if self.running else 'dead',
@@ -277,7 +284,7 @@ class SystemdBoundary:
 
 
 def run_installer(supervisor, installed, monkeypatch, boundary, *, timeout=0):
-    wrapper = installed.prefix / 'state/upgrade/jobs' / JOB / 'apply.py'
+    wrapper = installed.prefix / 'state/upgrade/jobs' / JOB / 'upgrade_subprocess.py'
     write(wrapper, '# synthetic apply wrapper; never executed\n', 0o600)
     monkeypatch.setattr(subprocess, 'run', boundary)
     monkeypatch.setattr(supervisor.time, 'sleep', lambda *_: None)

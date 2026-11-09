@@ -9,6 +9,8 @@ from server.auth import AuthConfig,AuthUser
 from server.app import create_app
 from server.quote_control import QuoteControl,check_database
 CREDS={'account':'synthetic-market','cookie':'sid=synthetic-cookie','sid':'synthetic-sid','device_id':'synthetic-device','password':''}
+def revision_body(control, body=None):
+    return {**(body or {}),'expected_revision':control.status('manager')['revision']}
 @pytest.fixture
 def setup(tmp_path):
     seen={'probe':0,'session':0,'closed':0}
@@ -32,28 +34,28 @@ def test_auth_required(setup,method,path,body):
 def test_any_signed_in_user_can_change_shared_source(setup,method,path):
     c,control,headers,_=setup
     save_quote(CREDS,control.directory)
-    result=c.request(method,path,json=CREDS if method=='PUT' else {},headers=headers['viewer'])
+    result=c.request(method,path,json=revision_body(control,CREDS if method=='PUT' else {}),headers=headers['viewer'])
     assert result.status_code==200, result.text
 def test_save_public_flags_blank_retains_no_autostart(setup):
     c,control,headers,seen=setup
-    result=c.put('/api/im/quote',json=CREDS,headers=headers['manager'])
+    result=c.put('/api/im/quote',json=revision_body(control,CREDS),headers=headers['manager'])
     assert result.status_code==200
     for key in ('cookie','sid','device_id'):assert CREDS[key] not in result.text
     data=result.json()['data'];assert data['configured'] and 'can_manage' not in data
     assert data['collector_state']=='stopped' and seen['session']==0
-    assert c.put('/api/im/quote',json={'account':'renamed','cookie':'','sid':'','device_id':''},headers=headers['manager']).status_code==200
+    assert c.put('/api/im/quote',json=revision_body(control,{'account':CREDS['account'],'cookie':'','sid':'','device_id':''}),headers=headers['manager']).status_code==200
     saved=snapshot(control.directory)
-    assert saved['account']=='renamed' and saved['cookie']==CREDS['cookie']
+    assert saved['account']==CREDS['account'] and saved['cookie']==CREDS['cookie']
 def test_invalid_update_has_no_partial_writes(setup):
     c,control,headers,_=setup
     save_quote(CREDS,control.directory)
     for body in ({'account':'changed','cookie':'bad\r\nHeader: x'},{'cookie':True},{'unsupported':'x'}):
-        assert c.put('/api/im/quote',json=body,headers=headers['manager']).status_code==400
+        assert c.put('/api/im/quote',json=revision_body(control,body),headers=headers['manager']).status_code==400
         assert snapshot(control.directory)==CREDS
 def test_probe_does_not_persist_or_start(setup):
     c,control,headers,seen=setup
     save_quote(CREDS,control.directory)
-    result=c.post('/api/im/quote/test',json={'cookie':'sid=synthetic-new'},headers=headers['manager'])
+    result=c.post('/api/im/quote/test',json=revision_body(control,{'cookie':'sid=synthetic-new'}),headers=headers['manager'])
     assert result.status_code==200 and result.json()['data']['ok']
     assert result.json()['data']['saved'] is False
     assert snapshot(control.directory)['cookie']==CREDS['cookie']
@@ -61,11 +63,11 @@ def test_probe_does_not_persist_or_start(setup):
 def test_start_idempotent_stop_closes_and_preserves_data(setup):
     c,control,headers,seen=setup
     save_quote(CREDS,control.directory)
-    for _ in range(2):assert c.post('/api/im/quote/start',headers=headers['manager']).status_code==200
+    for _ in range(2):assert c.post('/api/im/quote/start',json=revision_body(control),headers=headers['manager']).status_code==200
     assert seen['session']==1
     assert c.get('/api/im/quote',headers=headers['manager']).json()['data']['collector_active']
-    assert c.put('/api/im/quote',json={'cookie':'new'},headers=headers['manager']).status_code==400
-    assert c.post('/api/im/quote/test',json={},headers=headers['manager']).json()['data']['wss_open']
+    assert c.put('/api/im/quote',json=revision_body(control,{'cookie':'new'}),headers=headers['manager']).status_code==400
+    assert c.post('/api/im/quote/test',json=revision_body(control),headers=headers['manager']).json()['data']['wss_open']
     assert seen['probe']==0
     assert c.post('/api/im/quote/stop',headers=headers['manager']).status_code==200
     assert seen['closed']==1
@@ -73,12 +75,12 @@ def test_start_idempotent_stop_closes_and_preserves_data(setup):
     assert json.loads((control.directory/'collector-state.json').read_text())=={'enabled':False}
 def test_reader_not_configured_is_not_success(setup):
     c,control,headers,seen=setup;save_quote(CREDS,control.directory);control.reader=None
-    r=c.post('/api/im/quote/start',headers=headers['manager'])
+    r=c.post('/api/im/quote/start',json=revision_body(control),headers=headers['manager'])
     assert r.status_code==400 and 'XUNJIA_QUOTE_SOURCE' in r.text and seen['session']==0
 def test_schema_failure_is_not_started(setup):
     c,control,headers,seen=setup;save_quote(CREDS,control.directory)
     control._db_check=lambda:{'ok':False,'note':'synthetic missing cnbd_date','code':'QUOTE_SCHEMA_MIGRATION_REQUIRED'}
-    r=c.post('/api/im/quote/start',headers=headers['manager'])
+    r=c.post('/api/im/quote/start',json=revision_body(control),headers=headers['manager'])
     assert r.status_code==400 and 'cnbd_date' in r.text and seen['session']==0
 def test_every_user_sees_account_but_not_secrets(setup):
     c,control,headers,_=setup;save_quote(CREDS,control.directory)
@@ -99,8 +101,8 @@ def test_cross_controller_lease(tmp_path):
         values=dict(directory=tmp_path,reader=object(),session=session,db_check=lambda:{'ok':True})
         a,b=QuoteControl(**values),QuoteControl(**values);save_quote(CREDS,tmp_path)
         try:
-            await a.start('manager')
-            with pytest.raises(ValueError,match='占用'):await b.start('manager')
+            await a.start('manager',revision_body(a))
+            with pytest.raises(ValueError,match='占用'):await b.start('manager',revision_body(b))
         finally:await a.stop('manager')
-        await b.start('manager');await b.stop('manager')
+        await b.start('manager',revision_body(b));await b.stop('manager')
     asyncio.run(run())

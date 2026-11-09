@@ -4,7 +4,7 @@ This deliberately favors simple, deterministic ordering for a small trader
 workbench over a distributed lock service. The legacy schema is never touched.
 """
 from __future__ import annotations
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 import hashlib
 import json
@@ -29,6 +29,36 @@ def identity(value, label="identifier", size=160):
     return value
 def new_id():
     return uuid.uuid4().hex
+
+def native_delivered(command):
+    """Prove immutable content delivery without asserting its native time."""
+    if not command or command['state'] != 'SENT' or not command['native_id']:
+        return False
+    result = json.loads(command['result_json'])
+    decision = result.get('adjudication', {})
+    if decision.get('active'):
+        if decision.get('status') != 'SENT' or decision.get('native_id') != command['native_id']:
+            return False
+    elif result.get('conflict') or result.get('native_id_conflict'):
+        return False
+    return hashlib.sha256(encoded(json.loads(command['body_json'])).encode()).hexdigest() == command['content_hash']
+
+def native_sent_at(command):
+    """Return only a trusted native time consistent with the active decision.
+
+    Original native columns and receipt audits remain immutable evidence. A
+    human selecting a different native message does not manufacture its time.
+    """
+    if not command or command['state'] != 'SENT' or not command['native_id']:
+        return None
+    stamp = command['sent_at']
+    if type(stamp) not in (int, float) or not math.isfinite(stamp):return None
+    result = json.loads(command['result_json'])
+    if result.get('native_time_conflict'):return None
+    decision = result.get('adjudication', {})
+    if decision.get('active') and (decision.get('status') != 'SENT'
+            or decision.get('native_id') != command['native_id']):return None
+    return stamp
 REPLY_KEYS = ("state", "text", "source_text", "source_direction", "sender_id", "ts", "source_ext_msg_id")
 _REPLY_LIMITS = {"text": 2000, "source_text": 4000, "sender_id": 128, "source_ext_msg_id": 128, "ts": 64}
 _reply_column_warned = False
@@ -100,14 +130,21 @@ class Store:
         self.db.initialize(statements(mysql=self.db.mysql))
     @contextmanager
     def write(self, owner):
-        identity(owner, "owner")
+        with self.write_related(owner) as tx:
+            yield tx
+    @contextmanager
+    def write_related(self, owner, related=()):
+        """Acquire every affected owner before any binding or business row."""
+        owners = sorted({identity(owner, "owner"), *(identity(value, "owner") for value in related)})
         with self.db.transaction() as tx:
             query = ("INSERT IGNORE INTO xj2_owner(owner_id,control_version,send_allowed) VALUES(?,1,1)"
                      if tx.mysql else
                      "INSERT INTO xj2_owner(owner_id,control_version,send_allowed) VALUES(?,1,1) ON CONFLICT(owner_id) DO NOTHING")
-            tx.execute(query, (owner,))
             lock = " FOR UPDATE" if tx.mysql else ""
-            tx.execute("SELECT owner_id FROM xj2_owner WHERE owner_id=?" + lock, (owner,)).fetchone()
+            for who in owners:
+                if who == owner:tx.execute(query, (who,))
+                if not tx.execute("SELECT owner_id FROM xj2_owner WHERE owner_id=?" + lock, (who,)).fetchone():
+                    raise InvalidFact('Related owner changed; retry the operation')
             yield tx
             tx.execute("UPDATE xj2_owner SET projection_version=projection_version+1 WHERE owner_id=?", (owner,))
     def _account_reset(self,tx,owner,account_uid,*,workbench_id=None,applied_only=False):
@@ -382,7 +419,8 @@ class Store:
         return mid, tid
     def ingest(self, owner, thread_id, *, event_id, source_seq, text, trade_day,
                occurred_at=None, direction="in", historical=False, native_id=None, kind="message", target_event_id=None,
-               reply=None):
+               reply=None, _tx=None, manual_fence_id=None, manual_fence_version=0, manual_outbound=False,
+               intake_binding=None, intake_created_at=None):
         """Commit raw text immediately, independently of model/command state.
 
         reply is quote context only: excluded from content_hash and replay
@@ -396,20 +434,35 @@ class Store:
         iso_day(trade_day)
         if type(source_seq) is not int or source_seq < 0:
             raise InvalidFact("Invalid source sequence")
-        if not isinstance(text, str) or len(text) > 20000 or type(historical) is not bool:
+        separate_control = manual_outbound and (direction == 'out' or bool(manual_fence_id))
+        if (not isinstance(text, str) or type(historical) is not bool
+                or len(text) > 20000 and not separate_control):
             raise InvalidFact("Invalid raw message")
         if direction not in ("in", "out"):
             raise InvalidFact("Invalid message direction")
         if native_id is not None:
             identity(native_id, "native id")
-        stamp = self.clock() if occurred_at is None else occurred_at
+        # Zero denotes an absent native timestamp; arrival time is not causality.
+        stamp = 0 if occurred_at is None else occurred_at
         if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
             raise InvalidFact("Invalid message timestamp")
         payload = dict(event_id=event_id, source_seq=source_seq, text=text, trade_day=trade_day,
                        occurred_at=occurred_at, direction=direction, historical=historical, native_id=native_id, kind=kind,target_event_id=target_event_id)
         digest = hashlib.sha256(encoded(payload).encode()).hexdigest()
-        with self.write(owner) as tx:
+        if manual_fence_id:
+            identity(manual_fence_id, 'receiver manual fence')
+            if type(manual_fence_version) is not int or manual_fence_version < 1:
+                raise InvalidFact('Invalid receiver manual fence')
+        if separate_control and _tx is not None:
+            raise InvalidFact('Manual control requires its own durable transaction')
+        def ingest_tx(tx, *, control_only=False):
             thread = self._thread(tx, owner, thread_id)
+            retired_context = False
+            if intake_binding is not None:
+                selected = self.require_binding(tx, owner)
+                if any(selected[key] != value or thread[key] != value for key, value in intake_binding.items()):
+                    raise PermissionError('Collector/account binding changed during intake')
+                retired_context = intake_created_at < json.loads(selected['config_json']).get('context_started_at', 0)
             stored_reply = self._reply_available(tx)
             previous = tx.execute("SELECT * FROM xj2_message WHERE thread_id=? AND event_id=?", (thread_id, event_id)).fetchone()
             def fill_reply():
@@ -442,20 +495,54 @@ class Store:
                 target=tx.execute("SELECT message_id FROM xj2_message WHERE thread_id=? AND event_id=?",(thread_id,target_event_id)).fetchone()
                 if not target:raise InvalidFact("Correction target is not in this counterparty thread")
                 target_id=target['message_id']
+            old_source = self.source_before_reset(tx, thread, source_seq)
+            if control_only:
+                # Claims and pause share the owner lock and survive a later
+                # content INSERT failure. Replays cannot revoke manual resume.
+                facts = {key: value for key, value in payload.items() if key != 'historical'}
+                claims = [('event', event_id, hashlib.sha256(encoded(facts).encode()).hexdigest())]
+                if direction == 'out' and native_id:
+                    claims.append(('native', native_id, hashlib.sha256(text.encode()).hexdigest()))
+                pending = []; applied = False
+                for scope, key, content in claims:
+                    audit_id = hashlib.sha256(encoded(['manual-control', thread_id, scope, key]).encode()).hexdigest()
+                    previous_control = tx.execute('SELECT data_json FROM xj2_audit WHERE audit_id=?', (audit_id,)).fetchone()
+                    if previous_control:
+                        if json.loads(previous_control['data_json'])['content_hash'] != content:
+                            raise InvalidFact('Replayed manual control has different native content')
+                        applied = True
+                    else:
+                        pending.append((audit_id, scope, content))
+                for audit_id, scope, content in pending:
+                    tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES(?,?,?,?,?,?)',
+                               (audit_id, owner, 'native_manual_control', thread_id, self.clock(),
+                                encoded({'scope': scope, 'content_hash': content})))
+                if not applied:
+                    if manual_fence_id and not old_source and not retired_context:
+                        tx.execute('UPDATE xj2_thread SET receiver_fence_id=?,receiver_fence_version=? WHERE thread_id=? AND receiver_fence_version<=?',
+                                   (manual_fence_id,manual_fence_version,thread_id,manual_fence_version))
+                    if direction == 'out' and not old_source and not historical and not retired_context:
+                        for member in tx.execute('SELECT member_id FROM xj2_peer WHERE thread_id=?',(thread_id,)).fetchall():
+                            tx.execute('UPDATE xj2_peer SET send_allowed=0,control_version=control_version+1 WHERE member_id=?',(member['member_id'],))
+                            self._cancel_commands(tx,member_id=member['member_id'],reason='NATIVE_HUMAN_MESSAGE')
+                return None
+            if manual_fence_id and not separate_control and not old_source:
+                tx.execute('UPDATE xj2_thread SET receiver_fence_id=?,receiver_fence_version=? WHERE thread_id=? AND receiver_fence_version<=?',
+                           (manual_fence_id,manual_fence_version,thread_id,manual_fence_version))
             message_id = new_id()
             revision = thread["ingest_revision"] + 1
             columns = "message_id,thread_id,event_id,content_hash,source_seq,ingest_revision,direction,kind,text,native_id,occurred_at,received_at,trade_day,historical,target_id"
             values = [message_id, thread_id, event_id, digest, source_seq, revision, direction, kind, text,
-                      native_id, stamp, self.clock(), trade_day, int(historical), target_id]
+                      native_id, stamp, self.clock(), trade_day, int(historical or retired_context), target_id]
             if stored_reply:
                 columns += ",reply_json"
                 values.append(None if reply is None else encoded(reply))
             tx.execute("INSERT INTO xj2_message(" + columns + ") VALUES(" + ",".join("?" * len(values)) + ")", tuple(values))
             first = thread["pending_since"] if thread["pending_since"] is not None else self.clock()
             tx.execute("UPDATE xj2_thread SET ingest_revision=?,pending_since=?,last_ingest_at=? WHERE thread_id=?", (revision, first, self.clock(), thread_id))
-            if direction == 'in' and not historical:
+            if direction == 'in' and not historical and not retired_context:
                 tx.execute("UPDATE xj2_thread SET source_watermark=CASE WHEN source_watermark<? THEN ? ELSE source_watermark END WHERE thread_id=?",(source_seq,source_seq,thread_id))
-            if target_id and not historical and not self.source_before_reset(tx,thread,source_seq):
+            if target_id and not historical and not retired_context and not self.source_before_reset(tx,thread,source_seq):
                 touched=[]
                 members=self._evidence_dependents(tx,thread_id,target_id)
                 for member in members:
@@ -466,6 +553,17 @@ class Store:
                         self._cancel_commands(tx,member_id=member['member_id'],reason='SOURCE_CORRECTED')
                 self._refresh_groups(tx,owner,touched)
             return message_id
+        if separate_control:
+            with self.write(owner) as tx:
+                previous_message = ingest_tx(tx, control_only=True)
+            if previous_message is not None:
+                return previous_message
+        # A trusted new manual event has already committed its idempotent pause.
+        # Reject oversized storage without undoing that control or relaxing the cap.
+        if len(text) > 20000:
+            raise InvalidFact("Invalid raw message")
+        with (self.write(owner) if _tx is None else nullcontext(_tx)) as tx:
+            return ingest_tx(tx)
     def messages(self, owner, thread_id, *, after_revision=0, limit=200):
         if type(limit) is not int or not 1 <= limit <= 500:
             raise InvalidFact("Raw message page size must be 1..500")
@@ -615,7 +713,7 @@ class Store:
                 continue
             row['body']=body;live.append(row)
             if (row['member_id']==member['member_id'] and body.get('settlement_question')==target
-                    and row['state']=='SENT' and row['sent_at'] is not None and row['native_id']):
+                    and native_sent_at(row) is not None):
                 sent=tx.execute("SELECT message_id FROM xj2_message WHERE thread_id=? AND direction='out' AND native_id=? AND text=?",
                                 (member['thread_id'],row['native_id'],body['text'])).fetchone()
                 if sent and not tx.execute("SELECT message_id FROM xj2_message WHERE target_id=? AND historical=0 LIMIT 1",
@@ -686,11 +784,11 @@ class Store:
         for message in messages:
             if message['kind']!='message' or message['direction']!='out' or message['historical'] or not message['native_id']:
                 continue
-            commands=tx.execute("SELECT command_id,body_json,content_hash,native_id FROM xj2_command WHERE thread_id=? AND native_id=? AND state='SENT' AND account_epoch=?",
+            commands=tx.execute("SELECT * FROM xj2_command WHERE thread_id=? AND native_id=? AND state='SENT' AND account_epoch=?",
                                 (thread_id,message['native_id'],epoch)).fetchall()
             if len(commands)!=1:continue
             command=commands[0];body=json.loads(command['body_json'])
-            if (body['kind']=='MANUAL' or body['text']!=message['text'] or command['native_id']!=message['native_id']
+            if (native_sent_at(command) is None or body['kind']=='MANUAL' or body['text']!=message['text'] or command['native_id']!=message['native_id']
                     or hashlib.sha256(encoded(body).encode()).hexdigest()!=command['content_hash']):continue
             # Captured native events and command bodies hash different objects.
             # A receipt may reuse an earlier raw row; that raw hash stays intact.
@@ -749,10 +847,10 @@ class Store:
                 # current receipt in its transaction before deriving a day.
                 peer['reconfirm_sent_at'] = None
                 if peer['reconfirm_day'] and peer['reconfirm_command_id']:
-                    sent = tx.execute("SELECT sent_at FROM xj2_command WHERE command_id=? AND member_id=? AND state='SENT'",
+                    sent = tx.execute("SELECT * FROM xj2_command WHERE command_id=? AND member_id=? AND state='SENT'",
                                       (peer['reconfirm_command_id'], peer['member_id'])).fetchone()
                     if sent:
-                        peer['reconfirm_sent_at'] = sent['sent_at']
+                        peer['reconfirm_sent_at'] = native_sent_at(sent)
             snapshot = {"thread_id": thread_id, "from_revision": thread["analyzed_revision"],
                         "through_revision": through, "messages": raw, "members": peers,
                         "context_messages": self.settings.context_messages,
@@ -804,7 +902,7 @@ class Store:
                     raise InvalidFact("Quote confirmation must match this member's current trading date")
                 if day is not None and member["reconfirm_day"]:
                     command = tx.execute("SELECT * FROM xj2_command WHERE command_id=? AND member_id=? AND state='SENT'", (member["reconfirm_command_id"], member["member_id"])).fetchone()
-                    if not command or not any(m["received_at"] >= command["sent_at"] for m in fresh):
+                    if native_sent_at(command) is None or not any(self._after_native_question(m, native_sent_at(command)) for m in fresh):
                         raise InvalidFact("Cross-day confirmation requires an actually sent reconfirmation question and a new reply")
             previous_sequence = -1
             for ref in previous.evidence.get(key, []):
@@ -813,6 +911,13 @@ class Store:
                     previous_sequence = max(previous_sequence, old["source_seq"])
             if max(m["source_seq"] for m in fresh) < previous_sequence:
                 raise InvalidFact("Late older evidence cannot overwrite a newer field value")
+    @staticmethod
+    def _after_native_question(message, sent_at):
+        occurred, received = message.get('occurred_at'), message.get('received_at')
+        return (all(type(value) in (int, float) and math.isfinite(value) and value > 0
+                    for value in (sent_at, occurred, received))
+                and sent_at <= occurred <= received)
+
     def _reconfirmed_observation(self, tx, member, analysis, observation, raw_messages):
         changes, evidence = observation['changes'], observation['evidence']
         if (not member['reconfirm_day'] or not isinstance(changes, dict) or not isinstance(evidence, dict)
@@ -822,15 +927,15 @@ class Store:
         refs = evidence.get('price')
         if not isinstance(refs, list):
             return observation  # The normal field validator will report malformed evidence.
-        command = tx.execute("SELECT sent_at FROM xj2_command WHERE command_id=? AND member_id=? AND state='SENT'",
+        command = tx.execute("SELECT * FROM xj2_command WHERE command_id=? AND member_id=? AND state='SENT'",
                              (member['reconfirm_command_id'], member['member_id'])).fetchone()
-        if not command or command['sent_at'] is None:
+        if native_sent_at(command) is None:
             return observation
         fresh = [ref for ref in refs if isinstance(ref, str) and ref in raw_messages
                  and raw_messages[ref]['direction'] == 'in' and not raw_messages[ref]['historical']
                  and raw_messages[ref]['ingest_revision'] > analysis['from_revision']
                  and raw_messages[ref]['trade_day'] == member['reconfirm_day']
-                 and raw_messages[ref]['received_at'] >= command['sent_at']]
+                 and self._after_native_question(raw_messages[ref], command['sent_at'])]
         if not fresh:
             return observation
         return {**observation, 'changes': {**changes, 'confirmed_day': member['reconfirm_day']},

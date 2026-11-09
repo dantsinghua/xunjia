@@ -114,7 +114,8 @@ def test_unknown_and_raising_uploads_do_not_block_later_tasks(backlog, monkeypat
     assert Counter(visited) == Counter(backlog.identities)
 
 
-def test_real_upload_keeps_unknown_and_sending_untouched_while_servicing_the_backlog(backlog, monkeypatch):
+@pytest.mark.parametrize('live_executor',[False,True])
+def test_real_upload_preserves_uncertainty_and_live_claims_while_servicing_the_backlog(backlog, monkeypatch, live_executor):
     config = backlog.prefix / 'config'
     gateway = config / 'institution.json'
     gateway.write_text(json.dumps({'base_url': 'https://synthetic.invalid', 'auth_file': 'auth.json'}))
@@ -138,6 +139,9 @@ def test_real_upload_keeps_unknown_and_sending_untouched_while_servicing_the_bac
     preserved = {}
     for identity, state in zip(backlog.identities[:2], ('unknown', 'sending')):
         record = {'state': state, 'sha256': 'a' * 64, 'at': 1, 'queue': 'xjup_158_logs'}
+        if state=='sending' and live_executor:
+            from deploy.process_identity import owner_identity
+            record['executor']=owner_identity()
         backlog.store.set('log_delivery:' + identity, record)
         preserved[identity] = record
     original = automation.upload_log
@@ -151,7 +155,9 @@ def test_real_upload_keeps_unknown_and_sending_untouched_while_servicing_the_bac
     assert Counter(uploaded) == Counter(backlog.identities[2:]), 'Unknown or identical already-uploaded logs must not be resent'
     assert queues == ['xjup_158_logs'] * 10
     for identity, record in preserved.items():
-        assert UpgradeStore(backlog.store.root).get('log_delivery:' + identity) == record
+        expected=record if record['state']!='sending' or live_executor else {
+            **record,'state':'unknown','code':'LOG_UPLOAD_EXECUTOR_UNPROVEN'}
+        assert UpgradeStore(backlog.store.root).get('log_delivery:' + identity) == expected
 
 
 def test_previously_active_older_job_is_revisited_after_it_becomes_terminal(tmp_path, monkeypatch):

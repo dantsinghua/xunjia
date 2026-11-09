@@ -148,7 +148,11 @@ def test_generated_reply_code_and_application_validate_the_same_natural_contract
     assert expected['our_price']['value'] == '1.55'
 
 
-def test_real_reply_context_marks_history_only_after_proving_the_actual_sent_command(desk):
+def test_real_reply_context_marks_history_only_after_proving_the_actual_sent_command(desk,monkeypatch):
+    # DPR03 requires a native timestamp; receipt arrival time is not send proof.
+    app,_,_,native,_=desk
+    original_send=native.send
+    monkeypatch.setattr(native,'send',lambda command:{**original_send(command),'executed_at':app.state.repository.clock()})
     case = reply_case(desk)
     engine = case.app.state.negotiation_engine
     store = case.app.state.repository
@@ -160,6 +164,7 @@ def test_real_reply_context_marks_history_only_after_proving_the_actual_sent_com
         command = tx.execute('SELECT * FROM xj2_command WHERE command_id=?', (own['command_id'],)).fetchone()
         message = tx.execute('SELECT * FROM xj2_message WHERE message_id=?', (own['message_id'],)).fetchone()
     assert command['state'] == 'SENT'
+    assert command['sent_at'] is not None
     assert command['native_id'] == message['native_id'] == own['native_id']
     assert message['thread_id'] == case.peer['thread_id'] and message['direction'] == 'out'
     body = validate_plan(context, natural_plan('3.15', '之前{our_last_quote}，现在我调整到{own_quote}。'))
@@ -187,11 +192,19 @@ def test_ordinary_engine_send_rejects_even_an_economically_valid_unbound_old_dif
     assert len(case.native.sent) == 1
 
 
-@pytest.mark.parametrize('violation', ['unknown_receipt', 'forged_command_hash', 'previous_account_epoch'])
-def test_real_context_never_promotes_unproven_sent_history_to_a_public_reference(desk, violation):
+@pytest.mark.parametrize('violation', ['unknown_receipt', 'forged_command_hash', 'previous_account_epoch','missing_native_time'])
+def test_real_context_never_promotes_unproven_sent_history_to_a_public_reference(desk, violation,monkeypatch):
+    if violation!='missing_native_time':
+        app,_,_,native,_=desk
+        original_send=native.send
+        monkeypatch.setattr(native,'send',lambda command:{**original_send(command),'executed_at':app.state.repository.clock()})
     case = reply_case(desk)
     engine = case.app.state.negotiation_engine
     store = case.app.state.repository
+    with store.db.transaction(write=False) as tx:
+        before=engine._reply_context(tx,HTTP_OWNER,case.peer['member_id'],
+            engine.commands._basis(tx,HTTP_OWNER,case.peer['member_id'],True))
+    assert before['our_quote']['verified_sent'] is (violation!='missing_native_time')
     with store.write(HTTP_OWNER) as tx:
         own = tx.execute("SELECT command_id FROM xj2_command WHERE thread_id=? AND state='SENT'",
                          (case.peer['thread_id'],)).fetchone()
@@ -199,7 +212,7 @@ def test_real_context_never_promotes_unproven_sent_history_to_a_public_reference
             tx.execute("UPDATE xj2_command SET state='UNKNOWN' WHERE command_id=?", (own['command_id'],))
         elif violation == 'forged_command_hash':
             tx.execute('UPDATE xj2_command SET content_hash=? WHERE command_id=?', ('e'*64, own['command_id']))
-        else:
+        elif violation=='previous_account_epoch':
             tx.execute('UPDATE xj2_command SET account_epoch=-1 WHERE command_id=?', (own['command_id'],))
     with store.db.transaction(write=False) as tx:
         context = engine._reply_context(tx, HTTP_OWNER, case.peer['member_id'],

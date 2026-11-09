@@ -1,10 +1,12 @@
 <script setup lang="ts">
 /** 个人策略模板：保存后仅供新批次预览参考，不构成发送授权。 */
-import { reactive, watch } from 'vue'
+import { onBeforeUnmount, reactive, watch } from 'vue'
 import { App } from 'ant-design-vue'
 import { api } from '../api'
 import { STRATEGY_DEFAULT, type Strategy } from '../lib/types'
 import { useBodyScrollLock } from '../lib/useModal'
+import { imBoundAccount } from '../lib/imLink'
+import { authUserId } from '../lib/http'
 
 const props = defineProps<{ open: boolean; value: Strategy }>()
 const emit = defineEmits<{ (e: 'close'): void; (e: 'saved', s: Strategy): void }>()
@@ -12,7 +14,13 @@ const { message } = App.useApp()
 useBodyScrollLock(() => props.open)
 
 const draft = reactive<Strategy>({ ...props.value })
-watch(() => props.open, (o) => { if (o) Object.assign(draft, props.value) })
+let saveGeneration = 0
+function bindingScope() { const b = imBoundAccount.value; return JSON.stringify([authUserId(), b?.context_id, b?.workbench_id, b?.account_uid, b?.version]) }
+watch(() => [props.open, bindingScope()] as const, ([open]) => {
+  saveGeneration++
+  if (open) Object.assign(draft, props.value)
+}, { flush: 'sync' })
+onBeforeUnmount(() => { saveGeneration++ })
 
 interface Item { key: keyof Strategy; label: string; desc: string; min: number; max: number; step: number; unit: string }
 const ITEMS: Item[] = [
@@ -28,7 +36,10 @@ function dec(it: Item) { const v = draft[it.key] as number; (draft[it.key] as nu
 
 function reset() { Object.assign(draft, STRATEGY_DEFAULT, { templateId: props.value.templateId || 'personal' }) }
 async function save() {
+  if (!imBoundAccount.value) { message.info('请先在系统设置中绑定本人消息账号，再保存个人策略；公共行情不受影响。'); return }
+  const request = ++saveGeneration, key = bindingScope()
   const r = await api.saveStrategy({ ...draft, templateId: draft.templateId || 'personal' })
+  if (request !== saveGeneration || key !== bindingScope() || !props.open) return
   if (!r.ok) { message.error(r.hint || '保存失败'); return }
   message.success('模板已保存，请在新批次预览中核对并确认')
   emit('saved', r.data)

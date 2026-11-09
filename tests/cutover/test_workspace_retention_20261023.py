@@ -36,7 +36,12 @@ def test_switch_archives_projection_and_retains_original_facts(selection, state)
         assert retained['cancel_requested'] == int(state in ('PENDING', 'UNKNOWN'))
     assert not store.binding_for(OWNER)['bot_enabled']
     assert s['api'].get('/api/monitor/counterparties').json()['data'] == []
-    assert s['api'].get('/api/im/commands/unknown').json()['data'] == []
+    unresolved=s['api'].get('/api/im/commands/unknown').json()['data']
+    if state in ('PENDING','UNKNOWN'):
+        assert len(unresolved)==1 and unresolved[0]['cmd_id']=='old-command'
+        assert unresolved[0]['retired'] is True and unresolved[0]['status']==state.lower()
+        assert (unresolved[0]['account_uid'],unresolved[0]['workbench_id'])==('account-a','wb-a')
+    else:assert unresolved==[]
 
 
 def test_retired_transport_keeps_unknown_download_and_upload_bytes(selection):
@@ -348,7 +353,7 @@ def test_same_uid_http_monitor_cursor_export_and_capacity_start_empty(selection)
     assert export.status_code == 200, export.text
     assert len(list(load_workbook(BytesIO(export.content), read_only=True).active.values)) == 1
     s['repository'].ingest(OWNER, tid, event_id='new-visible', source_seq=3,
-        text='new current message', trade_day='2026-10-23')
+        text='new current message', trade_day='2026-10-23', occurred_at=s['clock'][0])
     chat = s['api'].get('/api/monitor/chat?cp=old-peer&limit=1').json()['data']
     assert [item['text'] for item in chat['messages']] == ['new current message']
     assert not chat['hasMore'] and chat['nextCursor'] is None

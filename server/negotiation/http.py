@@ -13,7 +13,7 @@ from fastapi import APIRouter,Body,Query,Request,HTTPException
 from fastapi.responses import Response,StreamingResponse
 from .prices import InvalidFact,number,comparison
 from .service import digest
-from .store import encoded
+from .store import encoded, native_sent_at
 from .application_store import status_label as label
 from ..market import parse_filter
 from ..quote_runtime import public_static
@@ -53,10 +53,6 @@ def router(service,market,tools,transport,*,collector_selection=None):
         a=adapters.get((b['owner_user_id'],b['account_uid'],route))
         if a is None:raise InvalidFact('传输适配器尚未配置')
         return a
-    def current_command(who,command_id):
-        row=commands.get(who,command_id)
-        with store.db.transaction(write=False) as tx:store.require_current_thread(tx,who,row['thread_id'])
-        return row
     @r.get('/negotiation/capacity')
     def capacity(request:Request):
         b=bound(request)
@@ -156,12 +152,15 @@ def router(service,market,tools,transport,*,collector_selection=None):
         return submission(request,lambda:service.confirm(owner(request),body.get('batch_id'),body.get('expected_version'),body.get('request_id')))
     @r.get('/im/rfq/status')
     def rfq_status(request:Request):
-        bound(request);groups=store.group_rows(owner(request));items=[];sessions=[]
+        who=owner(request)
+        if store.binding_for(who) is None:
+            return {'ok':True,'data':{'engine':'v22','items':[],'sessions':[],'bound':False}}
+        groups=store.group_rows(who);items=[];sessions=[]
         for g in groups:
             if g['archived']:continue
             items.append({'code':g['bond_code'],'group_id':g['group_id'],'status':label(g),'summary':g['summary']})
             sessions.extend({'session_id':p['member_id'],'code':g['bond_code'],'status':label(g,p),'revision':p['version'],'command_id':p['pending_command_id'],'command_status':str(p['command_state'] or '').lower()} for p in g['peers'])
-        return {'ok':True,'data':{'engine':'v22','items':items,'sessions':sessions}}
+        return {'ok':True,'data':{'engine':'v22','items':items,'sessions':sessions,'bound':True}}
     @r.post('/bot/toggle')
     def bot(request:Request,body:dict=Body(default_factory=dict)):
         if body.get("status")=="正常":
@@ -282,23 +281,34 @@ def router(service,market,tools,transport,*,collector_selection=None):
         return {'ok':True,'data':{'archived_group':g['group_id']}}
     @r.get('/im/receipts/{command_id}')
     def receipt(request:Request,command_id:str):
-        row=current_command(owner(request),command_id);result=json.loads(row['result_json'])
+        row=commands.review(owner(request),command_id);result=json.loads(row['result_json'])
         reason=result.get('reason','')
         if not reason and row['state'] in ('FAILED','UNKNOWN'):
             reason=next((r.get('evidence','') for r in reversed(result.get('receipts',[]))
                          if r.get('status')==row['state']), '')
-        return {'ok':True,'data':{'cmd_id':command_id,'status':row['state'].lower(),'ok':row['state']=='SENT','reason':reason,'expected_result_hash':digest(result),'native_id':row['native_id']}}
+        proof = native_sent_at(row)
+        decision = result.get('adjudication', {})
+        selected = decision.get('native_id') if decision.get('active') else row['native_id']
+        if row['state']=='SENT' and proof is None:
+            reason = '发送结果已记录，但缺少与当前原生消息一致的可信时间；跨日确认需明确恢复发送后重新询问'
+        return {'ok':True,'data':{'cmd_id':command_id,'status':row['state'].lower(),'ok':row['state']=='SENT','reason':reason,'expected_result_hash':row['expected_result_hash'],'native_id':selected,
+            'verified_sent':proof is not None,'sent_at':proof,
+            'review_context':row['review_context'],'result':result,'reconcile_status':row['reconcile_status']}}
     @r.get('/im/commands/unknown')
     def unknown(request:Request):
-        return {'ok':True,'data':[{'cmd_id':c['command_id'],'peer_id':c['peer_id'],'text':c['text'],'created_at':c['created_at'],'expected_result_hash':digest(json.loads(c['result_json'])),'conflict':json.loads(c['result_json']).get('conflict',False)} for c in service.commands(owner(request)) if c['state']=='UNKNOWN']}
+        return {'ok':True,'data':[{'cmd_id':c['command_id'],'peer_id':c['review_context']['peer_id'],
+            'account_uid':c['review_context']['account_uid'],'workbench_id':c['review_context']['workbench_id'],
+            'retired':c['review_context']['retired'],'status':c['state'].lower(),
+            'text':json.loads(c['body_json']).get('text',''),'created_at':c['created_at'],
+            'expected_result_hash':c['expected_result_hash'],'review_context':c['review_context'],
+            'reconcile_status':c['reconcile_status'],
+            'conflict':json.loads(c['result_json']).get('conflict',False)}
+            for c in commands.unresolved(owner(request)) if c['state']=='UNKNOWN' or c['review_context']['retired']]}
     @r.post('/im/receipts/{command_id}/reconcile')
     def reconcile(request:Request,command_id:str,body:dict=Body(default_factory=dict)):
-        row=current_command(owner(request),command_id)
-        if not body.get('confirmed') or body.get('expected_result_hash')!=digest(json.loads(row['result_json'])):raise InvalidFact('请刷新原始执行证据后明确确认')
-        with store.db.transaction(write=False) as tx:thread=store._thread(tx,owner(request),row['thread_id'])
         status=str(body.get('status','')).upper()
         if status=='SENT' and not body.get('native_id'):raise InvalidFact('确认已发送必须提供原生消息ID，不可只凭文字推断')
-        value=commands.receipt(owner(request),command_id,account_uid=thread['account_uid'],peer_uid=thread['peer_uid'],content_hash=row['content_hash'],status=status,evidence=body.get('evidence'),native_id=body.get('native_id'))
+        value=commands.adjudicate(owner(request),command_id,confirmed=body.get('confirmed'),expected_result_hash=body.get('expected_result_hash'),status=status,evidence=body.get('evidence'),native_id=body.get('native_id'))
         return {'ok':True,'data':{'state':value,'needs_review':value=='UNKNOWN'}}
     def links_view(request):
         if (collector_selection and collector_selection.configured
@@ -374,7 +384,7 @@ def router(service,market,tools,transport,*,collector_selection=None):
         return market.page(owner(request),filter_spec=spec,before=before,before_uni=beforeUni,limit=limit)
     @r.post('/bonds/resolve')
     def resolve(request:Request,body:dict=Body(default_factory=dict)):
-        rows=market.resolve(owner(request),body.get('selection',body));return {'ok':True,'data':rows,'total':len(rows)}
+        return market.resolve_page(owner(request),body.get('selection',body))
     @r.get('/brokers')
     def brokers():return {'ok':True,'data':market.brokers_provider() if market.brokers_provider else []}
     @r.get('/bond-static/all')
@@ -396,8 +406,9 @@ def router(service,market,tools,transport,*,collector_selection=None):
         return tools.invoke(name,args)
     @r.get('/im/inquiry/floor')
     def floors(request:Request):
-        values=store.preferences(owner(request)).get('floors',{})
-        return {'ok':True,'data':{'items':[{'code':k,**v} for k,v in values.items()]}}
+        who=owner(request);has_binding=store.binding_for(who) is not None
+        values=store.preferences(who).get('floors',{}) if has_binding else {}
+        return {'ok':True,'data':{'items':[{'code':k,**v} for k,v in values.items()],'bound':has_binding}}
     def save_floor(who,codes,kind,value):
         if kind not in ('bp','yield'):raise InvalidFact('未知底价口径')
         n=number(str(value));codes=list(dict.fromkeys(codes))
@@ -419,7 +430,10 @@ def router(service,market,tools,transport,*,collector_selection=None):
         value=prefs.get('strategy')
         return {'templates':[value] if value else [],'active_template_id':value.get('template_id') if value else None,'system':value.get('system',{}) if value else {},'configured':bool(value)}
     @r.get('/strategy')
-    def strategy(request:Request):return {'ok':True,'data':strategy_view(store.preferences(owner(request)))}
+    def strategy(request:Request):
+        who=owner(request);has_binding=store.binding_for(who) is not None
+        prefs=store.preferences(who) if has_binding else {}
+        return {'ok':True,'data':{**strategy_view(prefs),'bound':has_binding}}
     @r.post('/strategy')
     def set_strategy(request:Request,body:dict=Body(default_factory=dict)):
         if not body.get('template_id') or number(str(body.get('step_bp','')))<0:raise InvalidFact('策略必须有名称及正步幅')

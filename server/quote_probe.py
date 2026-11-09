@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Awaitable, Callable
+import math
+import time
+from typing import Any, Callable
+from contextlib import suppress
 
 
 def _auth_note(exc: BaseException) -> str:
@@ -23,6 +26,57 @@ def _auth_note(exc: BaseException) -> str:
 
 from collector.qb_gateway import merge_sid as _merge_sid
 from server.quote_credentials import resolve_device_id
+from collector import qb_ws, qb_apollo
+from collector.qb_gateway import QuoteAuthenticationError
+
+
+def validated_token(payload: Any) -> tuple[str, float | None]:
+    """One token contract for the probe and collector; ea is epoch milliseconds."""
+    token = (payload.get('t') or payload.get('token')) if isinstance(payload, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        raise QuoteAuthenticationError('QUOTE_TOKEN_MISSING')
+    expiration = payload.get('ea')
+    if expiration is None:
+        return token, None
+    try:
+        if isinstance(expiration, bool): raise ValueError()
+        deadline = float(expiration) / 1000 - 60
+        if not math.isfinite(deadline): raise ValueError()
+    except (ValueError, TypeError, OverflowError):
+        raise QuoteAuthenticationError('QUOTE_TOKEN_EXPIRY_INVALID') from None
+    if deadline <= time.time():
+        raise QuoteAuthenticationError('QUOTE_TOKEN_EXPIRED')
+    return token, deadline
+
+
+class QuoteProtocolError(ConnectionError):
+    """Sanitized protocol stage, never the remote packet body."""
+    def __init__(self, code):
+        self.code=code
+        super().__init__(code)
+
+
+def subscription_packet() -> bytes:
+    groups = [f'{kind}_{broker}' for kind in (1, 5) for broker in (1, 2, 3, 6, 7, 8, 9)]
+    return qb_ws.encode_packet(qb_ws.PT_EVENT, qb_ws.EV_JOIN_GROUP,
+                               qb_ws.encode_join_group(groups), ack_id=1)
+
+
+def checked_packet(raw: bytes) -> dict:
+    packet = qb_ws.decode_packet(raw)
+    if packet['type'] == 6: raise QuoteProtocolError('QUOTE_PROTOCOL_ERROR')
+    if packet['type'] == 3: raise QuoteProtocolError('QUOTE_PROTOCOL_DISCONNECT')
+    return packet
+
+
+def quote_message(packet: dict) -> tuple[int, dict] | None:
+    if packet['type'] != qb_ws.PT_EVENT or packet['eventType'] != qb_ws.EV_GROUP_MESSAGE_NOTIFICATION:
+        return None
+    group = qb_ws.decode_group_message(packet['data'])
+    payload, kind = group['messageContent'], group['messageType']
+    if not payload or kind not in (1, 5): return None
+    row = qb_apollo.parse_push_quote(payload) if kind == 1 else qb_apollo.parse_push_trade(payload)
+    return (kind, row) if row else None
 
 async def probe_quote(
     *,
@@ -39,32 +93,65 @@ async def probe_quote(
     try:
         device_id = resolve_device_id(cookie, device_id)
     except ValueError as exc:
-        return {"ok": False, "wss_open": False, "note": str(exc)}
+        return {"ok": False, "wss_open": False, "code": "QUOTE_DEVICE_MISMATCH", "note": str(exc)}
     if not cookie or not device_id.strip():
-        return {"ok": False, "wss_open": False, "note": "请先填写 Cookie 和设备标识"}
+        return {"ok": False, "wss_open": False, "code": "QUOTE_CONFIG_INCOMPLETE", "note": "请先填写 Cookie 和设备标识"}
     try:
-        tok = await asyncio.to_thread(authenticate, cookie, device_id.strip())
+        auth_task = asyncio.create_task(asyncio.to_thread(authenticate, cookie, device_id.strip()))
+        try: tok = await asyncio.shield(auth_task)
+        except asyncio.CancelledError:
+            while not auth_task.done():
+                try: await asyncio.shield(auth_task)
+                except asyncio.CancelledError: continue
+                except Exception: break
+            with suppress(Exception, asyncio.CancelledError): auth_task.result()
+            raise
     except Exception as exc:
-        return {"ok": False, "wss_open": False, "note": _auth_note(exc)}
-    token = ""
-    if isinstance(tok, dict):
-        token = str(tok.get("t") or tok.get("token") or "")
-    if not token:
-        return {"ok": False, "wss_open": False, "note": "没有换到行情令牌"}
+        import httpx
+        network = isinstance(exc,(httpx.TransportError,TimeoutError,ConnectionError)) or (
+            isinstance(exc,httpx.HTTPStatusError) and (exc.response.status_code>=500 or exc.response.status_code==429))
+        code = 'QUOTE_TOKEN_NETWORK_FAILED' if network else 'QUOTE_TOKEN_MISSING' if isinstance(exc,QuoteAuthenticationError) else 'QUOTE_AUTH_REJECTED'
+        return {"ok": False, "wss_open": False, "code": code,
+                "note": "行情认证服务暂不可用，请检查网络后重试" if network else _auth_note(exc)}
+    try:
+        token, deadline = validated_token(tok)
+    except QuoteAuthenticationError as exc:
+        return {"ok": False, "wss_open": False, "code": str(exc), "note": "行情令牌无效或已进入刷新窗口，请重新登录后重试"}
     url = ws_url(ws_base, token)
     opened = False
     try:
         async with connect(url, cookie, token, timeout_s) as ws:
             opened = True
-            try:
-                await asyncio.wait_for(ws.recv(), timeout=timeout_s)
-            except asyncio.TimeoutError:
-                return {"ok": True, "wss_open": True, "note": "行情 WebSocket 已连上，暂未收到推送"}
+            await asyncio.wait_for(ws.send(subscription_packet()), timeout=timeout_s)
+            end = asyncio.get_running_loop().time() + timeout_s
+            while True:
+                remaining = end - asyncio.get_running_loop().time()
+                if deadline is not None and time.time() >= deadline:
+                    return {"ok": False, "wss_open": True, "code": "QUOTE_TOKEN_EXPIRED", "note": "行情令牌已进入刷新窗口"}
+                if remaining <= 0: break
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                except asyncio.TimeoutError: break
+                if deadline is not None and time.time() >= deadline:
+                    return {"ok": False, "wss_open": True, "code": "QUOTE_TOKEN_EXPIRED", "note": "行情令牌已进入刷新窗口"}
+                if not isinstance(raw, bytes): continue
+                try:
+                    packet = checked_packet(raw)
+                    received = quote_message(packet) is not None
+                except (ValueError, TypeError, IndexError, KeyError, OverflowError):
+                    continue
+                if received or (packet['type'] == 5 and packet['ackId'] == 1):
+                    return {"ok": True, "wss_open": True, "subscribed": True,
+                            "data_received": received, "code": "QUOTE_DATA_RECEIVED" if received else "QUOTE_SUBSCRIBED",
+                            "note": "已收到有效行情推送；测试不入库" if received else "订阅已确认，尚未收到行情数据"}
+            return {"ok": False, "wss_open": True, "subscribed": False, "data_received": False,
+                    "code": "QUOTE_SUBSCRIPTION_UNCONFIRMED", "note": "连接已建立并发出订阅，尚未确认订阅或收到有效行情"}
+    except QuoteProtocolError as exc:
+        return {"ok": False, "wss_open": False, "code": str(exc), "note": "行情协议拒绝或断开，订阅测试未通过"}
     except Exception:
         if opened:
-            return {"ok": False, "wss_open": False, "note": "行情 WebSocket 握手后已断开，未通过测试"}
-        return {"ok": False, "wss_open": False, "note": "WebSocket 没有连上"}
-    return {"ok": True, "wss_open": True, "note": "行情 WebSocket 已接入"}
+            return {"ok": False, "wss_open": False, "code": "QUOTE_WS_DISCONNECTED", "note": "行情 WebSocket 握手后已断开，未通过测试"}
+        return {"ok": False, "wss_open": False, "code": "QUOTE_WS_CONNECT_FAILED", "note": "WebSocket 没有连上"}
 
 
 def market_connect(url: str, cookie: str, token: str, open_timeout: float):

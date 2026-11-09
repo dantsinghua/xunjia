@@ -30,7 +30,7 @@ _META = frozenset({
     'current_build', 'version', 'target_version', 'previous_version', 'package_sha256',
     'sha256', 'hash', 'exit_code', 'returncode', 'rollback', 'rollback_status',
     'rollback_attempted', 'rollback_succeeded', 'health', 'healthy', 'health_status',
-    'service_active', 'ready', 'live', 'applied', 'changed', 'restored',
+    'service_active', 'ready', 'live', 'applied', 'changed', 'restored', 'error_type',
 })
 _PHASES = frozenset({
     'queued', 'downloading', 'verifying', 'preflight', 'installing', 'checking',
@@ -52,6 +52,13 @@ _MESSAGES = {
     'switching': '正在切换版本', 'restarting': '正在重启服务',
 }
 _CODES = {
+    'CONFIG_CHANGED_DURING_UPGRADE': '升级期间检测到配置变化；请核对变化路径',
+    'CONFIG_CHANGED_DURING_CHECK': '升级检查期间配置发生变化',
+    'CONFIG_CHANGED_BEFORE_MIGRATION': '迁移前配置发生变化',
+    'CONFIG_CHANGED_BEFORE_QA_MIGRATION': '迁移前配置发生变化',
+    'CONFIG_CHANGED_DURING_PREPARATION': '准备版本期间配置发生变化',
+    'RECOVERY_CONFIG_CHANGED': '旧版恢复确认被配置差异阻止；此码不代表业务服务已停止',
+    'INSTITUTION_CONFIG_RECOVERY_REQUIRED': '机构配置事务尚未完成；未开始升级，请先完成配置恢复',
     'UPGRADE_FAILED_OLD_VERSION_HEALTHY': '升级未完成，旧版仍正常运行',
     'INSTALLER_TIMEOUT': '安装超时，已停止本次安装进程',
     'INSTALLER_START_FAILED': '安装任务启动失败',
@@ -64,6 +71,57 @@ _CODES = {
     'UPGRADE_ROLLBACK_FAILED': '升级失败，自动恢复未通过检查，请联系技术支持',
     'UPGRADE_WORKER_INTERRUPTED': '升级进程中断，正在核对结果',
 }
+# Fixed migration producer codes; never infer codes from subprocess text.
+_QA_HISTORY_CODES = frozenset({
+    'QA_HISTORY_BACKUP_PATH_INVALID',
+    'QA_HISTORY_BACKUP_VERIFICATION_FAILED',
+    'QA_HISTORY_BASELINE_CONFLICT',
+    'QA_HISTORY_COLUMNS_INCOMPATIBLE',
+    'QA_HISTORY_COLUMN_INCOMPATIBLE',
+    'QA_HISTORY_DATABASE_IDENTITY_MISMATCH',
+    'QA_HISTORY_DDL_OUTCOME_UNKNOWN',
+    'QA_HISTORY_DDL_PERMISSION_DENIED',
+    'QA_HISTORY_DDL_REQUIRES_DBA_RECONCILIATION',
+    'QA_HISTORY_IMPORT_COUNT_MISMATCH',
+    'QA_HISTORY_INDEX_INCOMPATIBLE',
+    'QA_HISTORY_JOURNAL_IDENTITY_MISMATCH',
+    'QA_HISTORY_JOURNAL_PATH_INVALID',
+    'QA_HISTORY_JOURNAL_PERMISSIONS',
+    'QA_HISTORY_MIGRATION_FAILED_VERIFY_CONNECT_CREATE_AND_WRITE_PRIVILEGES',
+    'QA_HISTORY_PARTIAL_INDEX_FORBIDDEN',
+    'QA_HISTORY_PREVIOUS_IMPORT_IDENTITY_CHANGED',
+    'QA_HISTORY_SCHEMA_SOURCE_INVALID',
+    'QA_HISTORY_SOURCE_PREFIX_MISMATCH',
+    'QA_HISTORY_SQLITE_COLUMNS_INCOMPATIBLE',
+    'QA_HISTORY_SQLITE_DUPLICATE_REQUEST',
+    'QA_HISTORY_SQLITE_IDENTITY_INVALID',
+    'QA_HISTORY_SQLITE_IMPORT_ORPHAN',
+    'QA_HISTORY_SQLITE_INTEGRITY_FAILED',
+    'QA_HISTORY_SQLITE_META_UNRECOGNIZED',
+    'QA_HISTORY_SQLITE_OWNER_MISMATCH',
+    'QA_HISTORY_SQLITE_SCHEMA_UNRECOGNIZED',
+    'QA_HISTORY_SQLITE_SOURCE_UNSAFE',
+    'QA_HISTORY_SQLITE_TARGET_CONFLICT',
+    'QA_HISTORY_SQLITE_TEXT_INVALID',
+    'QA_HISTORY_SQLITE_TIMESTAMP_INVALID',
+    'QA_HISTORY_SQLITE_TURN_INVALID',
+    'QA_HISTORY_TABLE_INCOMPATIBLE',
+    'QA_HISTORY_TABLE_NOT_CREATED',
+    'QA_HISTORY_TABLE_OUTSIDE_MIGRATION',
+})
+_CODES.update(dict.fromkeys(_QA_HISTORY_CODES, '问答历史迁移检查未通过'))
+_CODES.update(dict.fromkeys({
+    'PHYSICAL_INDEX_DATABASE_IDENTITY_MISMATCH', 'PHYSICAL_INDEX_EXISTING_THREAD_TABLE_REQUIRED',
+    'PHYSICAL_INDEX_JOURNAL_PATH_INVALID', 'PHYSICAL_INDEX_JOURNAL_IDENTITY_MISMATCH',
+    'PHYSICAL_INDEX_PREVIOUS_ATTEMPT_REQUIRES_RECONCILIATION',
+    'PHYSICAL_INDEX_OUTCOME_UNKNOWN_RETRY_CHECK_FIRST', 'PHYSICAL_INDEX_DATABASE_CHECK_FAILED',
+    'PHYSICAL_THREAD_INDEX_INCOMPATIBLE', 'PHYSICAL_THREAD_INDEX_NOT_READY',
+}, '物理会话索引迁移检查未通过'))
+_CODES['UPGRADE_PYMYSQL_REQUIRED']='升级解释器缺少数据库驱动'
+_CODES['UPGRADE_EXECUTION_PYTHON312_REQUIRED']='升级需要使用已安装的 Python 3.12 环境'
+for _kind in ('HTTPError', 'URLError', 'TimeoutError', 'PermissionError', 'FileNotFoundError',
+              'OSError', 'ValueError', 'RuntimeError', 'Exception'):
+    _CODES['INCREMENTAL_FAILED_' + _kind.upper()] = '安装检查异常类型：' + _kind
 
 
 def redact(text, secrets=()):
@@ -168,6 +226,8 @@ def _metadata(value, secrets, depth=0):
     result = {}
     for key in sorted(_META.intersection(value)):
         item = value[key]
+        if key == 'error_type' and item not in ('HTTPError','URLError','TimeoutError','PermissionError',
+                'FileNotFoundError','OSError','ValueError','RuntimeError','Exception'):continue
         if item is None or isinstance(item, bool):
             result[key] = item
         elif isinstance(item, int) and -(2 ** 63) <= item < 2 ** 63:
@@ -185,6 +245,49 @@ def _code(value, secrets):
     if isinstance(value, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{1,100}', value):
         return redact(value, secrets)
     return 'UPGRADE_DIAGNOSTIC_RECORDED'
+
+
+def _config_change_metadata(value, secrets):
+    if not isinstance(value,dict) or set(value)!={'entries','total','omitted'}:return None
+    rows=value['entries'];total=value['total'];omitted=value['omitted']
+    if (not isinstance(rows,list) or len(rows)>50 or type(total) is not int or not 0<=total<=1000000
+            or type(omitted) is not int or omitted<0 or total!=len(rows)+omitted):return None
+    result=[]
+    for row in rows:
+        if not isinstance(row,dict) or set(row)!={'path','change','fields'}:continue
+        name=row['path'];fields=row['fields']
+        if not isinstance(name,str) or not name or len(name)>240:continue
+        path=Path(name)
+        if (path.is_absolute() or path.as_posix()!=name or '..' in path.parts or '\\' in name or ':' in name
+                or any(ord(char)<32 or ord(char)==127 for char in name)):continue
+        if row['change'] not in ('added','removed','changed'):continue
+        if not isinstance(fields,list) or len(fields)>3 or any(field not in ('content','permissions','link') for field in fields):continue
+        result.append({'path':redact(name,secrets),'change':row['change'],'fields':fields})
+    return {'entries':result,'total':total,'omitted':total-len(result)}
+
+
+def _log_metadata(value, secrets):
+    """Untrusted subprocess JSON has no authority to name arbitrary public text."""
+    clean = _metadata(value, secrets)
+    result = {}
+    states = _PHASES | {'ready','unverified','restored','not_needed','running','complete',
+                       'CHECK_PASSED_NO_SERVICE_CHANGES','UPGRADE_APPLIED_LOCAL_CHECKS_PASSED'}
+    hashes = {'build_id','target_build','previous_build','current_build','package_sha256','sha256','hash'}
+    for key,item in clean.items():
+        if key=='code':
+            if isinstance(item,str) and item in _CODES:result[key]=item
+        elif key=='error_type':result[key]=item
+        elif key in hashes:
+            if isinstance(item,str) and re.fullmatch('[0-9a-f]{64}',item):result[key]=item
+        elif key in ('version','target_version','previous_version'):
+            if isinstance(item,str) and re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,3}',item):result[key]=item
+        elif isinstance(item,bool) or key in ('exit_code','returncode') and type(item) is int:
+            result[key]=item
+        elif isinstance(item,str) and item in states:result[key]=item
+    if isinstance(value,dict):
+        changes=_config_change_metadata(value.get('config_changes'),secrets)
+        if changes is not None:result['config_changes']=changes
+    return result
 
 
 def _schema(db):
@@ -275,7 +378,7 @@ def log_text(store, job_id):
             if stripped in _CODES:
                 safe_lines.append(stripped + ': ' + _CODES[stripped])
             else:
-                metadata = _metadata(_object(stripped), secrets)
+                metadata = _log_metadata(_object(stripped), secrets)
                 if metadata:
                     safe_lines.append(json.dumps(metadata, ensure_ascii=False))
         lines.extend(safe_lines or ['原始输出已隐藏，请参考上述阶段和错误码。'])

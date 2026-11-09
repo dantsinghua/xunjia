@@ -1,6 +1,7 @@
 """First 5eab page upgrade monitor; real journals/state, isolated OS boundaries."""
 import importlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,6 +14,22 @@ from tests.acceptance.test_upgrade_recovery_20261030 import (
     BASE, TARGET, JOB, OTHER_JOB, installed, no_external_operations, transaction,
 )
 from tests.release.test_deployment_contract import FastManager, bundle, manifest, write
+
+
+def synthetic_root_ownership(monkeypatch, prefix):
+    """Model root-owned test trees while exercising the real permission guard."""
+    original_stat, original_lstat = Path.stat, Path.lstat
+    ancestors = set(prefix.absolute().parents)
+    def metadata(call, path, *args, **kwargs):
+        value = call(path, *args, **kwargs)
+        absolute = path.absolute()
+        if absolute in ancestors or absolute.is_relative_to(prefix.absolute()):
+            fields = list(value)
+            fields[4] = 0
+            return os.stat_result(fields)
+        return value
+    monkeypatch.setattr(Path, 'stat', lambda path, *args, **kwargs: metadata(original_stat, path, *args, **kwargs))
+    monkeypatch.setattr(Path, 'lstat', lambda path, *args, **kwargs: metadata(original_lstat, path, *args, **kwargs))
 
 
 @pytest.fixture
@@ -145,10 +162,12 @@ def test_manager_persists_first_page_job_identity_in_real_install_journal(instal
 def test_legacy_capsule_failure_publishes_failed_marker_for_monitor(installed, monkeypatch):
     module = importlib.import_module('deploy.incremental')
     stage = installed.prefix / 'state/upgrade/jobs' / JOB; stage.mkdir(parents=True)
+    target = installed.prefix / 'prepared-capsule-input'; target.mkdir(mode=0o700)
     monkeypatch.setattr(module, '__file__', str(stage / 'upgrade.py'))
-    monkeypatch.setattr(module, 'checked_capsule', lambda: None)
-    monkeypatch.setattr(module, 'prepare_automatic', lambda _: installed.original)
+    monkeypatch.setattr(module, 'checked_capsule', lambda: {'build_id': TARGET})
+    monkeypatch.setattr(module, 'prepare_automatic', lambda _: target)
     monkeypatch.setattr(module.os, 'geteuid', lambda: 0)
+    synthetic_root_ownership(monkeypatch, installed.prefix)
     monkeypatch.setenv('XUNJIA_UPGRADE_JOB_ID', '')
     monkeypatch.setitem(sys.modules, 'upgrade_monitor', SimpleNamespace(arm=lambda *_: stage))
     def deploy(*args, **kwargs):
@@ -171,10 +190,11 @@ def test_capsule_only_arms_monitor_for_old_page_apply_stage(installed, monkeypat
         arms.append((root, bundle, identity)); return stage
     monkeypatch.setitem(sys.modules, 'upgrade_monitor', SimpleNamespace(arm=arm))
     monkeypatch.setattr(module, '__file__', str(location))
-    monkeypatch.setattr(module, 'checked_capsule', lambda: None)
+    monkeypatch.setattr(module, 'checked_capsule', lambda: {'build_id': TARGET})
     monkeypatch.setattr(module, 'CAPSULE', {'build_id': TARGET})
     monkeypatch.setattr(module, 'prepare_automatic', lambda _: target)
     monkeypatch.setattr(module.os, 'geteuid', lambda: 0)
+    synthetic_root_ownership(monkeypatch, installed.prefix)
     monkeypatch.setenv('XUNJIA_UPGRADE_JOB_ID', '')
     if mode == 'new-worker':monkeypatch.setenv('XUNJIA_UPGRADE_JOB_ID', JOB)
     def deploy(bundle, root, apply):

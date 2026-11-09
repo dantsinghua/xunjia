@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS quote_flow (
   best_bid REAL, best_bid_vol INTEGER, best_bid_side TEXT,
   best_ofr REAL, best_ofr_vol INTEGER, best_ofr_side TEXT,
   firmness TEXT, clearing TEXT, status TEXT,
-  ib REAL, ibv INTEGER, io REAL, iov INTEGER
+  ib REAL, ibv INTEGER, io REAL, iov INTEGER, settlement_quotes TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_flow_group ON quote_flow(group_name, flow_id DESC);
 CREATE INDEX IF NOT EXISTS idx_flow_bond  ON quote_flow(bond_uni_code, flow_id DESC);
@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS quote_latest (
   best_bid REAL, best_bid_vol INTEGER, best_bid_side TEXT,
   best_ofr REAL, best_ofr_vol INTEGER, best_ofr_side TEXT,
   firmness TEXT, clearing TEXT, status TEXT,
-  ib REAL, ibv INTEGER, io REAL, iov INTEGER
+  ib REAL, ibv INTEGER, io REAL, iov INTEGER, settlement_quotes TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_latest_page ON quote_latest(flow_id DESC,bond_uni_code DESC);
 CREATE INDEX IF NOT EXISTS idx_latest_group ON quote_latest(group_name, flow_id DESC);
@@ -84,7 +84,7 @@ DYN_COLS = (
     "best_bid", "best_bid_vol", "best_bid_side",
     "best_ofr", "best_ofr_vol", "best_ofr_side",
     "firmness", "clearing", "status",
-    "ib", "ibv", "io", "iov",
+    "ib", "ibv", "io", "iov", "settlement_quotes",
 )
 FLOW_COLS = ("bond_uni_code", "group_name", "issue_time") + DYN_COLS
 
@@ -133,7 +133,67 @@ def tenor_bucket(days: int | None) -> str:
 
 def clearing_group(clearing: str | None) -> str:
     """清算沿用展示口径 '+0/+1/+N',组名按契约用 T0/T1/TN。"""
-    return {"+0": "bond-clearing_T0", "+1": "bond-clearing_T1"}.get(clearing or "", "bond-clearing_TN")
+    return {"+0": "bond-clearing_T0", "+1": "bond-clearing_T1", "+N": "bond-clearing_TN"}.get(clearing, "bond-clearing_UNKNOWN")
+
+
+SETTLEMENT_FIELDS = ('best_bid', 'best_bid_vol', 'best_bid_side', 'best_ofr', 'best_ofr_vol',
+                     'best_ofr_side', 'firmness', 'clearing', 'issue_time')
+
+
+def settlement_quotes(raw):
+    """Bounded public-only projection; nested private fields are never forwarded."""
+    try:
+        rows = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(rows, dict) or len(rows) > 32:
+        return {}
+    return {key: {field: value.get(field) if value.get(field) is None or isinstance(value.get(field), (str, int, float)) else None
+                  for field in SETTLEMENT_FIELDS}
+            for key, value in rows.items() if isinstance(key, str) and isinstance(value, dict)
+            and key == (value.get('clearing') or 'unknown')}
+
+
+def requested_clearings(f):
+    """None means unrestricted; an empty list means contradictory filters."""
+    from .market import CHIPS
+    chip = f['chips'].get('清算', 0)
+    groups = [ {'T0': '+0', 'T1': '+1', 'TN': '+N'}.get(g.partition('_')[2])
+              for g in f['groups'] if g.startswith('bond-clearing_') ]
+    if chip:
+        clear = CHIPS['清算'][chip]
+        return [clear] if not groups or clear in groups else []
+    return list(dict.fromkeys(c for c in groups if c is not None)) if groups else None
+
+
+def project_settlement(row, wanted, *, api=False):
+    """Select one public settlement without changing bond identity or private data."""
+    if wanted is None:
+        return dict(row)
+    variants = settlement_quotes(row.get('settlement_quotes'))
+    current = row.get('clearing')
+    chosen = current if current in wanted else next((c for c in wanted if c in variants), None)
+    mapping = dict(zip(SETTLEMENT_FIELDS, ('ob','obv','obs','oo','oov','oos','firmness','clearing','issueTime'))) if api else {k:k for k in SETTLEMENT_FIELDS}
+    if not variants:
+        if current in wanted:
+            return dict(row)
+        selected = {}
+    else:
+        selected = variants.get(chosen or 'unknown', {}) if chosen in wanted else {}
+    result = dict(row)
+    for source, target in mapping.items():
+        if source != 'issue_time': result[target] = selected.get(source)
+    return result
+
+
+def _projected_latest(wanted):
+    if wanted is None:
+        return 'quote_latest l', []
+    # SQL projects before filtering/count/LIMIT; no full-book Python hydration.
+    fields = ','.join(("CASE WHEN q.settlement_quotes IS NOT NULL THEN json_extract(q.projected, '$."+col+"') ELSE q."+col+' END AS '+col)
+                      if col in SETTLEMENT_FIELDS and col != 'issue_time' else 'q.'+col for col in _LATEST_COLS)
+    return ('(SELECT '+fields+' FROM (SELECT *,xj_settlement(settlement_quotes,clearing,?) AS projected FROM quote_latest) q) l',
+            [json.dumps(wanted)])
 
 
 def static_groups(s: dict) -> frozenset[str]:
@@ -177,7 +237,8 @@ def _group_predicate(group: str) -> tuple[str, list] | None:
     if dim == "bond-prov":
         return "s.prov = ?", [val]
     if dim == "bond-clearing":
-        return "l.group_name = ?", [group]
+        clear = {'T0': '+0', 'T1': '+1', 'TN': '+N'}.get(val)
+        return ("l.clearing = ?", [clear]) if clear is not None else ("0", [])
     if dim == "bond-tenor" and val in TENOR_BUCKETS:
         lo, hi = TENOR_BUCKETS[val]
         parts, params = [], []
@@ -242,6 +303,8 @@ def _connect(path: str) -> sqlite3.Connection:
     c.create_function('xj_years', 2, maturity_years, deterministic=True)
     c.create_function('xj_lower', 1, lambda value: str(value or '').lower(), deterministic=True)
     c.create_function('xj_has_tag', 3, _has_tag, deterministic=True)
+    c.create_function('xj_settlement', 3, lambda raw, clear, wanted: json.dumps(
+        project_settlement({'settlement_quotes': raw, 'clearing': clear}, json.loads(wanted))), deterministic=True)
     # WAL:生产端持续写、REST 并发读,不能让读把写卡住
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA synchronous=NORMAL")
@@ -265,6 +328,9 @@ def init_db(static_rows: list[dict] | None = None, path: str = DB_PATH) -> sqlit
             _conn = _connect(path)
         c = _conn
         c.executescript(_SCHEMA)
+        for table in ('quote_flow', 'quote_latest'):
+            if 'settlement_quotes' not in {r['name'] for r in c.execute('PRAGMA table_info('+table+')')}:
+                c.execute('ALTER TABLE '+table+' ADD COLUMN settlement_quotes TEXT')
         if static_rows:
             n = c.execute("SELECT COUNT(*) FROM bond_static").fetchone()[0]
             if n == 0:
@@ -385,8 +451,10 @@ def latest_by_groups(groups: Iterable[str], before: int = 0, limit: int = 0) -> 
     """
     groups = list(groups) or ["bond-all"]
     where, params = _groups_where(groups)
+    latest, projection_params = _projected_latest(requested_clearings({'chips': {}, 'groups': groups}))
+    params = projection_params + params
     sql_from = (
-        "FROM quote_latest l JOIN bond_static s ON s.bond_uni_code = l.bond_uni_code WHERE " + where
+        "FROM "+latest+" JOIN bond_static s ON s.bond_uni_code = l.bond_uni_code WHERE " + where
         + " AND TRIM(IFNULL(s.sec_name,'')) != '' AND s.sec_name NOT LIKE '未入字典%'"
         + " AND TRIM(IFNULL(s.windcode,'')) != '' AND s.windcode NOT IN ('—', '-')"
         + " AND s.windcode NOT LIKE 'UNI%'"
@@ -406,6 +474,7 @@ def latest_by_groups(groups: Iterable[str], before: int = 0, limit: int = 0) -> 
     out = []
     for r in rows:
         latest = {k: r[k] for k in _LATEST_COLS}
+        latest['group_name'] = clearing_group(latest['clearing'])
         out.append({"latest": latest, "static": _static_dict(r)})
     return out, total
 
@@ -424,7 +493,7 @@ def counts() -> dict:
 
 # Public-query path. Private cache columns are deliberately absent here.
 _PUBLIC_LATEST_COLS = ('bond_uni_code', 'flow_id', 'issue_time', 'best_bid', 'best_bid_vol',
-                       'best_bid_side', 'best_ofr', 'best_ofr_vol', 'best_ofr_side', 'firmness', 'clearing')
+                       'best_bid_side', 'best_ofr', 'best_ofr_vol', 'best_ofr_side', 'firmness', 'clearing', 'settlement_quotes')
 
 
 def _filter_where(f: dict, statuses: dict) -> tuple[str, list]:
@@ -509,7 +578,7 @@ def _filter_where(f: dict, statuses: dict) -> tuple[str, list]:
 
 
 def query_public(f: dict, statuses: dict, *, before=0, before_uni=0, limit=50,
-                 codes=None, excluded=()) -> tuple[list[dict], int]:
+                 codes=None, excluded=(), private_codes=()) -> tuple[list[dict], int]:
     """Count and bounded keyset query in one cache snapshot (never OFFSET)."""
     if type(limit) is not int or not 1 <= limit <= 100001:
         raise ValueError('行情读取上限无效')
@@ -524,7 +593,11 @@ def query_public(f: dict, statuses: dict, *, before=0, before_uni=0, limit=50,
     if excluded:
         where += ' AND s.windcode NOT IN (SELECT value FROM json_each(?))'
         params.append(json.dumps(list(excluded)))
-    sql_from = ' FROM quote_latest l JOIN bond_static s ON s.bond_uni_code=l.bond_uni_code WHERE ' + where
+    where += ' AND (xj_number(l.best_bid) IS NOT NULL OR xj_number(l.best_ofr) IS NOT NULL OR s.windcode IN (SELECT value FROM json_each(?)))'
+    params.append(json.dumps(list(private_codes)))
+    latest, projection_params = _projected_latest(requested_clearings(f))
+    params = projection_params + params
+    sql_from = ' FROM '+latest+' JOIN bond_static s ON s.bond_uni_code=l.bond_uni_code WHERE ' + where
     with transaction() as c:
         total = c.execute('SELECT COUNT(*)' + sql_from, params).fetchone()[0]
         select = (','.join('l.' + col for col in _PUBLIC_LATEST_COLS) + ','
@@ -541,3 +614,41 @@ def query_public(f: dict, statuses: dict, *, before=0, before_uni=0, limit=50,
         page_params.append(limit)
         rows = c.execute(sql, page_params).fetchall()
     return [{'latest': {col: row[col] for col in _PUBLIC_LATEST_COLS}, 'static': _static_dict(row)} for row in rows], total
+
+
+def query_private_static(f: dict, statuses: dict, *, windcodes, before=0, before_uni=0,
+                         limit=50, codes=None, excluded=(), exclude_public=False):
+    """Request-local static carriers, indexed by Wind code, never cached as quotes."""
+    if type(limit) is not int or not 1<=limit<=100001:raise ValueError('行情读取上限无效')
+    wanted=set(windcodes)
+    if len(wanted)>100000:raise ValueError('本人内部意向候选超过10万条，请缩小范围')
+    wanted.difference_update(excluded)
+    if codes is not None:
+        if len(codes)>500:raise ValueError('券列表超过500条')
+        wanted.intersection_update(codes)
+    if not wanted:return [],0
+    where,params=_filter_where(f,statuses)
+    # The same filter compiler sees genuinely absent public economics. Neither
+    # saved floors nor old shared-cache intent can become a public price.
+    empty='(SELECT '+','.join('NULL AS '+col for col in _PUBLIC_LATEST_COLS[2:])+') l'
+    where+=' AND s.windcode IN (SELECT value FROM json_each(?))'
+    params.append(json.dumps(sorted(wanted)))
+    # A non-unique dictionary alias still yields one deterministic real carrier.
+    where+=" AND s.bond_uni_code=(SELECT MAX(candidate.bond_uni_code) FROM bond_static candidate WHERE candidate.windcode=s.windcode AND TRIM(IFNULL(candidate.sec_name,''))!='' AND candidate.sec_name NOT LIKE '未入字典%')"
+    if exclude_public:
+        # Membership is tested before quote filters/cursor/LIMIT, across the
+        # whole channel. A filtered-out public row must not reappear as private.
+        where+=' AND NOT EXISTS (SELECT 1 FROM bond_static member JOIN quote_latest q ON q.bond_uni_code=member.bond_uni_code WHERE member.windcode=s.windcode)'
+    sql_from=' FROM bond_static s CROSS JOIN '+empty+' WHERE '+where
+    with transaction() as c:
+        total=c.execute('SELECT COUNT(*)'+sql_from,params).fetchone()[0]
+        sql='SELECT '+','.join('s.'+col for col in STATIC_COLS)+sql_from
+        page_params=list(params)
+        if before:
+            if before_uni:
+                sql+=' AND (-1,s.bond_uni_code)<(?,?)';page_params.extend([before,str(before_uni)])
+            else:sql+=' AND -1<?';page_params.append(before)
+        sql+=' ORDER BY s.bond_uni_code DESC LIMIT ?';page_params.append(limit)
+        rows=c.execute(sql,page_params).fetchall()
+    return [{'latest':{'bond_uni_code':row['bond_uni_code'],'flow_id':-1,'issue_time':None},
+             'static':_static_dict(row)} for row in rows],total

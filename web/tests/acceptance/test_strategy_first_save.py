@@ -5,7 +5,8 @@ from playwright.sync_api import expect
 
 
 def test_first_account_can_save_an_explicit_personal_draft_without_authorizing_rfq(ui):
-    page, url, _, requests, _ = ui
+    page, url, state, requests, _ = ui
+    state["rfq_enabled"] = True  # Same bound account as auth/me, no saved strategy yet.
     page.goto(url + "/#/quote")
     page.get_by_role("button", name="询价策略", exact=True).click()
     expect(page.get_by_test_id("strategy-state")).to_contain_text("未保存草稿")
@@ -24,6 +25,7 @@ def test_first_account_can_save_an_explicit_personal_draft_without_authorizing_r
 def test_rejected_first_save_keeps_the_unsaved_draft_visible(ui):
     page, url, state, requests, _ = ui
     state["strategy_error"] = True
+    state["rfq_enabled"] = True  # Keep the binding fixture consistent while rejecting save.
     page.goto(url + "/#/quote")
     page.get_by_role("button", name="询价策略", exact=True).click()
     page.locator(".strategy-mdl").get_by_role("button", name="保存", exact=True).click()

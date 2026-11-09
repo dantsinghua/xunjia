@@ -6,6 +6,8 @@ import { api } from '../api'
 import { STATUS_COLOR } from '../theme'
 import type { BondRow, BondDetail } from '../lib/types'
 import { useBodyScrollLock } from '../lib/useModal'
+import { imBoundAccount } from '../lib/imLink'
+import { authUserId } from '../lib/http'
 
 const props = defineProps<{ bond: BondRow | null; rfqBusy?: boolean }>()
 const emit = defineEmits<{ (e: 'close'): void; (e: 'jump', cpId: string, bondName: string): void; (e: 'configure-rfq', bond: BondRow): void }>()
@@ -13,9 +15,11 @@ useBodyScrollLock(() => !!props.bond)
 
 const detail = ref<BondDetail | null>(null)
 const loadError = ref('')
+const counterpartyLoading = ref(false)
+const counterpartyError = ref('')
 let generation = 0
 let requestController: AbortController | undefined
-const intraAxis = computed(() => detail.value?.intra as (BondDetail['intra'] & {d0?: string; d1?: string; d2?: string}) | undefined)
+const intraAxis = computed(() => detail.value?.intra as (BondDetail['intra'] & {d0?: string; d1?: string; d2?: string; clearing?: string}) | undefined)
 const finishedStages = new Set(['待询价', '已放弃', '已撤价', '未成交', '已成交'])
 const hasUnfinishedInquiry = computed(() => !!detail.value && (detail.value.bond.hasActiveIntent === true
   || !finishedStages.has(detail.value.bond.status)
@@ -29,22 +33,45 @@ const channel = ref(0)
 const range = ref(2) // 默认 1M
 const RANGES = ['7D', '14D', '1M', '3M', '6M']
 
-watch(() => props.bond, async (b) => {
+const bindingScope = computed(() => {
+  const binding = imBoundAccount.value
+  return JSON.stringify([authUserId(), binding?.context_id, binding?.workbench_id, binding?.account_uid, binding?.version ?? 0])
+})
+watch(() => [props.bond, bindingScope.value] as const, async ([b, scope], previous) => {
   const request = ++generation
   requestController?.abort()
   detail.value = null
   loadError.value = ''
+  counterpartyLoading.value = false
+  counterpartyError.value = ''
   channel.value = 0
+  if (previous && previous[1] !== scope) { emit('close'); return }
   if (!b) return
   const controller = new AbortController()
   requestController = controller
   const timeout = setTimeout(() => controller.abort(), 20000)
   try {
     const r = await api.bond(b.code, b, controller.signal)
-    if (request === generation) detail.value = r.data
-  } catch (e) { if (request === generation) loadError.value = e instanceof Error ? e.message : '读取失败' }
+    if (request === generation) {
+      if (!r.ok) throw new Error(r.hint || '债券详情读取失败')
+      detail.value = r.data
+      if (imBoundAccount.value) {
+        counterpartyLoading.value = true
+        try {
+          const cps = await api.counterparties(controller.signal)
+          if (request !== generation || scope !== bindingScope.value) return
+          if (!cps.ok) throw new Error(cps.hint || '请稍后重试')
+          detail.value.modalCps = cps.data.flatMap(cp => cp.bonds.filter(cb => cb.code === r.data.bond.code)
+            .map(cb => ({ id:cp.id, name:cp.name, stage:cb.stage, spread:cb.spread, updated:cb.updated })))
+        } catch (e) {
+          if (request === generation && scope === bindingScope.value)
+            counterpartyError.value = `询价对手读取失败：${e instanceof Error ? e.message : '请稍后重试'}`
+        } finally { if (request === generation) counterpartyLoading.value = false }
+      }
+    }
+  } catch (e) { if (request === generation) loadError.value = `债券详情读取失败：${e instanceof Error ? e.message : '请稍后重试'}` }
   finally { clearTimeout(timeout) }
-}, { immediate: true })
+}, { immediate: true, flush:'sync' })
 onBeforeUnmount(() => { generation++; requestController?.abort() })
 
 function singlePoint(points: string) {
@@ -176,7 +203,7 @@ function dirColor(d: string) { return d === 'GVN' ? '#B01C24' : d === 'TKN' ? '#
             </svg>
           </div>
           <div class="card">
-            <div class="card-title">日内报价走势 · YTM(%)</div>
+            <div class="card-title">日内报价走势 · YTM(%) · {{ intraAxis?.clearing || '清算未知' }}</div>
             <p v-if="!detail.intra.bid && !detail.intra.ofr && !detail.intra.zz" class="muted">本服务尚无该券已采集的日内报价序列。</p>
             <div class="legend"><span><i class="ls red" />bid</span><span><i class="ls green" />ofr</span><span><i class="ls gold dash" />中债估值</span></div>
             <svg v-if="detail.intra.bid || detail.intra.ofr || detail.intra.zz" viewBox="0 0 560 170" class="chart">
@@ -195,6 +222,10 @@ function dirColor(d: string) { return d === 'GVN' ? '#B01C24' : d === 'TKN' ? '#
         <!-- 右列:在聊对手 -->
         <div class="card cps-col">
           <div class="card-hd"><div class="card-title">{{ hasUnfinishedInquiry ? '今日机器人在聊对手' : '询价策略' }}</div><span v-if="detail.modalCps.length" class="muted">{{ detail.modalCps.length }} 个</span></div>
+          <p v-if="!imBoundAccount" class="empty-cp" data-testid="bond-binding-required">尚未绑定本人消息账号。请前往<router-link to="/link" @click="emit('close')">系统设置</router-link>绑定后使用询价功能；公共行情不受影响。</p>
+          <p v-else-if="counterpartyLoading" class="empty-cp" role="status">正在读取询价对手…</p>
+          <p v-else-if="counterpartyError" class="empty-cp" role="alert" data-testid="bond-counterparty-error">{{ counterpartyError }}</p>
+          <template v-else>
           <div v-if="!hasUnfinishedInquiry" class="rfq-entry" data-testid="bond-rfq-entry">
             <b>为 {{ detail.bond.name }} 设置询价策略</b>
             <p>填写本方方向、目标量、起始收益率、底价和步幅，再选择对手并确认发送。</p>
@@ -207,6 +238,7 @@ function dirColor(d: string) { return d === 'GVN' ? '#B01C24' : d === 'TKN' ? '#
             <div class="cp-mid"><span class="stage" :style="{ background: st(cp.stage)[0], color: st(cp.stage)[1] }">{{ cp.stage }}</span></div>
             <div class="cp-bot"><span>与底价价差 <b class="mono red">{{ cp.spread }}</b></span><span class="mono muted">{{ cp.updated }}</span></div>
           </div>
+          </template>
         </div>
       </div>
       <div v-else class="loading">{{ loadError || '加载中…' }}</div>

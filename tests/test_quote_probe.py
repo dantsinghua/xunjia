@@ -4,11 +4,16 @@ from __future__ import annotations
 import unittest
 
 from server.quote_probe import probe_quote
+from collector import qb_ws
 
 
 class _Ws:
     def __init__(self, payload):
         self.payload = payload
+        self.sent = []
+
+    async def send(self, payload):
+        self.sent.append(payload)
 
     async def recv(self):
         if isinstance(self.payload, Exception):
@@ -77,7 +82,7 @@ class ProbeTest(unittest.TestCase):
         self.assertFalse(result["wss_open"])
         self.assertNotIn("secret-cookie", result["note"])
 
-    def test_open_socket_counts_as_connected(self):
+    def test_matching_subscription_ack_counts_as_connected(self):
         seen = {}
 
         def auth(cookie, device):
@@ -87,7 +92,8 @@ class ProbeTest(unittest.TestCase):
         def connect(url, cookie, token, open_timeout):
             seen["url"] = url
             seen["cookie"] = cookie
-            return _Ws(b"frame")
+            seen['wire'] = _Ws(qb_ws.encode_packet(5, ack_id=1))
+            return seen['wire']
 
         result = _run(probe_quote(
             creds=lambda: ("a=1", "dev", "abc"),
@@ -98,5 +104,6 @@ class ProbeTest(unittest.TestCase):
         ))
         self.assertTrue(result["ok"])
         self.assertTrue(result["wss_open"])
+        self.assertEqual(qb_ws.decode_packet(seen['wire'].sent[0])['eventType'], qb_ws.EV_JOIN_GROUP)
         self.assertIn("sid=abc", seen["cookie"])
         self.assertNotIn("tok", result["note"])

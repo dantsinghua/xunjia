@@ -133,7 +133,12 @@ def test_old_unsettled_commands_are_retained_on_switch_without_replay(selection,
         assert retained['content_hash']=='a'*64 and retained['body_json']=='{}' and retained['basis_json']=='{}'
         if state in ('PENDING','UNKNOWN'):
             assert retained['result_json']=='{}' and retained['cancel_requested']==1
-    assert s['api'].get('/api/im/commands/unknown').json()['data']==[]
+    unresolved=s['api'].get('/api/im/commands/unknown').json()['data']
+    if state in ('PENDING','UNKNOWN'):
+        assert len(unresolved)==1 and unresolved[0]['cmd_id']=='old-command'
+        assert unresolved[0]['retired'] is True and unresolved[0]['status']==state.lower()
+        assert (unresolved[0]['account_uid'],unresolved[0]['workbench_id'])==('account-a','wb-a')
+    else:assert unresolved==[]
     assert s['app'].state.inquiry.commands_core.claim(OWNER,'old-command') is None
 
 

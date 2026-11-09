@@ -93,6 +93,24 @@ def fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(fresh, 'enable_service', lambda m: m.events.append('enable'))
     monkeypatch.setattr(fresh, 'runtime_check', lambda m, e: m.events.append('runtime'))
     monkeypatch.setattr(fresh, 'database_step', lambda m, e, apply: m.events.append('db-apply' if apply else 'db-check'))
+    import install_upgrade_control
+    import upgrade_supervisor
+    unit_directory = tmp_path / 'fixture-control-units'
+    unit_directory.mkdir(exist_ok=True)
+    monkeypatch.setattr(install_upgrade_control, 'CONTROL_UNIT_DIR', unit_directory)
+    def absent_control(unit):
+        assert unit == install_upgrade_control.UNIT
+        return {'Id': unit, 'LoadState': 'not-found'}
+    monkeypatch.setattr(upgrade_supervisor, 'unit_status', absent_control)
+    monkeypatch.setattr(upgrade_supervisor, 'unit_quiescent', lambda unit, status:
+                        status.get('Id') == install_upgrade_control.UNIT and status.get('LoadState') == 'not-found')
+    (manager.bundle / 'deploy').mkdir(exist_ok=True)
+    (manager.bundle / 'deploy/install_upgrade_control.py').write_text('# synthetic controller marker\n')
+    def control_ready(bundle, prefix, **kwargs):
+        assert not manager.service.active()
+        manager.events.append('control-ready')
+        return {'status': 'CONTROL_READY'}
+    monkeypatch.setattr(install_upgrade_control, 'install', control_ready)
     return fresh, manager, values
 
 
@@ -126,7 +144,7 @@ def test_fresh_success_orders_operations_and_removes_only_old_prefix(tmp_path, m
     (neighbor / 'keep').write_text('untouched')
     result = fresh.run_fresh_install(manager, apply=True)
     assert result['status'] == 'fresh_running_verified'
-    assert manager.events == ['stop', 'install', 'runtime', 'db-check', 'db-apply', 'unit', 'start', 'ready', 'enable']
+    assert manager.events == ['stop', 'install', 'runtime', 'db-check', 'db-apply', 'control-ready', 'unit', 'start', 'ready', 'enable']
     assert not (manager.prefix / 'state/old').exists()
     assert not list(tmp_path.glob('.xunjia-old-*'))
     assert (neighbor / 'keep').read_text() == 'untouched'

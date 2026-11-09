@@ -14,36 +14,96 @@ from contextvars import ContextVar
 
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
-from server.upgrade_control import UpgradeStore, load_channel, private_directory
+from server.upgrade_control import UpgradeStore, load_channel, private_directory, RecoveryBusyError
 from server.upgrade_retention import register_artifact
 from server.upgrade_diagnostics import event
 from deploy.upgrade_recovery import snapshot_baseline, recover_job
 from deploy.upgrade_supervisor import run_install, stop_installer, InstallerNotStopped
 
+LOCAL_SIGNED_INPUT_VERSION = 1
+
 CURRENT_JOB = ContextVar('upgrade_job', default=None)
 
 
-def recover_interrupted(store, prefix, job, stage):
+def recover_interrupted(store, prefix, job, stage, *, recovery_owner=None):
     """A restarted worker restores its saved baseline, never replays a download."""
     identity = job['id']
-    if job['state'] == 'installing':
+    if job['state'] == 'installing' or job['state'] == 'unknown' and job['code'] == 'UPGRADE_ROLLBACK_FAILED':
+        recovery = store.get('recovery:' + identity, {})
+        claimed = False
+
+        def claim():
+            nonlocal claimed, recovery
+            if recovery_owner is not None:
+                # Called with both operation and deployment locks held, after
+                # baseline/current/config admission, immediately before actions.
+                config = load_channel(prefix)
+                if '*' not in config['operators'] and recovery_owner not in config['operators']:
+                    raise ValueError('UPGRADE_RECOVERY_PERMISSION_REVOKED')
+                current = store.recovery_target(identity)
+                if not current or current['state'] not in ('unknown','installing'):
+                    raise ValueError('UPGRADE_RECOVERY_JOB_CHANGED')
+                from deploy.upgrade_supervisor import unit_status, validate_unit, unit_quiescent
+                for unit in ('xunjia-upgrade-' + identity + '.service',
+                             'xunjia-upgrade-apply-' + identity + '.service'):
+                    status = unit_status(unit)
+                    validate_unit(unit, status, prefix)
+                    if not unit_quiescent(unit, status):
+                        raise RecoveryBusyError('UPGRADE_RECOVERY_BUSY')
+            with store.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute('SELECT value FROM setting WHERE key=?', ('recovery:' + identity,)).fetchone()
+                recovery = json.loads(row[0]) if row else {}
+                if recovery_owner is not None:
+                    request = recovery.get('manual_request', {})
+                    if request.get('state') != 'pending' or request.get('owner') != recovery_owner:
+                        raise ValueError('UPGRADE_RECOVERY_NOT_PENDING')
+                    request.update(state='running')
+                recovery.update(attempts=recovery.get('attempts', 0) + 1, state='running')
+                db.execute('INSERT INTO setting VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                           ('recovery:' + identity, json.dumps(recovery)))
+                db.execute("UPDATE job SET state='unknown',code='UPGRADE_ROLLBACK_FAILED',updated_at=? WHERE id=?",
+                           (time.time(), identity))
+            claimed = True
+            store.detail(identity, phase='rolling_back', rollback='running')
+            event(store, identity, 'recovery', 'UPGRADE_WORKER_INTERRUPTED')
+            stop_installer('xunjia-upgrade-apply-' + identity + '.service', prefix)
+
         try:
+            if recovery_owner is None:
+                claim()
             path = stage / 'baseline.json'
             if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
                 raise ValueError('RECOVERY_BASELINE_UNAVAILABLE')
             baseline = json.loads(path.read_text())
-            store.detail(identity, phase='rolling_back', rollback='running')
-            event(store, identity, 'recovery', 'UPGRADE_WORKER_INTERRUPTED')
-            stop_installer('xunjia-upgrade-apply-' + identity + '.service')
-            restored = recover_job(prefix, identity, baseline)
+            if recovery_owner is None:
+                restored = recover_job(prefix, identity, baseline)
+            else:
+                restored = recover_job(prefix, identity, baseline, on_admitted=claim)
             code = 'UPGRADE_ROLLBACK_SUCCEEDED' if restored['rollback'] == 'restored' else 'UPGRADE_FAILED_OLD_VERSION_HEALTHY'
-            store.update(identity, 'failed', code=code)
-            store.detail(identity, phase='failed', **restored, code='UPGRADE_WORKER_INTERRUPTED')
-            event(store, identity, 'failed', code, **restored)
-        except Exception:
-            store.update(identity, 'unknown', code='UPGRADE_ROLLBACK_FAILED')
-            store.detail(identity, phase='failed', rollback='failed', health='unverified')
+            recovery.update(state='complete', code=code)
+        except Exception as exc:
+            raw_code = getattr(exc, 'code', str(exc))
+            reason = raw_code if isinstance(raw_code, str) and re.fullmatch('[A-Z][A-Z0-9_]{1,100}', raw_code) else 'RECOVERY_CHECK_FAILED'
+            if recovery_owner is not None and not claimed:
+                store.reject_recovery(identity, reason)
+                return
+            recovery.setdefault('original_code', reason)
+            recovery.update(state='pending', code=reason)
+            if recovery_owner is not None:
+                recovery['manual_request'].update(state='complete', code=reason)
+            store.recovery_result(identity, recovery, state='unknown', code='UPGRADE_ROLLBACK_FAILED',
+                detail={'phase': 'failed', 'rollback': 'failed', 'health': 'unverified'})
             event(store, identity, 'unknown', 'UPGRADE_ROLLBACK_FAILED')
+            event(store, identity, 'recovery', reason)
+        else:
+            if recovery_owner is not None:
+                recovery['manual_request'].update(state='complete', code=code)
+            # No event failure may turn an already committed restoration back
+            # into UNKNOWN or leave a running authorization behind.
+            store.recovery_result(identity, recovery, state='failed', code=code,
+                detail={'phase': 'failed', **restored, 'code': 'UPGRADE_WORKER_INTERRUPTED'})
+            event(store, identity, 'failed', code, **restored)
     else:
         state = 'unknown' if job['state'] == 'downloading' else 'failed'
         store.update(identity, state, code='UPGRADE_INTERRUPTED_BEFORE_SWITCH')
@@ -148,6 +208,7 @@ def run(prefix, job_id):
         installed = lambda: json.loads((prefix / 'app/VERSION.json').read_text())['build_id']
         phase = 'queued'
         operator_authorized = False
+        local_input = None
         baseline = None
         store.detail(job_id, phase=phase, rollback='not_needed', health='unverified')
         try:
@@ -155,41 +216,60 @@ def run(prefix, job_id):
             if '*' not in config['operators'] and job['owner'] not in config['operators']:
                 raise ValueError('UPGRADE_OPERATOR_REVOKED')
             operator_authorized = True
-            # Import the literal env parser under a unique name: the installer
-            # subprocess loads its own verified deployment modules later.
-            spec = importlib.util.spec_from_file_location('upgrade_env', APP / 'deploy/common.py')
-            common = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(common)
-            env = common.effective_env(common.read_env(prefix / 'config/xunjia.env'), prefix, APP)
-            os.environ['XUNJIA_EGRESS_GATEWAY'] = env.get('XUNJIA_EGRESS_GATEWAY', '')
-            connection_path = Path(env['XUNJIA_INSTITUTION_CONFIG'])
-            from relay.file_gateway_connection import protected_auth_path, resolve_tls_files, connection_client
-            from relay.file_gateway import GatewayAuth
-            if connection_path.stat().st_mode & 0o077:
-                raise ValueError('INSTITUTION_CONFIG_NOT_PRIVATE')
-            connection = resolve_tls_files(json.loads(connection_path.read_text()), connection_path.parent)
-            auth = GatewayAuth.from_file(protected_auth_path(connection_path, connection['auth_file']))
-            client = connection_client(connection, auth, path=config['queue'])
-            client.timeout = 60
-            if client.pending() == 0:
-                store.update(job_id, 'empty')
-                event(store, job_id, 'empty', 'UPGRADE_QUEUE_EMPTY')
-                return
-            phase = 'downloading'
-            store.update(job_id, phase, code='')
-            store.detail(job_id, phase=phase)
-            event(store, job_id, phase, 'UPGRADE_DOWNLOAD_STARTED')
-            file = client.download()  # Consuming operation: NO implicit retry.
-            if file is None:
-                store.update(job_id, 'empty')
-                return
-            atomic_bytes(stage / 'package.zip', file.content)
+            local_input=store.get('input:'+job_id)
+            if local_input is not None:
+                if (not isinstance(local_input,dict) or set(local_input)!={'kind','sha256'}
+                        or local_input.get('kind')!='signed_local'
+                        or local_input.get('sha256')!=job['package_sha256']):
+                    raise ValueError('UPGRADE_LOCAL_INPUT_INVALID')
+                from server.upgrade_control import read_signed_local_package
+                package_bytes=read_signed_local_package(stage/'package.zip',private=True)
+                if hashlib.sha256(package_bytes).hexdigest()!=local_input['sha256']:
+                    raise ValueError('UPGRADE_LOCAL_PACKAGE_CHANGED')
+            else:
+                if job['package_sha256']:
+                    raise ValueError('UPGRADE_LOCAL_INPUT_MISSING')
+                # Import the literal env parser under a unique name: the installer
+                # subprocess loads its own verified deployment modules later.
+                spec = importlib.util.spec_from_file_location('upgrade_env', APP / 'deploy/common.py')
+                common = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(common)
+                env = common.effective_env(common.read_env(prefix / 'config/xunjia.env'), prefix, APP)
+                os.environ['XUNJIA_EGRESS_GATEWAY'] = env.get('XUNJIA_EGRESS_GATEWAY', '')
+                connection_path = Path(env['XUNJIA_INSTITUTION_CONFIG'])
+                from relay.file_gateway_connection import protected_auth_path, resolve_tls_files, connection_client
+                from relay.file_gateway import GatewayAuth
+                if connection_path.stat().st_mode & 0o077:
+                    raise ValueError('INSTITUTION_CONFIG_NOT_PRIVATE')
+                connection = resolve_tls_files(json.loads(connection_path.read_text()), connection_path.parent)
+                auth = GatewayAuth.from_file(protected_auth_path(connection_path, connection['auth_file']))
+                client = connection_client(connection, auth, path=config['queue'])
+                client.timeout = 60
+                pending = client.pending()
+                if type(pending) is not int or pending < 0:
+                    raise ValueError('UPGRADE_PENDING_INVALID')
+                if pending > 1:
+                    raise ValueError('UPGRADE_MULTIPLE_PENDING_PACKAGES')
+                if pending == 0:
+                    store.update(job_id, 'empty')
+                    event(store, job_id, 'empty', 'UPGRADE_QUEUE_EMPTY')
+                    return
+                phase = 'downloading'
+                store.update(job_id, phase, code='')
+                store.detail(job_id, phase=phase)
+                event(store, job_id, phase, 'UPGRADE_DOWNLOAD_STARTED')
+                file = client.download()  # Consuming operation: NO implicit retry.
+                if file is None:
+                    store.update(job_id, 'empty')
+                    return
+                package_bytes=file.content
+                atomic_bytes(stage / 'package.zip', package_bytes)
             phase = 'verifying'
-            store.update(job_id, phase, package_sha256=hashlib.sha256(file.content).hexdigest())
+            store.update(job_id, phase, package_sha256=hashlib.sha256(package_bytes).hexdigest())
             store.detail(job_id, phase=phase)
-            event(store, job_id, phase, 'UPGRADE_PACKAGE_STORED', package_sha256=hashlib.sha256(file.content).hexdigest())
+            event(store, job_id, phase, 'UPGRADE_PACKAGE_STORED', package_sha256=hashlib.sha256(package_bytes).hexdigest())
             from relay.upgrade_package import verify_package
-            manifest, source = verify_package(file.content, config['public_key'].encode('ascii'),
+            manifest, source = verify_package(package_bytes, config['public_key'].encode('ascii'),
                                               config['site_id'], installed())
             target_build = manifest['target_build']
             store.update(job_id, phase, target_build=target_build)
@@ -249,8 +329,12 @@ def run(prefix, job_id):
                     event(store, job_id, 'failed', outcome_code, **restored)
                     return
                 except Exception as recovery_error:
+                    raw_reason = getattr(recovery_error, 'code', '')
+                    reason = raw_reason if isinstance(raw_reason, str) and re.fullmatch('[A-Z][A-Z0-9_]{1,100}', raw_reason) else 'RECOVERY_CHECK_FAILED'
+                    store.set('recovery:' + job_id, {'attempts':1, 'state':'pending', 'original_code':reason, 'code':reason})
                     store.detail(job_id, phase='failed', rollback='failed', health='unverified')
                     event(store, job_id, 'failed', 'UPGRADE_ROLLBACK_FAILED')
+                    event(store, job_id, 'recovery', reason)
                     store.update(job_id, 'unknown', code='UPGRADE_ROLLBACK_FAILED')
                     return
             if isinstance(exc, InstallerNotStopped):
@@ -260,7 +344,7 @@ def run(prefix, job_id):
             register_artifact(store, stage, 'job')
             try:
                 from server.upgrade_automation import upload_log
-                if operator_authorized:upload_log(prefix,job_id)
+                if operator_authorized and local_input is None and not job['package_sha256']:upload_log(prefix,job_id)
             except Exception:pass
 
 

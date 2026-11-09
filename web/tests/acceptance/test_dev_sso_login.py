@@ -42,7 +42,7 @@ def gate(browser, frontend_url):
         if path == "/api/auth/sso-config":
             state["config_seen"] = True
             status, body = state["config_status"], state["config"]
-        elif path == "/api/auth/sso":
+        elif path == "/api/auth/business-sso":
             status = state["login_status"]
             body = ({"ok": True, "token": TOKEN, "user_id": USER, "display_name": NAME} if status == 200
                     else {"ok": False, "hint": "合成门户签名无效，请重新进入"})
@@ -102,7 +102,7 @@ def test_form_is_hidden_unless_configuration_explicitly_succeeds(gate, config, s
     page.wait_for_timeout(400)
     assert state["config_seen"], "The dev gate must consult the public config endpoint"
     expect(page.locator('input[type="password"]')).to_have_count(0)
-    assert not [r for r in state["requests"] if r["path"] == "/api/auth/sso"]
+    assert not [r for r in state["requests"] if r["path"] == "/api/auth/business-sso"]
 
 
 def test_pending_configuration_does_not_flash_dev_form(gate):
@@ -130,7 +130,7 @@ def test_dev_signing_login_enters_selected_menu_without_leaking_secret(gate, men
     submit(page)
     expect(page.locator(".online b")).to_have_text(NAME)
     expect(page).to_have_url(re.compile(r"/#/" + menu + r"(?:\?|$)"))
-    posts = [r for r in state["requests"] if r["path"] == "/api/auth/sso"]
+    posts = [r for r in state["requests"] if r["path"] == "/api/auth/business-sso"]
     assert len(posts) == 1
     assert posts[0]["method"] == "POST"
     body = json.loads(posts[0]["body"])
@@ -162,7 +162,7 @@ def test_portal_aliases_are_normalized_posted_and_removed_from_url(gate, identit
     suffix = "/?" + query + "#/chat" if source == "search" else "/#/chat?" + query
     page, state = open_gate(gate, suffix)
     expect(page.locator(".online b")).to_have_text(NAME)
-    posts = [r for r in state["requests"] if r["path"] == "/api/auth/sso"]
+    posts = [r for r in state["requests"] if r["path"] == "/api/auth/business-sso"]
     assert len(posts) == 1
     assert json.loads(posts[0]["body"]) == {"userName": USER, "nickName": NAME, "ts": "1800000000", "sign": "a" * 32}
     parsed = urlsplit(page.url)

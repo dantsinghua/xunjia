@@ -49,7 +49,10 @@ def assert_retired(page,s,group,member,thread,before):
     state=page.evaluate("async () => (await (await fetch('/api/negotiation/state')).json())")
     assert state['ok'] and state['data']['groups']==[] and state['data']['threads']==[]
     unknown=page.evaluate("async () => (await (await fetch('/api/im/commands/unknown')).json())")
-    assert unknown=={'ok':True,'data':[]}
+    assert unknown['ok'] and len(unknown['data'])==1
+    retained=unknown['data'][0]
+    assert retained['cmd_id']=='old-command' and retained['status']=='unknown' and retained['retired'] is True
+    assert (retained['account_uid'],retained['workbench_id'])==('account-a','wb-a')
 
 
 def test_ui_account_switch_retains_unknown_and_isolates_old_conversation_without_manual_pause(ui,selection):

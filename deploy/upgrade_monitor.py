@@ -55,8 +55,14 @@ def monitor(prefix,bundle,job_id,timeout=900):
             if time.monotonic()>=deadline:break
             time.sleep(1)
         stop_installer(unit)  # Stops only this old worker and its installer children.
-        restored=recover_job(prefix,job_id,baseline)
         with store.lock(blocking=True):
+            current = store.latest()
+            if not current or current['id'] != job_id or current['state'] == 'succeeded':
+                return
+            detail = json.loads(current['result'])
+            if detail.get('health') == 'ready' and detail.get('phase') == 'failed':
+                return
+            restored=recover_job(prefix,job_id,baseline)
             store.update(job_id,'failed',code='UPGRADE_ROLLBACK_SUCCEEDED' if restored['rollback']=='restored' else 'UPGRADE_FAILED_OLD_VERSION_HEALTHY')
             store.detail(job_id,phase='failed',**restored)
             event(store,job_id,'failed','UPGRADE_ROLLBACK_SUCCEEDED',**restored)

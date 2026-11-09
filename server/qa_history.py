@@ -1,6 +1,7 @@
 """Owner-scoped durable QA conversations; no dependency on collector availability."""
 from contextlib import contextmanager
 import json
+import hashlib
 from pathlib import Path
 import re
 import sqlite3
@@ -82,13 +83,31 @@ class QAHistory:
         if source is None or not source.is_file() or source.resolve()!=source.absolute():return
         with self.db(write=False) as db:
             cutoff=db.execute(f"SELECT value FROM {self.meta_table} WHERE `key`='created_at'").fetchone()['value']
-            imported={r['source'] for r in db.execute(f'SELECT source FROM {self.import_table}')}
-        original=sqlite3.connect(source.as_uri()+'?mode=ro',uri=True,timeout=2);original.row_factory=sqlite3.Row
+        if source.stat().st_mode & 0o077:raise ValueError('QA_HISTORY_UNSAFE')
+        original=sqlite3.connect(source.as_uri()+'?mode=rw',uri=True,timeout=2);original.row_factory=sqlite3.Row
         try:
             if not original.execute("SELECT 1 FROM sqlite_master WHERE name='qa_run'").fetchone():return
-            rows=original.execute("SELECT nonce,expires,facts FROM qa_run WHERE owner=? AND closed=1 AND receipt<>'' AND expires<? ORDER BY expires DESC",(owner,cutoff+180))
-            count=0
+            original.execute('''CREATE TABLE IF NOT EXISTS qa_restore_cursor(
+                owner TEXT NOT NULL,destination TEXT NOT NULL,source_table TEXT NOT NULL,
+                expires REAL NOT NULL,nonce TEXT NOT NULL,PRIMARY KEY(owner,destination,source_table))''')
+            destination=hashlib.sha256(str(getattr(self,'path',self.session_table)).encode()).hexdigest()
+            rows=[]; cursors=[]
+            for table in ('qa_run','qa_run_archive'):
+                if not original.execute("SELECT 1 FROM sqlite_master WHERE name=?",(table,)).fetchone():continue
+                original.execute(f'CREATE INDEX IF NOT EXISTS {table}_owner_expiry ON {table}(owner,expires,nonce)')
+                cursor=original.execute('SELECT expires,nonce FROM qa_restore_cursor WHERE owner=? AND destination=? AND source_table=?',
+                                        (owner,destination,table)).fetchone()
+                stamp,nonce=(cursor['expires'],cursor['nonce']) if cursor else (0,'')
+                batch=original.execute(f"SELECT nonce,expires,facts,closed,receipt FROM {table} WHERE owner=? AND expires<? AND (expires,nonce)>(?,?) ORDER BY expires,nonce LIMIT 50",
+                                       (owner,cutoff+180,stamp,nonce)).fetchall()
+                rows.extend(batch)
+                cursors.append((table,batch[-1]['expires'],batch[-1]['nonce']) if batch else (table,0,''))
+            original.commit()
+            with self.db(write=False) as db:
+                imported={r['source'] for r in db.execute(f'SELECT source FROM {self.import_table} WHERE source IN ('+
+                    ','.join('?' for _ in rows)+')',tuple(row['nonce'] for row in rows))} if rows else set()
             for row in rows:
+                if not row['closed'] or not row['receipt']:continue
                 if row['nonce'] in imported:continue
                 if len(row['facts'])>262144:continue
                 try:
@@ -103,8 +122,11 @@ class QAHistory:
                     db.execute(f'INSERT INTO {self.session_table}(id,owner,title,created_at,updated_at) VALUES(?,?,?,?,?)',(sid,owner,'历史查询回执',stamp,stamp))
                     db.execute(f'INSERT INTO {self.turn_table}(id,owner,session_id,request_id,question,state,result,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',(tid,owner,sid,'restored-'+row['nonce'],'','complete',json.dumps(result,ensure_ascii=False),stamp,stamp))
                     db.execute(f'INSERT INTO {self.import_table}(source,session_id,imported_at) VALUES(?,?,?)',(row['nonce'],sid,time.time()))
-                count+=1
-                if count>=50:break
+            with original:
+                for table,stamp,nonce in cursors:
+                    original.execute('INSERT INTO qa_restore_cursor(owner,destination,source_table,expires,nonce) VALUES(?,?,?,?,?) '
+                        'ON CONFLICT(owner,destination,source_table) DO UPDATE SET expires=excluded.expires,nonce=excluded.nonce',
+                        (owner,destination,table,stamp,nonce))
         finally:original.close()
 
     def claim(self,owner,sid,request_id,question):

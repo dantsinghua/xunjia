@@ -72,7 +72,7 @@ async function readBook(refresh = false) {
   <div class="im-bar">
     <p v-if="imHealthError" class="im-miss" role="alert">{{ imHealthError }}</p>
     <div class="im-row">
-      <span class="im-k">采集端</span>
+      <span class="im-k">消息账号</span>
       <select class="ny-input im-sel" :disabled="busy" :value="imCurrent?.id || ''" @change="onPick">
         <option value="">{{ imReady.length ? '选择已测通的账号' : '还没有测通的通道' }}</option>
         <option v-for="l in imReady" :key="l.id" :value="l.id">{{ optionLabel(l) }}</option>
@@ -84,11 +84,11 @@ async function readBook(refresh = false) {
         <span v-if="imCurrent.catalog_stale" class="im-stale">目录已过期 / 通道未就绪</span>
         <span v-else class="im-ok">{{ imCurrent.mode === 'oss' ? '目录已校验' : '测试通过' }}</span>
       </template>
-      <span v-else class="im-miss">未接入。请到采集通道选择公网上报或邮件中转，选好工作台和企点号，测试通过后在这里切换。</span>
+      <span v-else class="im-miss">消息账号尚未就绪，请到系统设置选择工作台和企点号，测试通过后在这里切换；不影响公共行情查看。</span>
       <span v-if="imFeedError" class="im-stale">{{ imFeedError }}</span>
       <button v-if="props.showAddressBook" class="btn-ghost im-btn" type="button" :disabled="busy || !imCurrent" @click="readBook(false)">读取通讯录</button>
       <button v-if="props.showAddressBook" class="btn-ghost im-btn" type="button" :disabled="busy || !imCurrent" @click="readBook(true)">刷新通讯录</button>
-      <router-link class="im-cfg" to="/link">配置通道</router-link>
+      <router-link class="im-cfg" to="/link">系统设置</router-link>
     </div>
     <div v-if="props.showAddressBook && props.showAddressBookDetails && openBook && imCurrent" class="im-book" :class="{ tree: showOrg }">
       <template v-if="showOrg">

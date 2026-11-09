@@ -119,7 +119,7 @@ def subpath_site(request, subpath_dist):
                 data = []
                 if relative == '/api/auth/sso-config':
                     self.response({'ok': True, 'dev_login': False}); return
-                if relative == '/api/auth/sso':
+                if relative == '/api/auth/business-sso':
                     self.response({'ok': True, 'token': 'synthetic-subpath-token'}); return
                 if relative == '/api/auth/me':
                     data = {'user_id': 'synthetic-owner', 'display_name': '子路径验收', 'account_uid': '910001', 'binding': selected}
@@ -218,6 +218,7 @@ def test_login_directory_send_version_sso_and_coexisting_routes(browser, subpath
         assert ('GET', site['prefix']+'api/auth/sso-config') in site['requests']
         page.goto(site['url'] + '?userName=synthetic-owner&nickName=QA&ts=1800000000&sign=synthetic-proof#/monitor')
         expect(page.locator('.cp-panel')).to_contain_text('合成对手甲')
+        assert ('POST', site['prefix']+'api/auth/business-sso') in site['requests']
         assert urlsplit(page.url).path == site['prefix']
         assert 'sign=' not in page.url and 'userName=' not in page.url
         assert page.url.endswith('#/monitor')
