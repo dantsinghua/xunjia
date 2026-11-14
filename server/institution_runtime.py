@@ -28,10 +28,22 @@ class InstitutionRuntime:
         self.download_retention={"retention_days":30,"state":"not_run"}
         self._retention_after=""
         self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
-        if self.path.is_file():self.load()
+        from .institution_transition import ConfigTransition
+        transition=ConfigTransition(self.path,self.repository)
+        with transition.locked():
+            transition.recover()
+            if self.path.is_file():self.load()
 
     @property
     def configured(self):return self.config is not None
+
+    def _configuration_current(self):
+        from .institution_transition import ConfigTransition
+        try:
+            return (not os.path.lexists(ConfigTransition(self.path,self.repository).journal)
+                    and self.path.is_file()
+                    and hashlib.sha256(self.path.read_bytes()).hexdigest()==self.applied_revision)
+        except OSError:return False
 
     def load(self):
         if self.path.stat().st_mode & 0o077 or self.path.stat().st_size>65536:raise ValueError("机构连接配置权限或大小无效")
@@ -58,6 +70,8 @@ class InstitutionRuntime:
 
     def availability(self, wb, uid):
         """A missing heartbeat cannot establish that the native app logged out."""
+        if not self._configuration_current():
+            return {"ready":False,"code":"INSTITUTION_CONFIG_STALE","hint":"文件中转配置已变化，请重新读取并应用配置"}
         row=self.directory.account(wb,uid) if self.directory else None
         if row is not None and row.get('channel')!='qidian':
             return {"ready":False,"code":"COLLECTOR_CHANNEL_UNSUPPORTED","hint":"询价工作台只允许选择企点账号"}
@@ -96,6 +110,7 @@ class InstitutionRuntime:
             return adapter
 
     def current_adapter(self, owner):
+        if not self._configuration_current():return None
         binding=self.repository.binding_for(owner)
         if not binding:return None
         prefs=self.repository.preferences(owner)
@@ -193,6 +208,9 @@ class InstitutionRuntime:
 
     def _tick(self):
         if not self.configured:return
+        if not self._configuration_current():
+            self.errors['configuration']='INSTITUTION_CONFIG_STALE'
+            return
         if self.clock()-self._last_archive_prune>=3600:
             # Cleanup is independent of current account selection and cannot
             # suppress directory intake when a stale file is unavailable.
@@ -232,6 +250,7 @@ class InstitutionRuntime:
         if not self.background_enabled:return
         if self._thread and self._thread.is_alive():return
         if not self.configured:return
+        if not self._configuration_current():raise ValueError('INSTITUTION_CONFIG_STALE')
         lease=account_lock(self.state/"directory-consumer",self.keys.binding("institution-directory","directory"),blocking=False)
         lease.__enter__();self._lease=lease
         try:
@@ -300,6 +319,20 @@ class InstitutionRuntime:
         return {**self.settings_status(owner),"saved":True}
 
     def settings_save(self, owner, body):
+        from .institution_transition import ConfigTransition
+        transition=ConfigTransition(self.path,self.repository)
+        with transition.locked():
+            recovered=transition.recover()
+            disk_revision=hashlib.sha256(self.path.read_bytes()).hexdigest() if self.path.exists() else ''
+            if recovered or disk_revision!=self.applied_revision:
+                self.close()
+                with self._lock:
+                    self.transport.adapters={}
+                    self.config=self.auth=self.keys=None
+                    if self.path.exists():self.load()
+            return self._settings_save(owner,body,transition)
+
+    def _settings_save(self, owner, body, transition):
         from .fresh_state import clear_workspace
         import yaml
         with self._lock:
@@ -333,15 +366,19 @@ class InstitutionRuntime:
                 candidate_path.unlink(missing_ok=True);auth_path.unlink(missing_ok=True);self.changing=False;self.start();raise ValueError("机构配置已经变化，请刷新后重试")
             previous_adapters=dict(self.transport.adapters);removed={};committed=False
             try:
+                intent=transition.prepare(owner,raw,candidate_path.read_bytes())
                 # One DB transaction for all workspaces using this shared gateway.
                 with self.repository.db.transaction() as tx:
+                    transition.begin(tx,intent)
                     owners=[r['owner_id'] for r in tx.execute('SELECT owner_id FROM xj2_binding').fetchall()]
                     for who in owners:
                         removed[who]=clear_workspace(tx,who,clock=self.repository.clock)
                         tx.execute('DELETE FROM xj2_binding WHERE owner_id=?',(who,))
                         tx.execute('UPDATE xj2_owner SET projection_version=projection_version+1 WHERE owner_id=?',(who,))
+                    transition.mark_committed(tx,intent)
                     atomic_write(self.path,candidate_path.read_bytes())
                 committed=True
+                transition.recover()
                 for adapter in previous_adapters.values():
                     if isinstance(adapter,InstitutionTransport):
                         try:self.retire_context(adapter)
@@ -353,11 +390,17 @@ class InstitutionRuntime:
                 self.errors={};self._last_friends={}
             except BaseException as exc:
                 if not committed:
-                    if raw:atomic_write(self.path,raw)
-                    else:self.path.unlink(missing_ok=True)
-                    auth_path.unlink(missing_ok=True)
-                    self.transport.adapters=previous_adapters;self.start()
-                    raise ValueError("文件中转配置保存失败，原配置与业务未改变") from None
+                    # A connection failure while COMMIT returns is ambiguous.
+                    # Read the atomic marker before claiming rollback succeeded.
+                    try:outcome=transition.recover()
+                    except Exception:
+                        self.transport.adapters={}
+                        self.errors['configuration']='INSTITUTION_CONFIG_RECOVERY_REQUIRED'
+                        raise ValueError('INSTITUTION_CONFIG_RECOVERY_REQUIRED') from None
+                    if outcome!='committed':
+                        auth_path.unlink(missing_ok=True)
+                        self.transport.adapters=previous_adapters;self.start()
+                        raise ValueError("文件中转配置保存失败，原配置与业务未改变") from None
                 self.transport.adapters={}
                 self.errors['configuration']='INSTITUTION_CONFIG_LOAD_FAILED'
                 raise ValueError("新配置已保存且旧工作区已归档，运行加载失败，请重新读取配置后重试") from None

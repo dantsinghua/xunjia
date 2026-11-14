@@ -952,10 +952,19 @@ class Engine:
         if self.client is None:return {'analyzed':0,'decided':0}
         if self.aggregation is None and not force:raise InvalidFact('AGGREGATION_MEASUREMENT_REQUIRED')
         with self.store.db.transaction(write=False) as tx:
-            candidates=tx.execute('SELECT * FROM xj2_thread WHERE analyzed_revision<ingest_revision ORDER BY pending_since').fetchall()
+            cursor=getattr(self,'_analysis_cursor','')
+            base='SELECT * FROM xj2_thread WHERE analyzed_revision<ingest_revision '
+            candidates=list(tx.execute(base+'AND thread_id>? ORDER BY thread_id LIMIT 100',(cursor,)).fetchall())
+            if len(candidates)<100 and cursor:
+                candidates.extend(tx.execute(base+'AND thread_id<=? ORDER BY thread_id LIMIT ?',(cursor,100-len(candidates))).fetchall())
             threads=[]
             for candidate in candidates:
-                if self.store._analysis_pending(tx,dict(candidate)):threads.append(candidate)
+                self._analysis_cursor=candidate['thread_id']
+                if not self.store._analysis_pending(tx,dict(candidate)):continue
+                old=tx.execute("SELECT lease_until FROM xj2_analysis WHERE thread_id=? AND state IN ('RUNNING','RETRY') ORDER BY through_revision LIMIT 1",(candidate['thread_id'],)).fetchone()
+                if old and old['lease_until']>self.store.clock():continue
+                if not old and not force and not self.aggregation.ready(now=self.store.clock(),first_pending=candidate['pending_since'],last_received=candidate['last_ingest_at']):continue
+                threads.append(candidate)
                 if len(threads)==10:break
         analyzed=0
         analyzed_scopes=[]

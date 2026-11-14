@@ -13,7 +13,7 @@ LOG_QUEUE='xjup_158_logs'
 
 def schedule(store):
     value=store.get('schedule',{})
-    return {'enabled':value.get('enabled',True),'time':'00:00','timezone':'Asia/Shanghai',
+    return {'enabled':value.get('enabled',False),'time':'00:00','timezone':'Asia/Shanghai',
             'last_day':store.get('scheduled_day',''),'log_queue':LOG_QUEUE}
 
 

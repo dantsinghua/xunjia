@@ -20,6 +20,7 @@ class DatabaseDouble:
         self.selected = None
         self.closed = False
         self.timeout = timeout
+        self.qa_created_at = None
 
     def cursor(self):
         connection = self
@@ -35,6 +36,20 @@ class DatabaseDouble:
                     self.rows = [{'SCHEMA_NAME': 'xunjia_business'}]
                 elif sql == 'SELECT DATABASE() AS selected':
                     self.rows = [{'selected': connection.selected}]
+                elif sql == 'SELECT DATABASE() AS database_name':
+                    self.rows = [{'database_name': connection.selected}]
+                elif 'information_schema.TABLES' in sql and 'TABLE_NAME=%s' in sql:
+                    self.rows = ([{'TABLE_TYPE':'BASE TABLE','TABLE_COLLATION':'utf8mb4_bin'}]
+                                 if args[1] in connection.objects else [])
+                elif 'information_schema.COLUMNS' in sql:
+                    from deploy.qa_history_migration import SCHEMA
+                    self.rows=[{'COLUMN_NAME':key,'DATA_TYPE':kind,'IS_NULLABLE':'NO',
+                        'CHARACTER_MAXIMUM_LENGTH':length,'EXTRA':''} for key,(kind,length) in SCHEMA[args[1]].items()]
+                elif 'information_schema.STATISTICS' in sql:
+                    from deploy.qa_history_migration import INDEXES
+                    self.rows=[{'INDEX_NAME':name,'NON_UNIQUE':unique,'SEQ_IN_INDEX':i+1,
+                        'COLUMN_NAME':column,'SUB_PART':None} for name,(unique,columns) in INDEXES[args[1]].items()
+                        for i,column in enumerate(columns)]
                 elif 'information_schema.TABLES' in sql:
                     self.rows = [{'TABLE_NAME': name, 'TABLE_TYPE': kind}
                                  for name, kind in sorted(connection.objects.items())]
@@ -46,6 +61,12 @@ class DatabaseDouble:
                     connection.objects.pop(sql.split('`')[-2], None)
                 elif sql.startswith('CREATE TABLE'):
                     connection.objects[sql.split('`')[3]] = 'BASE TABLE'
+                elif sql=="INSERT IGNORE INTO `xunjia_business`.`xj2_qa_meta` (`key`,`value`) VALUES ('created_at',UNIX_TIMESTAMP())":
+                    connection.qa_created_at=1000.0
+                elif sql.startswith('SELECT value FROM `xunjia_business`.`xj2_qa_meta`'):
+                    self.rows=[{'value':connection.qa_created_at}] if connection.qa_created_at is not None else []
+                elif sql.startswith('SELECT ') and '`xunjia_business`.`xj2_qa_' in sql and sql.endswith(' LIMIT 0'):
+                    self.rows=[]
                 elif sql.startswith('SET SESSION') or 'information_schema.' in sql:
                     self.rows = []
                 else:
@@ -103,7 +124,7 @@ def test_apply_requires_stopped_service_before_any_database_connection(tmp_path,
     assert list(tmp_path.iterdir()) == []
 
 
-def test_apply_drops_all_nine_old_tables_and_creates_only_sixteen_xj2(tmp_path, monkeypatch):
+def test_apply_drops_all_nine_old_tables_and_creates_core_and_qa_tables(tmp_path, monkeypatch):
     connection = DatabaseDouble()
     stopped = []
     monkeypatch.setattr(database, 'require_service_stopped', stopped.append)
@@ -113,9 +134,11 @@ def test_apply_drops_all_nine_old_tables_and_creates_only_sixteen_xj2(tmp_path, 
     assert len(stopped) == 2
     assert result['status'] == 'FRESH_SCHEMA_VERIFIED'
     assert result['history_preserved'] is False
-    assert len(database.TABLES) == 16 and set(connection.objects) == set(database.TABLES)
+    assert len(database.TABLES) == 16
+    assert set(connection.objects) == set(database.TABLES) | {'xj2_qa_session','xj2_qa_turn','xj2_qa_meta','xj2_qa_import'}
+    assert connection.qa_created_at is not None
     ddl = [sql for sql, _ in connection.sql if sql.startswith(('DROP ', 'CREATE '))]
-    assert len(ddl) == 25
+    assert len(ddl) == 29
     assert all('`xunjia_business`.' in sql for sql in ddl)
     assert all('deposit' not in sql.lower() for sql, _ in connection.sql)
 

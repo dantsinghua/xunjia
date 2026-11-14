@@ -19,7 +19,18 @@ import type { OrgStatus } from './lib/imLink'
 import { authFetch, HttpError, requestJson } from './lib/http'
 import type { BondStatic } from './lib/quoteTypes'
 import type { QuoteFilterState } from './lib/quoteFilter'
-export interface UnknownCommand {cmd_id:string;peer_id:string;text:string;created_at:number;expected_result_hash:string;conflict:boolean}
+export interface CommandReviewContext {
+  owner_id:string; command_id:string; account_uid:string; workbench_id:string; peer_id:string
+  account_epoch:number; content_hash:string; binding_version:number|null; context_id:string|null
+  original_context_id:string|null; owner_control:number; dispatch_version:number
+  group_control:number; group_policy:number; receiver_fence_id:string|null; receiver_fence_version:number
+  member_control:number; retired:boolean; state:string
+}
+export interface UnknownCommand {
+  cmd_id:string; peer_id:string; text:string; created_at:number; expected_result_hash:string; conflict:boolean
+  account_uid:string; workbench_id:string; retired:boolean; status:string
+  review_context:CommandReviewContext; reconcile_status:string|null
+}
 export interface SessionResetStatus {
   reset_id: string
   scope: { workbench_id: string; account_uid: string }
@@ -49,7 +60,7 @@ type Dict = Record<string, unknown>
 type Resp<T> = { ok: boolean; data: T; hint?: string; revision?:number }
 /** 批量操作的选择口径:枚举 或 谓词,二选一 */
 export type Selection =
-  | { windcodes: string[] }
+  | { windcodes: string[]; filter?: FilterSpec }
   | { rowIds: string[]; filter: FilterSpec }
   | { selectAll: true; groups?: string[]; filter: FilterSpec; except?: string[] }
 export interface RfqPolicy {
@@ -454,6 +465,7 @@ async function assembleDetail(code: string, bond?: BondRow, signal?: AbortSignal
     bidVol: num2(q.best_bid_vol), ofrVol: num2(q.best_ofr_vol), bidSide: s(q.best_bid_side), ofrSide: s(q.best_ofr_side),
   })) : []
   const cps = await api.counterparties(signal)
+  if (!cps.ok) throw new Error(cps.hint || '对手读取失败，请稍后重试')
   const hist = detailCurve(d.hist, {avg: 'avg_trade', zz: 'cnbd_val'}, false)
   const intra = detailCurve(d.intra, {bid: 'bid', ofr: 'ofr', zz: 'val'}, true)
   return {
@@ -470,7 +482,7 @@ async function assembleDetail(code: string, bond?: BondRow, signal?: AbortSignal
     })) : [],
     hist: { avg:'', zz:'', max:'—', min:'—', d0:'', d1:'', d2:'', ...hist },
     intra: { bid:'', ofr:'', zz:'', max:'—', min:'—', ...intra },
-    modalCps: cps.ok ? cps.data.flatMap(cp => cp.bonds.filter(cb => cb.code === nb.code).map(cb => ({ id:cp.id, name:cp.name, stage:cb.stage, spread:cb.spread, updated:cb.updated }))) : [],
+    modalCps: cps.data.flatMap(cp => cp.bonds.filter(cb => cb.code === nb.code).map(cb => ({ id:cp.id, name:cp.name, stage:cb.stage, spread:cb.spread, updated:cb.updated }))),
   }
 }
 
@@ -502,13 +514,13 @@ async function downloadXlsx(path:string):Promise<{blob:Blob;filename:string}> {
 }
 
 export const api = {
-  unknownCommands: () => jget<Resp<UnknownCommand[]>>('/api/im/commands/unknown'),
-  reconcileCommand: (id:string,body:{status:string;evidence:string;expected_result_hash:string;confirmed:boolean}) => jpost<Resp<{status:string}>>('/api/im/receipts/'+encodeURIComponent(id)+'/reconcile',body),
+  unknownCommands: (signal?:AbortSignal) => requestJson<Resp<UnknownCommand[]>>('/api/im/commands/unknown',{signal}),
+  reconcileCommand: (id:string,body:{status:string;evidence:string;native_id?:string;expected_result_hash:string;confirmed:boolean}) => jpost<Resp<{state:string;needs_review:boolean}>>('/api/im/receipts/'+encodeURIComponent(id)+'/reconcile',body),
   /* ---------- 屏1 意向询价 ---------- */
   /** 行情分页:keyset 游标。before=0 取最新一页,之后传上一页的 nextBefore。
    *  不用 offset —— WS 往头部灌新券会让 offset 整体右移,翻页重复取行。
    *  失败不回退示例券:列表只接受 innodealing 实时源,接口不通就空表。 */
-  async bonds(before = 0, limit = 0, groups: string[] = [], channel = 'best', broker = '', beforeUni: number | string = 0, filter?: FilterSpec): Promise<BondsResp> {
+  async bonds(before = 0, limit = 0, groups: string[] = [], channel = 'best', broker = '', beforeUni: number | string = 0, filter?: FilterSpec, signal?: AbortSignal): Promise<BondsResp> {
     const empty = (hint: string): BondsResp => ({ ok: false, data: [], total: 0, hasMore: false, nextBefore: 0, hint })
     try {
       const p = new URLSearchParams()
@@ -519,7 +531,7 @@ export const api = {
       if (channel && channel !== 'best') p.set('channel', channel)
       if (broker) p.set('broker', broker)
       const qs = p.toString() ? `?${p}` : ''
-      const r = await jget<Resp<Dict[]> & { total?: number; hasMore?: boolean; nextBefore?: number; nextUni?: number | string; source?: string; emptyReason?: string | null; qtColumns?: import('./lib/types').QtColumn[]; privateCombined?: boolean; sourceNotice?: string; qtStatus?: {configured:boolean; state?:string; mapped?:boolean} }>(`/api/bonds${qs}`)
+      const r = await requestJson<Resp<Dict[]> & { total?: number; hasMore?: boolean; nextBefore?: number; nextUni?: number | string; source?: string; emptyReason?: string | null; qtColumns?: import('./lib/types').QtColumn[]; privateCombined?: boolean; sourceNotice?: string; qtStatus?: {configured:boolean; state?:string; mapped?:boolean} }>(`/api/bonds${qs}`, { signal })
       if (r?.ok === true && r.data != null) {
         if (r.source && !['innodealing', 'public', 'not_configured', 'qt_private', 'public_with_private_qt'].includes(r.source)) return empty('后端未返回正式公共行情来源')
         const data = normBonds(r.data)
@@ -534,11 +546,11 @@ export const api = {
   },
   exportBonds: (filter:FilterSpec) => downloadXlsx('/api/bonds/export?' + new URLSearchParams({filter:JSON.stringify(filter)})),
   exportMonitor: (start:string,end:string,peer?:string) => downloadXlsx('/api/monitor/export?' + new URLSearchParams({start,end,...(peer ? {peer} : {})})),
-  resolveBonds: (selection: Selection) => result(async () => {
-    const r = await jpost<Resp<Dict[]>>('/api/bonds/resolve', { selection })
+  resolveBonds: (selection: Selection, signal?: AbortSignal) => result(async () => {
+    const r = await requestJson<Resp<Dict[]>>('/api/bonds/resolve', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ selection }), signal })
     return { ...r, data: r.ok ? normBonds(r.data) : [] }
   }, [] as BondRow[]),
-  getFloors: () => jget<Resp<{items:{code:string;kind:'bp'|'yield';value:number|string;revision:number}[]}>>('/api/im/inquiry/floor'),
+  getFloors: (signal?: AbortSignal) => requestJson<Resp<{items:{code:string;kind:'bp'|'yield';value:number|string;revision:number}[]}>>('/api/im/inquiry/floor', { signal }),
   brokers: () => jget<{ ok: boolean; data: { id: number; name: string }[] }>('/api/brokers'),
 
   bond: async (windcode: string, bond?: BondRow, signal?: AbortSignal): Promise<Resp<BondDetail>> => ({ ok: true, data: await assembleDetail(windcode, bond, signal) }),
@@ -700,7 +712,7 @@ export const api = {
     jpost<Resp<RfqSubmission>>('/api/im/rfq/send-direct', {request_id:requestId, items}),
   imRfqSend: (batchId: string, version: number, requestId: string) =>
     jpost<Resp<RfqSubmission>>('/api/im/rfq/send', {batch_id:batchId, expected_version:version, request_id:requestId}),
-  imRfqStatus: () => jget<{ ok: boolean; hint?: string; data?: { items?: { code: string; status: string; quote?: Record<string, string | number> | null }[] } }>('/api/im/rfq/status'),
+  imRfqStatus: (signal?: AbortSignal) => requestJson<{ ok: boolean; hint?: string; data?: { items?: { code: string; status: string; quote?: Record<string, string | number> | null }[] } }>('/api/im/rfq/status', { signal }),
   archiveSession: (id: string) => result(() => jpost<Resp<Dict>>('/api/sessions/' + encodeURIComponent(id) + '/archive', {}), {}),
   imCatalog: () => jget<Resp<CollectorCatalog>>('/api/im/catalog'),
   refreshImCatalog: () => jpost<Resp<CollectorCatalog>>('/api/im/catalog/refresh', {}),

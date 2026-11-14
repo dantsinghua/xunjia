@@ -131,7 +131,7 @@ def validate_channel(config):
 
 
 class UpgradeControl:
-    def __init__(self):
+    def __init__(self, prefix=None):
         self.app = Path(__file__).resolve().parents[1]
         metadata = self.app / '.deployment.json'
         self.prefix = None
@@ -139,6 +139,17 @@ class UpgradeControl:
             candidate = Path(json.loads(metadata.read_text())['prefix'])
             if candidate.is_absolute() and candidate.resolve() == candidate:
                 self.prefix = candidate
+        if prefix is not None:
+            candidate = Path(prefix)
+            if not candidate.is_absolute() or candidate.resolve() != candidate:
+                raise ValueError('INVALID_PREFIX')
+            self.prefix = candidate
+
+    def worker_paths(self):
+        root = self.prefix / 'control'
+        if (root / 'installed.json').is_file():
+            return root / 'venv/bin/python', root / 'current/deploy/remote_upgrade.py'
+        return self.app.parent / 'venv/bin/python', self.app / 'deploy/remote_upgrade.py'
 
     def configured(self):
         if self.prefix is None:
@@ -150,22 +161,30 @@ class UpgradeControl:
 
     def status(self, owner):
         build = ''
-        version = self.app / 'VERSION.json'
-        if version.is_file():
-            build = json.loads(version.read_text()).get('build_id', '')
+        version = (self.prefix / 'app' if self.prefix else self.app) / 'VERSION.json'
+        try:
+            if version.is_file():
+                build = json.loads(version.read_text()).get('build_id', '')
+        except (OSError, ValueError, AttributeError):
+            pass  # A broken business VERSION must not hide the recovery ledger.
         result = {'enabled': False, 'can_upgrade': False, 'current_build': build,
                   'retention_days': 30, 'job': None}
         try:
             config = self.configured()
         except (ValueError, OSError, KeyError, TypeError):
             result['hint'] = '尚未安装升级通道配置'
+            result['config_error'] = 'UPGRADE_CHANNEL_UNAVAILABLE'
+            config = None
+        if self.prefix is None:
             return result
-        result.update(enabled=True, can_upgrade='*' in config['operators'] or owner in config['operators'])
+        if config is not None:
+            result.update(enabled=True, can_upgrade='*' in config['operators'] or owner in config['operators'])
         store = self.store()
         job = store.latest()
         # A killed worker must never leave an apparently running job forever or
         # silently re-consume the remote queue. Only the operator can reconcile it.
-        if job and job['state'] in ACTIVE and time.time() - job['updated_at'] > 90:
+        if (not (self.prefix / 'control/installed.json').is_file()
+                and job and job['state'] in ACTIVE and time.time() - job['updated_at'] > 90):
             try:
                 with store.lock():
                     fresh = store.latest()
@@ -192,6 +211,8 @@ class UpgradeControl:
                 message = '升级未完成，旧版仍正常运行，可继续使用'
             elif job['code'] == 'UPGRADE_ROLLBACK_FAILED':
                 message = '升级未成功，自动恢复未通过检查，请下载诊断日志联系技术支持'
+            elif job['code'] == 'UPGRADE_MULTIPLE_PENDING_PACKAGES':
+                message = '升级通道存在多个待取包，本次未领取，请联系技术支持整理通道'
             result['job']['message'] = message + ((' · ' + job['code']) if job['code'] else '')
         result['retention'] = store.get('retention', {'days': 30, 'hint': '等待首次清理'})
         from .upgrade_automation import schedule
@@ -220,11 +241,11 @@ class UpgradeControl:
                         db.execute("INSERT INTO setting VALUES('scheduled_day',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(json.dumps(scheduled_day),))
                 from .upgrade_diagnostics import event
                 event(store, identity, 'queued', 'UPGRADE_QUEUED')
-                python = self.app.parent / 'venv/bin/python'
-                worker = self.app / 'deploy/remote_upgrade.py'
+                python, worker = self.worker_paths()
                 command = ['/usr/bin/systemd-run', '--unit=xunjia-upgrade-' + identity,
                            '--property=Type=simple', '--property=UMask=0077',
                            '--property=Restart=on-failure', '--property=RestartSec=3',
+                           '--property=KillMode=control-group', '--property=TimeoutStopSec=20',
                            str(python), '-I', '-B', str(worker), '--prefix', str(self.prefix), '--job', identity]
                 # Submission is durable first. A timeout can still mean systemd
                 # started the worker; never mark it retryable on an ambiguous result.
@@ -243,19 +264,51 @@ class UpgradeControl:
         tick(self)
 
     def resume(self):
-        """Recover an interrupted owned task after app restart; never re-download."""
-        if self.prefix is None or not (self.prefix / 'config/upgrade-channel.json').is_file():return
+        """Boot recovery shares the worker lock and never replays a download."""
+        if self.prefix is None or not (self.prefix / 'config/upgrade-channel.json').is_file():
+            return
         self.configured()
         store = self.store()
         try:
             with store.lock():
                 job = store.latest()
-                if not job or job['state'] not in ('downloading', 'verifying', 'installing'):return
+                if not job:
+                    return
+                stage = store.root / 'jobs' / job['id']
+                marker = stage / 'control-recovery.json'
+                legacy_unknown = (job['state'] == 'unknown' and job['code'] != 'UPGRADE_ROLLBACK_FAILED'
+                                  and marker.is_file() and not marker.is_symlink()
+                                  and stage.resolve() == stage
+                                  and json.loads(marker.read_text()).get('job_id') == job['id']
+                                  and not store.get('recovery_attempted:' + job['id'], False))
+                if job['state'] not in ACTIVE and not legacy_unknown:
+                    return
+                from deploy.upgrade_supervisor import unit_status, validate_unit, unit_quiescent
+                unit = 'xunjia-upgrade-' + job['id'] + '.service'
+                status = unit_status(unit)
+                validate_unit(unit, status, self.prefix)
+                if not unit_quiescent(unit, status):
+                    return
+                if legacy_unknown:
+                    # The legacy worker may write unknown after capsule failure.
+                    # Persist the handoff before recovery so another reboot can
+                    # continue an interrupted recovery, never a fresh download.
+                    with store.db() as db:
+                        db.execute("UPDATE job SET state='installing',updated_at=? WHERE id=?", (time.time(), job['id']))
+                        db.execute('INSERT INTO setting VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                                   ('recovery_attempted:' + job['id'], 'true'))
+                    job['state'] = 'installing'
+                if job['state'] != 'queued':
+                    from deploy.remote_upgrade import recover_interrupted
+                    stage = private_directory(store.root / 'jobs' / job['id'])
+                    recover_interrupted(store, self.prefix, job, stage)
+                    return
+                python, worker = self.worker_paths()
                 command = ['/usr/bin/systemd-run', '--unit=xunjia-upgrade-' + job['id'],
                            '--property=Type=simple', '--property=UMask=0077',
                            '--property=Restart=on-failure', '--property=RestartSec=3',
-                           str(self.app.parent / 'venv/bin/python'), '-I', '-B',
-                           str(self.app / 'deploy/remote_upgrade.py'), '--prefix', str(self.prefix), '--job', job['id']]
+                           '--property=KillMode=control-group', '--property=TimeoutStopSec=20',
+                           str(python), '-I', '-B', str(worker), '--prefix', str(self.prefix), '--job', job['id']]
                 result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
                 if result.returncode:
                     from .upgrade_diagnostics import event
@@ -320,14 +373,14 @@ def upgrade_router(control):
     @router.get('/{job_id}/diagnostics')
     def diagnostics(request: Request, job_id: str):
         from .upgrade_diagnostics import snapshot
-        control.configured()
+        if control.prefix is None:raise ValueError('MANAGED_INSTALL_REQUIRED')
         return {'ok': True, 'data': snapshot(control.store(), job_id)}
 
     @router.get('/{job_id}/log')
     def download_log(request: Request, job_id: str):
         from .upgrade_diagnostics import log_text
         from fastapi.responses import Response
-        control.configured()
+        if control.prefix is None:raise ValueError('MANAGED_INSTALL_REQUIRED')
         body = log_text(control.store(), job_id)
         return Response(body, media_type='text/plain', headers={
             'Content-Disposition': 'attachment; filename="xunjia-upgrade-' + job_id + '.txt"',

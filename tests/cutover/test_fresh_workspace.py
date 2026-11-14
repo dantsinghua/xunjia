@@ -47,7 +47,16 @@ def test_switch_retains_old_business_states_and_isolates_new_context(selection,s
     assert s['app'].state.inquiry.commands_core.claim(OWNER,'old-command') is None
     assert s['repository'].binding_for(OWNER)['account_uid']=='account-c'
     assert not s['repository'].binding_for(OWNER)['bot_enabled']
-    assert s['api'].get('/api/im/commands/unknown').json()['data']==[]
+    unresolved=s['api'].get('/api/im/commands/unknown').json()['data']
+    if state in ('PENDING','UNKNOWN'):
+        assert len(unresolved)==1
+        retained_view=unresolved[0]
+        assert retained_view['cmd_id']=='old-command' and retained_view['retired'] is True
+        assert retained_view['account_uid']==old['account_uid']
+        assert retained_view['workbench_id']==old['workbench_id']
+        assert retained_view['status']==state.lower()
+    else:
+        assert unresolved==[]
     assert s['api'].get('/api/monitor/counterparties').json()['data']==[]
     assert result['contacts']['contacts'][0]['uin']=='peer-wb-b-account-c'
 

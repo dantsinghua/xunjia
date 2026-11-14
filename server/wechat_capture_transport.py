@@ -6,6 +6,7 @@ import hashlib
 from relay.gateway_paths import HISTORY_SECONDS
 from relay.protocol import ProtocolError
 from .institution_transport import InstitutionTransport
+from .receiver_ledger import _replica_locked
 
 
 class CaptureTransport(InstitutionTransport):
@@ -24,11 +25,12 @@ class CaptureTransport(InstitutionTransport):
             raise ProtocolError("CAPTURE_PUBLICATION_NOT_AUTHORIZED")
         return super()._publish(data, blob)
 
+    @_replica_locked
     def retry_data(self, limit=4):
         # Preserve the existing immutable-data retry contract, but recheck the
         # current grant/lease for each packet instead of replaying retired scope.
         with self.store.db() as db:
-            sql = ("SELECT rowid AS capture_retry_rowid,* FROM ip_delivery WHERE scope=? AND acked=0 "
+            sql = ("SELECT rowid AS capture_retry_rowid,* FROM ip_delivery WHERE scope=? AND acked=0 AND blob IS NOT NULL "
                    "AND first_at>? AND last_at<? AND rowid>? ORDER BY rowid LIMIT ?")
             args = (self.store.scope, self.clock()-HISTORY_SECONDS, self.clock()-30)
             rows = db.execute(sql, (*args, self._retry_cursor, limit)).fetchall()
@@ -39,6 +41,7 @@ class CaptureTransport(InstitutionTransport):
             return
         for row in rows:
             self._retry_cursor = row["capture_retry_rowid"]
+            if not row['blob'] or self.store.blob_expired(row['blob']):continue
             blob = bytes(row["blob"])
             data = self.codec.unpack(blob)
             if not self._safe_retry(data):

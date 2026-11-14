@@ -7,16 +7,472 @@ non-transactional native action; uncertain claims are never blindly executed.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import wraps
 import hashlib
+import base64
 import json
+import math
 import os
+import re
 from pathlib import Path
 import sqlite3
 import time
+import threading
 import uuid
 
-from relay.protocol import (Binding, Codec, ProtocolError, RESET_FIELDS, canonical, digest,
+from relay.protocol import (Binding, Codec, EnvelopeRejected, ProtocolError, RESET_FIELDS, canonical, digest,
                             result, validate_command, validate_session_reset)
+
+
+class ContextShapeError(ProtocolError):
+    """Immutable context parameters cannot become valid by waiting."""
+
+
+class ReplicaExpired(ProtocolError):
+    """A locally owned data replica has reached its original deadline."""
+
+
+_replica_locks = threading.local()
+
+
+@dataclass(frozen=True)
+class _ReplicaIdentity:
+    """Public local-ledger identity, with no signing or decryption capability."""
+    owner_user_id: str
+    workbench_id: str
+    account_uid: str
+    channel: str
+
+
+def _replica_locked(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self._replicas.lock():
+            return method(self, *args, **kwargs)
+    return call
+
+
+class _ReplicaBodies:
+    """Fixed-ledger deadline evidence; no discovery, scheduling or default TTL."""
+    def __init__(self, path, binding, scope):
+        self.path, self.binding, self.scope = Path(path).absolute(), binding, scope
+        self.files = tuple((p, p.stat().st_dev, p.stat().st_ino)
+                           for p in (self.path, *self.path.parents))
+        self._retention_active = False
+
+    def has_policy(self, db):
+        # Metadata belongs to this exact owner/scope, not every user of the DB.
+        for table in ('replica_policy', 'replica_deadline', 'replica_scan'):
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                if db.execute(f'SELECT 1 FROM {table} WHERE scope=? AND owner=? LIMIT 1',
+                              (self.scope, self.binding.owner_user_id)).fetchone():return True
+        return False
+
+    @contextmanager
+    def lock(self):
+        # Re-enter only within this thread, including a second instance for the
+        # same file. Other threads/processes still take the existing OS lock.
+        key = (str(self.path), self.binding.workbench_id,
+               self.binding.account_uid, self.binding.channel)
+        held = getattr(_replica_locks, 'held', None) if getattr(_replica_locks, 'pid', None)==os.getpid() else None
+        if held is None:
+            held = _replica_locks.held = set()
+            _replica_locks.pid = os.getpid()
+        if key in held:
+            yield
+            return
+        with account_lock(self.path, self.binding):
+            active = self._retention_active
+            if not active:
+                db = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True, timeout=30)
+                try:active = self.has_policy(db)
+                finally:db.close()
+            if active:
+                self.check_path()
+                self._retention_active = True
+            held.add(key)
+            try:yield
+            finally:held.remove(key)
+
+    def validate(self, instance, owner_scope, now, limit):
+        if instance.scope != self.scope or instance.binding != self.binding or Path(instance.path).absolute() != self.path:
+            raise ProtocolError('REPLICA_OWNER_SCOPE_MISMATCH')
+        self.validate_scope(owner_scope, now, limit)
+
+    def validate_scope(self, owner_scope, now, limit):
+        expected = dict(owner='qtrade-local', scope=self.scope,
+                        owner_user_id=self.binding.owner_user_id,
+                        workbench_id=self.binding.workbench_id,
+                        account_uid=self.binding.account_uid, channel=self.binding.channel)
+        if owner_scope != expected:
+            raise ProtocolError('REPLICA_OWNER_SCOPE_MISMATCH')
+        self.check_path()
+        if type(now) not in (int, float) or not math.isfinite(now) or type(limit) is not int or not 1 <= limit <= 10000:
+            raise ValueError('REPLICA_SCRUB_ARGUMENT_INVALID')
+
+    def check_path(self):
+        for path, device, inode in self.files:
+            stat = path.lstat()
+            if path.is_symlink() or (stat.st_dev, stat.st_ino) != (device, inode):
+                raise ProtocolError('REPLICA_PATH_IDENTITY_CHANGED')
+
+    @staticmethod
+    def validate_deadlines(source_deadlines):
+        if not isinstance(source_deadlines, dict):raise ValueError('REPLICA_DEADLINES_INVALID')
+        from relay.protocol import token
+        for source, deadline in source_deadlines.items():
+            if not isinstance(source, str) or ':' not in source:raise ValueError('REPLICA_SOURCE_INVALID')
+            kind, identity = source.split(':', 1)
+            if kind not in ('event', 'command', 'manifest'):raise ValueError('REPLICA_SOURCE_INVALID')
+            token(identity)
+            if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= 0:
+                raise ValueError('REPLICA_DEADLINE_INVALID')
+
+    def register(self, db, source_deadlines, now):
+        self.validate_deadlines(source_deadlines)
+        db.execute('''CREATE TABLE IF NOT EXISTS replica_deadline(
+            scope TEXT,owner TEXT,source TEXT,deadline REAL,retired INTEGER,
+            PRIMARY KEY(scope,owner,source))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS replica_scan(
+            scope TEXT,owner TEXT,table_name TEXT,position INTEGER,
+            PRIMARY KEY(scope,owner,table_name))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS replica_policy(
+            scope TEXT,owner TEXT,identity TEXT NOT NULL,PRIMARY KEY(scope,owner))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS replica_provenance(
+            scope TEXT,owner TEXT,table_name TEXT,row_id INTEGER,body_digest TEXT NOT NULL,source TEXT NOT NULL,
+            PRIMARY KEY(scope,owner,table_name,row_id))''')
+        identity = canonical(dict(owner='qtrade-local', scope=self.scope,
+            owner_user_id=self.binding.owner_user_id, workbench_id=self.binding.workbench_id,
+            account_uid=self.binding.account_uid, channel=self.binding.channel)).decode()
+        old = db.execute('SELECT identity FROM replica_policy WHERE scope=? AND owner=?',
+                         (self.scope,self.binding.owner_user_id)).fetchone()
+        if old and old[0] != identity:raise ProtocolError('REPLICA_OWNER_SCOPE_MISMATCH')
+        db.execute('INSERT OR IGNORE INTO replica_policy VALUES(?,?,?)',
+                   (self.scope,self.binding.owner_user_id,identity))
+        self.register_deadlines(db,source_deadlines,now)
+        self.retire_media(db,now)
+
+    def register_deadlines(self, db, source_deadlines, now):
+        """Update only existing deadline metadata in the caller's transaction."""
+        self.validate_deadlines(source_deadlines)
+        for source, deadline in source_deadlines.items():
+            db.execute('''INSERT INTO replica_deadline VALUES(?,?,?,?,?)
+                ON CONFLICT(scope,owner,source) DO UPDATE SET
+                deadline=MIN(deadline,excluded.deadline),retired=MAX(retired,excluded.retired)''',
+                (self.scope,self.binding.owner_user_id,source,deadline,int(deadline <= now)))
+        db.execute('UPDATE replica_deadline SET retired=1 WHERE scope=? AND owner=? AND deadline<=?',
+                   (self.scope,self.binding.owner_user_id,now))
+
+    @staticmethod
+    def body_digest(raw):
+        return hashlib.sha256(raw.encode('utf-8') if isinstance(raw,str) else bytes(raw)).hexdigest()
+
+    def record(self, db, table, row_id, raw, source):
+        """Called only by validated write paths, in the body's own transaction."""
+        if source is None or not raw or not self.has_policy(db):return
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='replica_provenance'").fetchone():return
+        db.execute('''INSERT INTO replica_provenance VALUES(?,?,?,?,?,?)
+            ON CONFLICT(scope,owner,table_name,row_id) DO UPDATE SET
+            body_digest=excluded.body_digest,source=excluded.source''',
+            (self.scope,self.binding.owner_user_id,table,row_id,self.body_digest(raw),source))
+        if isinstance(raw,str):self.record_media(db,source,json.loads(raw))
+
+    def proven_source(self, db, table, row_id, raw):
+        row = db.execute('SELECT body_digest,source FROM replica_provenance '
+            'WHERE scope=? AND owner=? AND table_name=? AND row_id=?',
+            (self.scope,self.binding.owner_user_id,table,row_id)).fetchone()
+        return row['source'] if row and row['body_digest']==self.body_digest(raw) else None
+
+    @staticmethod
+    def media_schema(db):
+        # Local lifetime metadata only. No bytes, credentials or wire fields.
+        db.execute('''CREATE TABLE IF NOT EXISTS replica_media_generation(
+            scope TEXT,owner TEXT,generation TEXT,deadline REAL,retired INTEGER,
+            PRIMARY KEY(scope,owner,generation))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS replica_media_ref(
+            scope TEXT,owner TEXT,reference_id TEXT,source TEXT,target_kind TEXT,target_id TEXT,
+            generation TEXT,sha256 TEXT,retired INTEGER,
+            PRIMARY KEY(scope,owner,reference_id))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS replica_media_body(
+            scope TEXT,owner TEXT,source TEXT,hashes TEXT,
+            PRIMARY KEY(scope,owner,source))''')
+
+    def register_media(self, db, references, now):
+        fields = ('source','target_kind','target_id','media_id','first_seen_ms','ready_ms','sha256')
+        prepared = []
+        from relay.protocol import token
+        for ref in references:
+            if not isinstance(ref,dict) or set(ref) != {*fields,'media_deadline_ms'}:
+                raise ProtocolError('REPLICA_MEDIA_REFERENCE_INVALID')
+            if (not isinstance(ref['source'],str) or not ref['source'].startswith('event:')
+                    or ref['target_kind'] not in ('event','manifest')):
+                raise ProtocolError('REPLICA_MEDIA_REFERENCE_INVALID')
+            token(ref['source'][6:]); token(ref['target_id'])
+            if (any(type(ref[k]) is not int or ref[k]<=0 for k in
+                    ('media_id','first_seen_ms','ready_ms','media_deadline_ms'))
+                    or ref['first_seen_ms']>ref['ready_ms']
+                    or ref['ready_ms']>ref['media_deadline_ms']
+                    or ref['ready_ms']>now*1000
+                    or not isinstance(ref['sha256'],str)
+                    or not re.fullmatch('[0-9a-f]{64}',ref['sha256'])
+                    or (ref['target_kind']=='event' and ref['source']!='event:'+ref['target_id'])):
+                raise ProtocolError('REPLICA_MEDIA_REFERENCE_INVALID')
+            source = self.deadline(db,ref['source'])
+            if source is None:raise ProtocolError('REPLICA_MEDIA_SOURCE_MISSING')
+            required=self.media_requirements(db,ref['target_kind']+':'+ref['target_id'])
+            if required and ref['sha256'] not in required:raise ProtocolError('REPLICA_MEDIA_BODY_MISMATCH')
+            reference_id = 'mr-'+digest([self.scope,self.binding.owner_user_id,*(ref[k] for k in fields)])
+            generation = digest([ref[k] for k in ('media_id','first_seen_ms','ready_ms','sha256')])
+            prepared.append((ref,reference_id,generation,source))
+        # Validate the whole batch before creating or changing any metadata.
+        self.media_schema(db)
+        owner = (self.scope,self.binding.owner_user_id)
+        for ref,reference_id,generation,source in prepared:
+            deadline = (ref['media_deadline_ms']+1)/1000
+            db.execute('''INSERT INTO replica_media_generation VALUES(?,?,?,?,?)
+                ON CONFLICT(scope,owner,generation) DO UPDATE SET
+                deadline=MIN(deadline,excluded.deadline),retired=MAX(retired,excluded.retired)''',
+                (*owner,generation,deadline,int(deadline<=now)))
+            db.execute('''INSERT INTO replica_media_ref VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(scope,owner,reference_id) DO NOTHING''',
+                (*owner,reference_id,ref['source'],ref['target_kind'],ref['target_id'],generation,
+                 ref['sha256'],int(bool(source['retired'] or source['deadline']<=now))))
+        self.retire_media(db,now)
+        results = []
+        for ref,reference_id,_,_ in prepared:
+            row = next(r for r in self.media_refs(db,ref['target_kind']+':'+ref['target_id']) if r['reference_id']==reference_id)
+            results.append(dict(reference_id=reference_id,live=self.media_live(row,now),
+                                effective_deadline_s=min(row['deadline'],row['source_deadline'])))
+        return results
+
+    def retire_media(self, db, now):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='replica_media_ref'").fetchone():return
+        owner=(self.scope,self.binding.owner_user_id)
+        db.execute('UPDATE replica_media_generation SET retired=1 WHERE scope=? AND owner=? AND deadline<=?',(*owner,now))
+        db.execute('''UPDATE replica_media_ref SET retired=1 WHERE scope=? AND owner=? AND
+            (EXISTS (SELECT 1 FROM replica_media_generation g WHERE g.scope=replica_media_ref.scope
+                AND g.owner=replica_media_ref.owner AND g.generation=replica_media_ref.generation AND g.retired=1)
+             OR EXISTS (SELECT 1 FROM replica_deadline d WHERE d.scope=replica_media_ref.scope
+                AND d.owner=replica_media_ref.owner AND d.source=replica_media_ref.source AND (d.retired=1 OR d.deadline<=?)))''',
+            (*owner,now))
+
+    def media_refs(self, db, source):
+        if not source or not db.execute("SELECT 1 FROM sqlite_master WHERE name='replica_media_ref'").fetchone():return []
+        kind,identity = source.split(':',1)
+        return db.execute('''SELECT r.*,g.deadline,g.retired AS generation_retired,
+            d.deadline AS source_deadline,d.retired AS source_retired
+            FROM replica_media_ref r JOIN replica_media_generation g
+              ON g.scope=r.scope AND g.owner=r.owner AND g.generation=r.generation
+            JOIN replica_deadline d ON d.scope=r.scope AND d.owner=r.owner AND d.source=r.source
+            WHERE r.scope=? AND r.owner=? AND r.target_kind=? AND r.target_id=?''',
+            (self.scope,self.binding.owner_user_id,kind,identity)).fetchall()
+
+    @staticmethod
+    def media_live(row, now):
+        return not (row['retired'] or row['generation_retired'] or row['source_retired']
+                    or min(row['deadline'],row['source_deadline'])<=now)
+
+    @staticmethod
+    def media_hashes(data, *, verify=False):
+        payload = data.get('payload',data)
+        if payload.get('op') in ('media_chunk','capture_media_chunk'):
+            items = ([{'sha256':payload.get('sha256'),'content_base64':payload['data']}]
+                     if 'data' in payload else [])
+        else:items = [item for item in payload.get('attachments',[]) if 'content_base64' in item]
+        hashes = []
+        for item in items:
+            sha = item.get('sha256')
+            if not isinstance(sha,str) or not re.fullmatch('[0-9a-f]{64}',sha):
+                if verify:raise ProtocolError('REPLICA_MEDIA_DIGEST_INVALID')
+                continue
+            if verify:
+                try:raw=base64.b64decode(item['content_base64'],validate=True)
+                except (ValueError,TypeError):raise ProtocolError('REPLICA_MEDIA_BYTES_INVALID') from None
+                # A chunk carries the complete object's digest, not its own.
+                if payload.get('op') not in ('media_chunk','capture_media_chunk') or payload.get('chunks')==1:
+                    if hashlib.sha256(raw).hexdigest()!=sha:raise ProtocolError('REPLICA_MEDIA_DIGEST_INVALID')
+            hashes.append(sha)
+        return sorted(set(hashes))
+
+    def record_media(self, db, source, data):
+        # Only authenticated writers call this; references never certify bytes.
+        if source is None or not self.has_policy(db):return
+        hashes = self.media_hashes(data)
+        if not hashes:return
+        self.media_schema(db)
+        db.execute('INSERT OR IGNORE INTO replica_media_body VALUES(?,?,?,?)',
+                   (self.scope,self.binding.owner_user_id,source,canonical(hashes).decode()))
+
+    def media_requirements(self, db, source):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='replica_media_body'").fetchone():return []
+        row=db.execute('SELECT hashes FROM replica_media_body WHERE scope=? AND owner=? AND source=?',
+                       (self.scope,self.binding.owner_user_id,source)).fetchone()
+        return json.loads(row[0]) if row else []
+
+    def media_blocked(self, db, source, now):
+        refs = self.media_refs(db,source)
+        if not refs:return False
+        required = self.media_requirements(db,source)
+        live = {r['sha256'] for r in refs if self.media_live(r,now)}
+        return not required or not set(required)<=live
+
+    def media_missing(self, db, source, data):
+        if not self.media_refs(db,source):return False
+        required=self.media_requirements(db,source)
+        return not required or not set(required)<=set(self.media_hashes(data))
+
+    def adopt_media(self, db, table, row_id, raw, source):
+        # Upgrade only from an existing exact, authenticated plaintext proof.
+        # A ref list cannot establish the complete contents of a legacy body.
+        if (self.media_refs(db,source) and not self.media_requirements(db,source)
+                and self.proven_source(db,table,row_id,raw)==source):
+            self.record_media(db,source,json.loads(raw))
+
+    def restore_media_data(self, db, table, row_id, raw, source, data, now):
+        """Caller checks the original full hash; this checks the retained body."""
+        previous=json.loads(raw)
+        if not self.media_missing(db,source,previous):return None
+        if self.proven_source(db,table,row_id,raw)!=source:
+            raise ProtocolError('REPLICA_MEDIA_PROVENANCE_REQUIRED')
+        if self.source_blocked(db,source,now):raise ReplicaExpired('REPLICA_BODY_EXPIRED')
+        self.validate_media(db,source,data,(),now)
+        if self.media_stub(previous)!=self.media_stub(data):
+            raise ProtocolError('REPLICA_MEDIA_ORIGINAL_BODY_MISMATCH')
+        return canonical(data).decode()
+
+    def validate_media(self, db, source, data, selected, now):
+        refs = self.media_refs(db,source)
+        if not refs and not selected:return
+        if not isinstance(selected,tuple) or any(not isinstance(r,str) for r in selected):
+            raise ProtocolError('REPLICA_MEDIA_REFERENCE_INVALID')
+        required = self.media_hashes(data,verify=True)
+        original = self.media_requirements(db,source)
+        if not required or (original and required!=original):raise ProtocolError('REPLICA_MEDIA_BODY_MISMATCH')
+        candidates = [r for r in refs if not selected or r['reference_id'] in selected]
+        if selected and {r['reference_id'] for r in candidates}!=set(selected):
+            raise ProtocolError('REPLICA_MEDIA_REFERENCE_INVALID')
+        if (selected and any(not self.media_live(r,now) for r in candidates)
+                or not set(required)<={r['sha256'] for r in candidates if self.media_live(r,now)}):
+            raise ReplicaExpired('REPLICA_MEDIA_EXPIRED')
+
+    @staticmethod
+    def media_stub(data):
+        value = dict(data)
+        if isinstance(value.get('payload'),dict):value['payload']=_ReplicaBodies.media_stub(value['payload'])
+        if value.get('op') in ('media_chunk','capture_media_chunk'):value.pop('data',None)
+        if isinstance(value.get('attachments'),list):
+            value['attachments']=[{k:v for k,v in item.items() if k!='content_base64'} for item in value['attachments']]
+        return value
+
+    def scrub_one(self, db, table, column, row, source, data, now, limit, counts):
+        if column!='blob':self.adopt_media(db,table,row['replica_rowid'],row[column],source)
+        if self.media_refs(db,source) and not self.media_requirements(db,source):
+            counts['unverified']+=1;return
+        media_expired = self.media_blocked(db,source,now)
+        if self.deadline(db, source) is None and not self.media_refs(db,source):
+            if source is not None:counts['unverified']+=1
+            return
+        if not self.blocked(db,source,now):return
+        if counts['scrubbed']>=limit:
+            counts['deferred']+=1;return
+        value = None if column=='blob' else canonical(
+            self.media_stub(data) if media_expired and not self.source_blocked(db,source,now) else self.stub(data)).decode()
+        if value==row[column]:return
+        db.execute(f'UPDATE {table} SET {column}=? WHERE scope=? AND rowid=?',
+                   (value,self.scope,row['replica_rowid']))
+        counts['scrubbed']+=1
+        if column!='blob':self.record(db,table,row['replica_rowid'],value,source)
+
+    def deadline(self, db, source):
+        if not self._retention_active and not self.has_policy(db):return None
+        self.check_path()
+        if not db.in_transaction:self._retention_active = True
+        location=db.execute('PRAGMA database_list').fetchone()[2]
+        if Path(location).absolute()!=self.path:raise ProtocolError('REPLICA_PATH_IDENTITY_CHANGED')
+        if source is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='replica_deadline'").fetchone():
+            return None
+        return db.execute('SELECT deadline,retired FROM replica_deadline WHERE scope=? AND owner=? AND source=?',
+                          (self.scope,self.binding.owner_user_id,source)).fetchone()
+
+    def source_blocked(self, db, source, now):
+        row = self.deadline(db, source)
+        return bool(row and (row['retired'] or row['deadline'] <= now))
+
+    def blocked(self, db, source, now):
+        return self.source_blocked(db,source,now) or self.media_blocked(db,source,now)
+
+    def live_sql(self, db, source_expression, now, *, body_expression=None):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='replica_deadline'").fetchone():return '1', ()
+        predicate=f'''NOT EXISTS (SELECT 1 FROM replica_deadline d WHERE d.scope=? AND d.owner=?
+                    AND d.source=({source_expression}) AND (d.retired=1 OR d.deadline<=?))'''
+        if body_expression and db.execute("SELECT 1 FROM sqlite_master WHERE name='replica_media_ref'").fetchone():
+            # Connection-local read-only predicate, evaluated by WHERE before
+            # ORDER/LIMIT. Reuse the same owner/ref/body rules as the readers.
+            def media_live(source, raw):
+                return not self.media_blocked(db,source,now) and not self.media_missing(db,source,json.loads(raw))
+            db.create_function('replica_media_live',2,media_live)
+            predicate+=f' AND replica_media_live(({source_expression}),{body_expression})'
+        return predicate,(self.scope,self.binding.owner_user_id,now)
+
+    @staticmethod
+    def source_sql(column):
+        kind=f"json_extract({column},'$.kind')"
+        identity=f"json_extract({column},'$.message_id')"
+        return f'''CASE WHEN {kind}='event' THEN 'event:'||{identity}
+            WHEN {kind} IN ('command','cancel','query') THEN 'command:'||json_extract({column},'$.command_id')
+            WHEN {kind} IN ('catalog','contacts') OR ({kind}='manifest' AND
+                json_extract({column},'$.payload.op') IN ('history','native_media','media_chunk',
+                'capture_fact','capture_media','capture_media_chunk','directory','organization')) THEN 'manifest:'||{identity} END'''
+
+    @staticmethod
+    def source(data):
+        kind = data.get('kind')
+        if kind == 'event':return 'event:' + data['message_id']
+        if kind in ('command', 'cancel', 'query'):return 'command:' + data['command_id']
+        if kind in ('catalog', 'contacts'):return 'manifest:' + data['message_id']
+        if kind == 'manifest' and data.get('payload', {}).get('op') in (
+                'history','native_media','media_chunk','capture_fact','capture_media',
+                'capture_media_chunk','directory','organization'):
+            return 'manifest:' + data['message_id']
+        return None
+
+    @staticmethod
+    def stub(data):
+        # Keep only the structure consumed by identity/control readers. Original
+        # hashes remain in their columns; a stub must never be signed/published.
+        keys = {'version','namespace','kind','op','contract','message_id','owner_user_id',
+                'workbench_id','account_uid','channel','command_id','event_id','peer_id',
+                'content_hash','payload_hash','control_version','created_at','expires_at',
+                'transport','transport_replay','source_seq','occurred_at','ext_msg_id',
+                'source_message_id','source_command_id','direction','dir','role','type',
+                'context_id','context_version','account_epoch','business_version',
+                'source_watermark','receiver_fence_id','receiver_fence_version',
+                'manual_fence_id','manual_fence_version'}
+        value = {key:item for key,item in data.items() if key in keys}
+        if isinstance(data.get('payload'), dict):value['payload'] = _ReplicaBodies.stub(data['payload'])
+        value['_replica_expired'] = True
+        return value
+
+    def scan(self, db, table, column, limit):
+        # Tables/columns are fixed literals supplied by the two ledger owners.
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():return []
+        limit=min(limit,200)
+        old=db.execute('SELECT position FROM replica_scan WHERE scope=? AND owner=? AND table_name=?',
+                       (self.scope,self.binding.owner_user_id,table)).fetchone()
+        position=old[0] if old else 0
+        sql=f'SELECT rowid AS replica_rowid,* FROM {table} WHERE scope=? AND rowid>? AND {column} IS NOT NULL ORDER BY rowid LIMIT ?'
+        if column!='blob':sql=sql.replace('ORDER BY',f"AND COALESCE(json_extract({column},'$._replica_expired'),0)=0 ORDER BY")
+        rows=db.execute(sql,(self.scope,position,limit)).fetchall()
+        if position and len(rows)<limit:
+            # Spend the remaining bounded budget on the earlier rows too: a
+            # newly appended source must not hide an older expiring media body.
+            wrapped=sql.replace('rowid>?','rowid>? AND rowid<=?')
+            rows+=db.execute(wrapped,(self.scope,0,position,limit-len(rows))).fetchall()
+        if rows:
+            db.execute('INSERT INTO replica_scan VALUES(?,?,?,?) ON CONFLICT(scope,owner,table_name) DO UPDATE SET position=excluded.position',
+                       (self.scope,self.binding.owner_user_id,table,rows[-1]['replica_rowid']))
+        return rows
 
 
 @contextmanager
@@ -73,6 +529,7 @@ class ReceiverLedger:
             CREATE TABLE IF NOT EXISTS rx_native (scope TEXT NOT NULL,native_id TEXT NOT NULL,peer_id TEXT NOT NULL,command_id TEXT NOT NULL,PRIMARY KEY(scope,native_id));
             CREATE TABLE IF NOT EXISTS rx_control (scope TEXT NOT NULL, peer_id TEXT NOT NULL, min_version INTEGER NOT NULL, PRIMARY KEY(scope,peer_id));
             CREATE TABLE IF NOT EXISTS rx_deferred (scope TEXT NOT NULL,event_id TEXT NOT NULL,peer_id TEXT NOT NULL,data TEXT NOT NULL,instance TEXT NOT NULL,deadline REAL NOT NULL,state TEXT NOT NULL,PRIMARY KEY(scope,event_id));
+            CREATE TABLE IF NOT EXISTS rx_replica_owner (scope TEXT,event_id TEXT,owner TEXT,fingerprint TEXT,PRIMARY KEY(scope,event_id));
             CREATE TABLE IF NOT EXISTS rx_manual_fence (scope TEXT NOT NULL,peer_id TEXT NOT NULL,fence_id TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(scope,peer_id));
             CREATE TABLE IF NOT EXISTS rx_event_fence (scope TEXT NOT NULL,event_id TEXT NOT NULL,fence_id TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(scope,event_id));
             CREATE TABLE IF NOT EXISTS rx_inbound_event (scope TEXT NOT NULL,event_id TEXT NOT NULL,peer_id TEXT NOT NULL,source_seq INTEGER,PRIMARY KEY(scope,event_id));
@@ -81,6 +538,33 @@ class ReceiverLedger:
                 account_epoch INTEGER NOT NULL,state TEXT NOT NULL,snapshot_json TEXT,
                 updated REAL NOT NULL,PRIMARY KEY(scope,reset_id),UNIQUE(scope,account_epoch));
             ''')
+        self._replicas = _ReplicaBodies(self.path, binding, self.scope)
+
+    @_replica_locked
+    def scrub_replica_bodies(self, *, owner_scope, source_deadlines, now, limit):
+        self._replicas.validate(self, owner_scope, now, limit)
+        counts=dict(scrubbed=0, deferred=0, unverified=0)
+        with self._db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._replicas.register(db, source_deadlines, now)
+            for table,column in (('rx_command','command_json'),('rx_deferred','data')):
+                for row in self._replicas.scan(db, table, column, limit):
+                    data=json.loads(row[column])
+                    if data.get('_replica_expired'):continue
+                    if table=='rx_command':
+                        owned=all(data.get(key, 'qidian' if key=='channel' else None)==getattr(self.binding,key)
+                                  for key in ('owner_user_id','workbench_id','account_uid','channel'))
+                        source='command:'+row['command_id']
+                    else:
+                        owner=db.execute('SELECT owner FROM rx_replica_owner WHERE scope=? AND event_id=?',
+                                         (self.scope,row['event_id'])).fetchone()
+                        owned=owner is not None and owner['owner']==self.binding.owner_user_id
+                        source='event:'+row['event_id']
+                    if not owned:
+                        counts['unverified']+=1;continue
+                    self._replicas.scrub_one(db,table,column,row,source,data,now,limit,counts)
+        self._replicas._retention_active = True
+        return counts
 
     @contextmanager
     def _db(self):
@@ -97,7 +581,7 @@ class ReceiverLedger:
             db.close()
 
     def _account_lock(self):
-        return account_lock(self.path, self.binding)
+        return self._replicas.lock()
 
     def _latest_reset(self, db):
         return db.execute('SELECT * FROM rx_reset WHERE scope=? ORDER BY account_epoch DESC LIMIT 1',
@@ -110,8 +594,13 @@ class ReceiverLedger:
 
     def activate_context(self, context_id, version, *, published_source_highwater=0):
         from relay.protocol import token
-        token(context_id)
-        if type(version) is not int or version < 1 or version > int((self.clock()+60)*1000000):
+        try:
+            token(context_id)
+        except EnvelopeRejected as exc:
+            raise ContextShapeError(str(exc)) from None
+        if type(version) is not int or version < 1:
+            raise ContextShapeError('CONTEXT_VERSION_INVALID')
+        if version > int((self.clock()+60)*1000000):
             raise ProtocolError('CONTEXT_VERSION_INVALID')
         with self._db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -291,9 +780,13 @@ class ReceiverLedger:
 
     def _record(self, db, command, fingerprint, status, evidence):
         cid = command['command_id']
+        stored=self._replicas.stub(command) if self._replicas.blocked(db,'command:'+cid,self.clock()) else command
         db.execute('''INSERT INTO rx_command VALUES(?,?,?,?,?,?,?) ON CONFLICT(scope,command_id)
                     DO UPDATE SET status=excluded.status,evidence=excluded.evidence,updated=excluded.updated''',
-                   (self.scope, cid, fingerprint, canonical(command).decode(), status, evidence, self.clock()))
+                   (self.scope, cid, fingerprint, canonical(stored).decode(), status, evidence, self.clock()))
+        row = db.execute('SELECT rowid,command_json FROM rx_command WHERE scope=? AND command_id=?',
+                         (self.scope,cid)).fetchone()
+        self._replicas.record(db,'rx_command',row[0],row[1],'command:'+cid)
         db.execute('INSERT INTO rx_audit(scope,command_id,status,evidence,created) VALUES(?,?,?,?,?)', (self.scope, cid, status, evidence, self.clock()))
         return self._result(db,command,status,evidence)
 
@@ -348,10 +841,29 @@ class ReceiverLedger:
 
     def stage_out(self, data, wait_seconds):
         """Freeze a native out classification; pending rows hold subsequent auto sends."""
+        # Native send may await this echo on another thread while holding the
+        # execution lock. Serialize with scrub via the SQLite transaction only.
         with self._db() as db:
             db.execute('BEGIN IMMEDIATE')
-            old=db.execute('SELECT * FROM rx_deferred WHERE scope=? AND event_id=?',(self.scope,data['event_id'])).fetchone()
+            old=db.execute('SELECT rowid,* FROM rx_deferred WHERE scope=? AND event_id=?',(self.scope,data['event_id'])).fetchone()
+            fact_hash=digest({k:v for k,v in data.items() if k!='source_command_id'})
+            owner=db.execute('SELECT * FROM rx_replica_owner WHERE scope=? AND event_id=?',(self.scope,data['event_id'])).fetchone()
+            if owner and owner['fingerprint']!=fact_hash:raise ProtocolError('同一原生事件事实冲突')
+            source='event:'+data['event_id']
+            if old:self._replicas.adopt_media(db,'rx_deferred',old['rowid'],old['data'],source)
+            else:self._replicas.record_media(db,source,data)
+            if self._replicas.blocked(db,'event:'+data['event_id'],self.clock()):
+                return old['state'] if old else 'expired'
             if old:
+                candidate=dict(data); previous=json.loads(old['data'])
+                candidate.pop('source_command_id',None)
+                if 'source_command_id' in previous:candidate['source_command_id']=previous['source_command_id']
+                if owner:
+                    restored=self._replicas.restore_media_data(db,'rx_deferred',old['rowid'],old['data'],source,candidate,self.clock())
+                    if restored is not None:
+                        db.execute('UPDATE rx_deferred SET data=? WHERE scope=? AND event_id=?',(restored,self.scope,data['event_id']))
+                        self._replicas.record(db,'rx_deferred',old['rowid'],restored,source)
+                        return old['state']
                 original=json.loads(old['data']); supplied=dict(data)
                 original.pop('source_command_id',None);supplied.pop('source_command_id',None)
                 if original!=supplied:raise ProtocolError('同一原生事件事实冲突')
@@ -363,6 +875,10 @@ class ReceiverLedger:
             if state=='ready' and not data.get('source_command_id'):
                 self._manual_barrier(db,data['peer_id'],data['event_id'])
             db.execute('INSERT INTO rx_deferred VALUES(?,?,?,?,?,?,?)',(self.scope,data['event_id'],data['peer_id'],canonical(data).decode(),self.instance_id,self.clock()+wait_seconds,state))
+            db.execute('INSERT INTO rx_replica_owner VALUES(?,?,?,?)',(self.scope,data['event_id'],self.binding.owner_user_id,fact_hash))
+            row = db.execute('SELECT rowid,data FROM rx_deferred WHERE scope=? AND event_id=?',
+                             (self.scope,data['event_id'])).fetchone()
+            self._replicas.record(db,'rx_deferred',row[0],row[1],'event:'+data['event_id'])
             return state
 
     def deferred_ready(self):
@@ -371,7 +887,9 @@ class ReceiverLedger:
             rows=db.execute("SELECT * FROM rx_deferred WHERE scope=? AND state!='published' ORDER BY rowid",(self.scope,)).fetchall()
             ready=[]
             for row in rows:
+                if self._replicas.blocked(db,'event:'+row['event_id'],self.clock()):continue
                 data=json.loads(row['data'])
+                if self._replicas.media_missing(db,'event:'+row['event_id'],data):continue
                 if row['state']=='waiting':
                     native=data.get('ext_msg_id') or data.get('source_message_id')
                     mapped=db.execute('SELECT n.command_id,c.command_json FROM rx_native n JOIN rx_command c ON n.scope=c.scope AND n.command_id=c.command_id WHERE n.scope=? AND n.peer_id=? AND n.native_id=?',(self.scope,row['peer_id'],native)).fetchone()
@@ -435,6 +953,7 @@ class ReceiverLedger:
         fingerprint=self._fingerprint(command)
         with self._db() as db:
             db.execute('BEGIN')
+            if self._replicas.blocked(db,'command:'+command['command_id'],self.clock()):return False
             if not self._epoch_permitted(db, command):return False
             row=db.execute('SELECT * FROM rx_command WHERE scope=? AND command_id=?',(self.scope,command['command_id'])).fetchone()
             if not row or row['fingerprint']!=fingerprint or row['status']!='pending':return False
@@ -465,6 +984,8 @@ class ReceiverLedger:
         if evidence:return self._record(db,command,fingerprint,'cancelled',evidence)
         watermark=self._watermark_failure(db,command,fingerprint)
         if watermark:return watermark
+        if self._replicas.blocked(db,'command:'+command['command_id'],self.clock()):
+            return self._record(db,command,fingerprint,'failed','replica-body-expired-before-execution')
         if command['expires_at']<=self.clock():return self._record(db,command,fingerprint,'failed','command-expired-before-execution')
         return None
 
@@ -534,6 +1055,9 @@ class ReceiverLedger:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT * FROM rx_command WHERE scope=? AND command_id=?',(self.scope,command['command_id'])).fetchone()
             self._check(row,fingerprint)
+            if row and self._replicas.blocked(db,'command:'+command['command_id'],self.clock()):
+                status=row['status'] if row['status'] in ('sent','failed','cancelled','unknown') else 'unknown'
+                return self._result(db,command,status,row['evidence'])
             if row is None:return self._unclaimed_query(db,command,fingerprint)
             if row and row['status']=='held':
                 blocked=self._unexecuted_failure(db,command,fingerprint)
@@ -542,6 +1066,9 @@ class ReceiverLedger:
             with self._db() as db:
                 row = db.execute('SELECT * FROM rx_command WHERE scope=? AND command_id=?', (self.scope, command['command_id'])).fetchone()
                 self._check(row, fingerprint)
+                if row and self._replicas.blocked(db,'command:'+command['command_id'],self.clock()):
+                    status=row['status'] if row['status'] in ('sent','failed','cancelled','unknown') else 'unknown'
+                    return self._result(db,command,status,row['evidence'])
                 if row is None:return self._unclaimed_query(db,command,fingerprint)
                 if row and row['status'] in ('sent', 'failed', 'cancelled'):
                     return self._result(db,command,row['status'],row['evidence'])

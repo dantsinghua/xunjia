@@ -48,7 +48,7 @@ def manifest():
         if not relative or not path.is_file():
             continue
         runtime_prompt = path.suffix == ".md" and Path(relative).parts[0] == "dify"
-        if path.suffix not in {".py", ".ts", ".vue", ".js", ".mjs", ".json", ".ini", ".toml", ".txt", ".yml", ".yaml", ".sql", ".sh", ".ps1", ".psm1", ".cmd", ".bat", ".lock"} and not runtime_prompt:
+        if path.suffix not in {".py", ".ts", ".vue", ".js", ".mjs", ".json", ".ini", ".toml", ".txt", ".yml", ".yaml", ".sql", ".sh", ".ps1", ".psm1", ".cmd", ".bat", ".lock", ".html", ".conf", ".example", ".service", ".timer", ".socket", ".css"} and not runtime_prompt:
             continue
         if any(part in {"data", "state", "node_modules", "dist", ".venv", "test-logs", "runs"} for part in path.relative_to(ROOT).parts):
             continue
@@ -66,6 +66,10 @@ def main():
     args = parser.parse_args()
     if not args.browsers_path:
         parser.error("--browsers-path must name the isolated installed browser directory")
+    for requested, relative in ((args.mysql, 'tests/acceptance/remediation_mysql_20261102.py'),
+                                (args.load, 'tests/acceptance/load_contract.py')):
+        if requested and not (ROOT / relative).is_file():
+            parser.error('Requested verification gate is unavailable: ' + relative)
     args.output_root.mkdir(parents=True,exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="xunjia-verification-",dir=args.output_root))
     before = manifest()
@@ -81,7 +85,7 @@ def main():
         ("web-browser", ROOT, [sys.executable, "-m", "pytest", "web/tests/acceptance", "-q", "--tb=short"], 1200),
     ]
     if args.mysql:
-        commands.insert(1, ("mysql-compat", ROOT, [sys.executable, "-m", "pytest", "tests/acceptance/mysql_contract.py", "-q", "-s", "--tb=short"], 1800))
+        commands.insert(1, ("mysql-compat", ROOT, [sys.executable, "-m", "pytest", "tests/acceptance/remediation_mysql_20261102.py", "-q", "-s", "--tb=short"], 1800))
     if args.load:
         commands.append(("load-acceptance", ROOT, [sys.executable, "-m", "pytest", "tests/acceptance/load_contract.py", "-q", "-s", "--tb=short"], 1800))
     results = []

@@ -34,7 +34,7 @@ def recover_interrupted(store, prefix, job, stage):
             baseline = json.loads(path.read_text())
             store.detail(identity, phase='rolling_back', rollback='running')
             event(store, identity, 'recovery', 'UPGRADE_WORKER_INTERRUPTED')
-            stop_installer('xunjia-upgrade-apply-' + identity + '.service')
+            stop_installer('xunjia-upgrade-apply-' + identity + '.service', prefix)
             restored = recover_job(prefix, identity, baseline)
             code = 'UPGRADE_ROLLBACK_SUCCEEDED' if restored['rollback'] == 'restored' else 'UPGRADE_FAILED_OLD_VERSION_HEALTHY'
             store.update(identity, 'failed', code=code)
@@ -171,7 +171,12 @@ def run(prefix, job_id):
             auth = GatewayAuth.from_file(protected_auth_path(connection_path, connection['auth_file']))
             client = connection_client(connection, auth, path=config['queue'])
             client.timeout = 60
-            if client.pending() == 0:
+            pending = client.pending()
+            if type(pending) is not int or pending < 0:
+                raise ValueError('UPGRADE_PENDING_INVALID')
+            if pending > 1:
+                raise ValueError('UPGRADE_MULTIPLE_PENDING_PACKAGES')
+            if pending == 0:
                 store.update(job_id, 'empty')
                 event(store, job_id, 'empty', 'UPGRADE_QUEUE_EMPTY')
                 return

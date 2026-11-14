@@ -2,7 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, type UpgradeDiagnostics, type UpgradeJobState, type UpgradeSyncStatus } from '../api'
 import { authUserId, HttpError } from '../lib/http'
+import { appPath } from '../lib/appBase'
 
+const recoveryPath = appPath('/upgrade-recovery')
 const state = ref<UpgradeSyncStatus | null>(null)
 const scheduleEnabled = ref(true), scheduleDirty = ref(false), savingSchedule = ref(false)
 const reading = ref(false), submitting = ref(false), fresh = ref(false)
@@ -213,6 +215,7 @@ onBeforeUnmount(() => {
   <section class="upgrade-settings" aria-labelledby="upgrade-title" data-testid="upgrade-sync-settings" :aria-busy="submitting || active">
     <h3 id="upgrade-title">升级包同步</h3>
     <p>从升级专用通道同步增量升级包，准备期间旧版继续运行；校验通过后切换版本，服务会短暂停顿。升级失败时自动恢复旧版，本页会自动读取升级和恢复结果。</p>
+    <p><a :href="recoveryPath" target="_blank" rel="noopener noreferrer" data-testid="upgrade-recovery-link">升级恢复与诊断</a>：可提前打开或收藏此独立页面，业务服务暂时不可用时仍可查看升级状态与诊断。</p>
     <div class="autoupgrade" data-testid="upgrade-auto-settings"><slot name="autoupgrade">
       <label><input v-model="scheduleEnabled" type="checkbox" :disabled="!state?.can_upgrade || savingSchedule" @change="scheduleDirty=true" />每天北京时间00:00自动检查并升级</label>
       <p>每天自动检查一次；与手动升级共用互斥保护，正在升级时不会重复执行。手动升级仍可随时发起。</p>

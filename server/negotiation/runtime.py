@@ -85,30 +85,29 @@ class Inbox:
             if origin.get('workbench_id')!=binding.workbench_id:raise InvalidFact('Native echo belongs to another collector thread')
             if json.loads(row['body_json'])['text']!=payload.get('text'):raise InvalidFact('Native echo differs from immutable command text')
             return self.service.commands_core.receipt(owner,source_command,account_uid=binding.account_uid,peer_uid=peer,content_hash=row['content_hash'],status='SENT',evidence='native:'+str(native),native_id=native,occurred_at=occurred)
+        kind=payload.get('event_kind',payload.get('kind','message'))
+        if kind=='private':kind='message'
+        day=payload.get('trade_day')
+        if not day and type(occurred) in (int,float):
+            try:day=datetime.fromtimestamp(occurred,ZoneInfo('Asia/Shanghai')).date().isoformat()
+            except (ValueError,OverflowError,OSError):raise InvalidFact('Invalid native trade date') from None
+        reply=_reply_wire(payload.get('reply'))
         with store.write(owner) as tx:
+            selected=store.require_binding(tx,owner)
+            if any(selected[k]!=getattr(binding,k) for k in ('account_uid','workbench_id')):
+                raise PermissionError('Collector/account binding changed during intake')
+            if envelope.get('created_at',0)<json.loads(selected['config_json']).get('context_started_at',0):
+                payload={**payload,'historical':True}
             thread=tx.execute('SELECT * FROM xj2_thread WHERE owner_id=? AND workbench_id=? AND account_uid=? AND peer_uid=?',(owner,binding.workbench_id,binding.account_uid,peer)).fetchone()
             if thread:tid=thread['thread_id']
             else:
                 tid=new_id();tx.execute('INSERT INTO xj2_thread(thread_id,owner_id,workbench_id,account_uid,peer_uid,ingest_revision,analyzed_revision) VALUES(?,?,?,?,?,0,0)',(tid,owner,binding.workbench_id,binding.account_uid,peer))
                 store._restore_thread_reset(tx,owner,binding.account_uid,peer,tid,binding.workbench_id)
-            current_thread=store._thread(tx,owner,tid)
-            old_source=store.source_before_reset(tx,current_thread,payload.get('source_seq'))
-            fence=envelope.get('manual_fence_id');version=envelope.get('manual_fence_version',0)
-            if fence and not old_source:
-                if type(version) is not int or version<1:raise InvalidFact('Invalid receiver manual fence')
-                tx.execute('UPDATE xj2_thread SET receiver_fence_id=?,receiver_fence_version=? WHERE thread_id=? AND receiver_fence_version<=?',(fence,version,tid,version))
-            if direction=='out' and not old_source and not payload.get('historical') and not envelope.get('transport_replay'):
-                for p in tx.execute('SELECT member_id FROM xj2_peer WHERE thread_id=?',(tid,)).fetchall():
-                    tx.execute('UPDATE xj2_peer SET send_allowed=0,control_version=control_version+1 WHERE member_id=?',(p['member_id'],))
-                    store._cancel_commands(tx,member_id=p['member_id'],reason='NATIVE_HUMAN_MESSAGE')
-        kind=payload.get('event_kind',payload.get('kind','message'))
-        if kind=='private':kind='message'
-        day=payload.get('trade_day')
-        if not day and type(occurred) in (int,float):day=datetime.fromtimestamp(occurred,ZoneInfo('Asia/Shanghai')).date().isoformat()
-        reply=_reply_wire(payload.get('reply'))
-        return store.ingest(owner,tid,event_id=payload.get('event_id'),source_seq=payload.get('source_seq'),text=payload.get('text'),
-             trade_day=day,occurred_at=occurred,direction=direction,historical=bool(payload.get('historical') or envelope.get('transport_replay')),
-             native_id=native,kind=kind,target_event_id=payload.get('target_event_id'),reply=reply)
+            return store.ingest(owner,tid,event_id=payload.get('event_id'),source_seq=payload.get('source_seq'),text=payload.get('text'),
+                 trade_day=day,occurred_at=occurred,direction=direction,historical=bool(payload.get('historical') or envelope.get('transport_replay')),
+                 native_id=native,kind=kind,target_event_id=payload.get('target_event_id'),reply=reply,_tx=tx,
+                 manual_fence_id=envelope.get('manual_fence_id'),manual_fence_version=envelope.get('manual_fence_version',0),
+                 manual_outbound=True)
     def poll_once(self):
         if self.transport is None:return 0
         adapters=list({id(a):a for a in getattr(self.transport,'adapters',{}).values()}.values())
@@ -135,16 +134,24 @@ class Dispatcher:
         self.service,self.store,self.commands=service,service.store,service.commands_core
         self.transport=transport
         self._last_check={}
+        self._reconcile_cursor=''
+        self._queued_cursor=''
     def _wire(self,owner,row):
         with self.store.write(owner) as tx:
             original=self.commands._command(tx,owner,row['command_id'])
             result=json.loads(original['result_json'])
-            binding=self.store.require_binding(tx,owner)
-            thread=self.store.require_current_thread(tx,owner,original['thread_id'])
+            thread=self.store._thread(tx,owner,original['thread_id'])
             if not thread.get('workbench_id'):raise InvalidFact('Thread collector provenance is not established')
             if result.get('wire'):
-                if result['wire'].get('workbench_id')!=thread['workbench_id']:raise InvalidFact('Stored command collector differs from its thread')
+                expected={'owner_user_id':owner,'workbench_id':thread['workbench_id'],'account_uid':thread['account_uid'],
+                          'peer_id':thread['peer_uid'],'command_id':original['command_id'],'content_hash':original['content_hash'],
+                          'account_epoch':original['account_epoch']}
+                if any(result['wire'].get(k)!=v for k,v in expected.items()):raise InvalidFact('Stored command identity differs from its thread')
                 return result['wire']
+            if self.commands._retired(tx,owner,original):
+                raise InvalidFact('RETIRED_COMMAND_FROZEN_WIRE_UNAVAILABLE')
+            binding=self.store.require_binding(tx,owner)
+            self.store.require_current_thread(tx,owner,original['thread_id'])
             body=json.loads(original['body_json'])
             wire={'business_version':'2.2','command_id':original['command_id'],'owner_user_id':owner,
                   'account_uid':thread['account_uid'],'peer_id':thread['peer_uid'],'workbench_id':thread['workbench_id'],
@@ -179,6 +186,11 @@ class Dispatcher:
         catalog=adapter.catalog()
         return (catalog.get('account_uid')==wire['account_uid'] and
                 'negotiation-v22-watermark' in catalog.get('capabilities',[]))
+    def _reconcile_unavailable(self,owner,cid,code):
+        with self.store.write(owner) as tx:
+            self.commands._command(tx,owner,cid)
+            if self.commands._reconcile_diagnostic(tx,owner,cid)!=code:
+                self.store.audit(tx,owner,'command_reconcile_unavailable',cid,{'code':code})
     def run_once(self):
         processed=0
         # Expiry is local bookkeeping, independent of whether sending is enabled.
@@ -193,29 +205,65 @@ class Dispatcher:
                     processed+=1
         if self.transport is None:return processed
         with self.store.db.transaction(write=False) as tx:
-            pending=tx.execute("SELECT c.*,g.owner_id FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id JOIN xj2_thread t ON t.thread_id=c.thread_id JOIN xj2_binding b ON b.owner_id=t.owner_id AND b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id WHERE c.state IN ('PENDING','UNKNOWN') AND NOT EXISTS (SELECT 1 FROM xj2_session_reset r WHERE r.owner_id=g.owner_id AND r.account_uid=t.account_uid AND r.workbench_id=t.workbench_id AND r.state IN ('local_applied','complete') AND r.account_epoch>c.account_epoch) ORDER BY c.created_at LIMIT 20").fetchall()
+            # Rotate a bounded scan before selecting the due execution batch.
+            base="SELECT c.*,g.owner_id FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id WHERE c.state IN ('PENDING','UNKNOWN') "
+            cursor=self._reconcile_cursor
+            pending=list(tx.execute(base+'AND c.command_id>? ORDER BY c.command_id LIMIT 100',(cursor,)).fetchall())
+            if len(pending)<100 and cursor:
+                pending.extend(tx.execute(base+'AND c.command_id<=? ORDER BY c.command_id LIMIT ?',(cursor,100-len(pending))).fetchall())
+        checked=0
         for row in pending:
             owner=row['owner_id'];cid=row['command_id']
-            with self.store.db.transaction(write=False) as tx:
-                if self.store.group_is_retired(tx,owner,row['group_id']):continue
+            self._reconcile_cursor=cid
             if self._last_check.get(cid,0)>self.store.clock():continue
             self._last_check[cid]=self.store.clock()+5
-            wire=self._wire(owner,row)
+            try:wire=self._wire(owner,row)
+            except (InvalidFact,PermissionError,KeyError) as exc:
+                self._reconcile_unavailable(owner,cid,str(exc));continue
+            adapters=getattr(self.transport,'adapters',None)
+            if adapters is not None:
+                adapter=adapters.get((owner,wire['account_uid'],wire['transport'])) or adapters.get(wire['transport'])
+                binding=getattr(adapter,'binding',None)
+                if not binding or any(getattr(binding,k,None)!=wire.get(k) for k in ('owner_user_id','account_uid','workbench_id')):
+                    self._reconcile_unavailable(owner,cid,'ORIGINAL_COLLECTOR_UNAVAILABLE');continue
+                if wire.get('context_id')!=getattr(adapter,'context_id',None):
+                    self._reconcile_unavailable(owner,cid,'ORIGINAL_CONTEXT_UNAVAILABLE');continue
             with self.store.write(owner) as tx:
                 current=self.commands._command(tx,owner,cid)
+                if current['state'] not in ('PENDING','UNKNOWN'):continue
+                retired=self.commands._retired(tx,owner,current)
                 body=json.loads(current['body_json'])
-                reason=self.commands._scope_gate(tx,owner,current['member_id'],json.loads(current['basis_json']),body,command_id=cid)
+                reason='WORKSPACE_RETIRED' if retired else self.commands._scope_gate(tx,owner,current['member_id'],json.loads(current['basis_json']),body,command_id=cid)
                 cancel=bool(current['cancel_requested'] or reason or current['expires_at']<=self.store.clock())
-            try:self._result(owner,wire,self.transport.cancel(wire) if cancel else self.transport.reconcile(wire))
-            except Exception as exc:self._uncertain(owner,wire,exc)
+            # Retired commands are queried by frozen ID, never resubmitted.
+            try:
+                self._result(owner,wire,self.transport.reconcile(wire) if retired else self.transport.cancel(wire) if cancel else self.transport.reconcile(wire))
+                self._reconcile_unavailable(owner,cid,None)
+            except Exception as exc:
+                if retired:self._reconcile_unavailable(owner,cid,'ORIGINAL_QUERY_FAILED:'+type(exc).__name__)
+                else:self._uncertain(owner,wire,exc)
             processed+=1
+            checked+=1
+            if checked==20:break
+        now=self.store.clock()
+        self._last_check={cid:due for cid,due in self._last_check.items() if due>now}
         with self.store.db.transaction(write=False) as tx:
-            queued=tx.execute("SELECT c.command_id,g.owner_id FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id JOIN xj2_thread t ON t.thread_id=c.thread_id JOIN xj2_binding b ON b.owner_id=t.owner_id AND b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id WHERE c.state='QUEUED' ORDER BY c.created_at,c.command_id LIMIT 20").fetchall()
+            base="SELECT c.command_id,g.owner_id FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id JOIN xj2_thread t ON t.thread_id=c.thread_id JOIN xj2_binding b ON b.owner_id=t.owner_id AND b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id WHERE c.state='QUEUED' "
+            cursor=self._queued_cursor
+            queued=list(tx.execute(base+'AND c.command_id>? ORDER BY c.command_id LIMIT 100',(cursor,)).fetchall())
+            if len(queued)<100 and cursor:
+                queued.extend(tx.execute(base+'AND c.command_id<=? ORDER BY c.command_id LIMIT ?',(cursor,100-len(queued))).fetchall())
+        submitted=0
         for row in queued:
+            if submitted==20:break
             owner=row['owner_id'];cid=row['command_id']
+            self._queued_cursor=cid
             claim=self.commands.claim(owner,cid)
             if claim is None:continue
-            wire=self._wire(owner,claim)
+            submitted+=1
+            try:wire=self._wire(owner,claim)
+            except (InvalidFact,PermissionError,KeyError) as exc:
+                self._reconcile_unavailable(owner,cid,str(exc));continue
             try:
                 if not self._compatible(wire):
                     self.commands.receipt(owner,cid,account_uid=wire['account_uid'],peer_uid=wire['peer_id'],content_hash=wire['content_hash'],status='FAILED',evidence='collector-v22-capability-not-confirmed-before-submit')

@@ -6,6 +6,8 @@ import { api } from '../api'
 import { STATUS_COLOR } from '../theme'
 import type { BondRow, BondDetail } from '../lib/types'
 import { useBodyScrollLock } from '../lib/useModal'
+import { imBoundAccount } from '../lib/imLink'
+import { authUserId } from '../lib/http'
 
 const props = defineProps<{ bond: BondRow | null; rfqBusy?: boolean }>()
 const emit = defineEmits<{ (e: 'close'): void; (e: 'jump', cpId: string, bondName: string): void; (e: 'configure-rfq', bond: BondRow): void }>()
@@ -29,22 +31,30 @@ const channel = ref(0)
 const range = ref(2) // 默认 1M
 const RANGES = ['7D', '14D', '1M', '3M', '6M']
 
-watch(() => props.bond, async (b) => {
+const bindingScope = computed(() => {
+  const binding = imBoundAccount.value
+  return JSON.stringify([authUserId(), binding?.context_id, binding?.workbench_id, binding?.account_uid, binding?.version ?? 0])
+})
+watch(() => [props.bond, bindingScope.value] as const, async ([b, scope], previous) => {
   const request = ++generation
   requestController?.abort()
   detail.value = null
   loadError.value = ''
   channel.value = 0
+  if (previous && previous[1] !== scope) { emit('close'); return }
   if (!b) return
   const controller = new AbortController()
   requestController = controller
   const timeout = setTimeout(() => controller.abort(), 20000)
   try {
     const r = await api.bond(b.code, b, controller.signal)
-    if (request === generation) detail.value = r.data
+    if (request === generation) {
+      if (!r.ok) throw new Error(r.hint || '债券详情读取失败')
+      detail.value = r.data
+    }
   } catch (e) { if (request === generation) loadError.value = e instanceof Error ? e.message : '读取失败' }
   finally { clearTimeout(timeout) }
-}, { immediate: true })
+}, { immediate: true, flush:'sync' })
 onBeforeUnmount(() => { generation++; requestController?.abort() })
 
 function singlePoint(points: string) {

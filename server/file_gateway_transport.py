@@ -9,8 +9,8 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import time
 from relay.file_gateway import FileGatewayClient, FileGatewayError, GatewayAuth, timing_event
-from relay.protocol import ProtocolError, canonical, digest
-from .receiver_ledger import account_lock
+from relay.protocol import EnvelopeNotReady, EnvelopeRejected, ProtocolError, canonical, digest
+from .receiver_ledger import account_lock, _replica_locked, ReplicaExpired
 from .transports import _Transport, TransportUnavailable
 
 UPLINK = frozenset(("event", "receipt", "catalog", "contacts", "session_reset_ack"))
@@ -43,7 +43,9 @@ class FileGatewayTransport(_Transport):
                 raise FileGatewayError("FILE_GATEWAY_STATE_ROUTE_CHANGED")
             db.execute("INSERT OR IGNORE INTO fg_identity VALUES(?,?)", (self.store.scope, identity))
 
+    @_replica_locked
     def _publish(self, data, blob):
+        if self.store.body_expired(data):raise ReplicaExpired('REPLICA_BODY_EXPIRED')
         if data["kind"] not in self.outgoing_kinds:
             raise ProtocolError("FILE_GATEWAY_OUTBOUND_DIRECTION_INVALID")
         identity = hashlib.sha256(blob).hexdigest()
@@ -79,19 +81,21 @@ class FileGatewayTransport(_Transport):
         # Historical file outcomes do not disable the account intake.
         return True
 
+    @_replica_locked
     def _stage_downloads(self):
         with self.store.db() as db:
             rows = db.execute("SELECT * FROM fg_download WHERE scope=? AND state=? ORDER BY seq", (self.store.scope, "STORED")).fetchall()
         for row in rows:
             try:
+                if not row['blob'] or self.store.blob_expired(row['blob']):continue
                 data = self.codec.unpack(bytes(row["blob"]))
                 if data["kind"] not in self.incoming_kinds:
-                    raise ProtocolError("FILE_QUEUE_DIRECTION_MISMATCH")
-                self.store.stage(self.stream, "v1", row["seq"], data)
+                    raise EnvelopeRejected("FILE_QUEUE_DIRECTION_MISMATCH")
+                self.store.stage(self.stream, "v1", row["seq"], data, download_blob=bytes(row["blob"]))
                 timing_event('download_staged', role=self.role, download_seq=row['seq'],
                              blob_sha256=hashlib.sha256(bytes(row['blob'])).hexdigest(),
                              message_ref=hashlib.sha256(data['message_id'].encode()).hexdigest())
-            except ProtocolError:
+            except EnvelopeRejected:
                 with self.store.db() as db:
                     db.execute("UPDATE fg_download SET state=?,code=? WHERE seq=? AND scope=?", ("QUARANTINED", "FILE_QUEUE_ENVELOPE_REJECTED", row["seq"], self.store.scope))
                 continue
@@ -128,8 +132,17 @@ class FileGatewayTransport(_Transport):
             with self.store.db() as db:
                 db.execute("UPDATE fg_download SET state=?,code=? WHERE seq=? AND scope=?", ("UNKNOWN" if ambiguous else "REJECTED", code, seq, self.store.scope))
             raise FileGatewayError(code, status=getattr(exc,"status",None), ambiguous=ambiguous) from None
-        with self.store.db() as db:
-            db.execute("UPDATE fg_download SET state=?,name=?,blob=?,received_at=? WHERE seq=? AND scope=?", ("EMPTY" if value is None else "STORED", value.name if value else "", value.content if value else None, self.clock() if value else None, seq, self.store.scope))
+        with self._replicas.lock():
+            content=value.content if value else None
+            validation_error=None
+            if content:
+                try:
+                    if self.store.blob_expired(content):content=None
+                except (EnvelopeRejected, EnvelopeNotReady):pass
+                except Exception as exc:validation_error=exc
+            with self.store.db() as db:
+                db.execute("UPDATE fg_download SET state=?,name=?,blob=?,received_at=? WHERE seq=? AND scope=?", ("EMPTY" if value is None else "STORED", value.name if value else "", content, self.clock() if value else None, seq, self.store.scope))
+            if validation_error is not None:raise validation_error
         if value is not None:
             timing_event('download_stored', role=self.role, download_seq=seq,
                          blob_sha256=hashlib.sha256(value.content).hexdigest())
@@ -181,7 +194,9 @@ class FileGatewayTransport(_Transport):
             row = db.execute("SELECT data FROM tx_message WHERE scope=? AND kind=? ORDER BY rowid DESC LIMIT 1", (self.store.scope, kind)).fetchone()
         if row is None:
             raise TransportUnavailable("NOT_CONFIGURED: FILE_GATEWAY_DIRECTORY")
-        value = json.loads(row[0]); self.codec._validate(value)
+        value = json.loads(row[0])
+        if self.store.body_expired(value):raise ReplicaExpired('REPLICA_BODY_EXPIRED')
+        self.codec._validate(value)
         return value["payload"]
 
     def catalog(self):

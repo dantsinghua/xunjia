@@ -142,10 +142,8 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
             if enabled and not auth.configured:raise ValueError('后台处理启动前必须配置本系统登录密钥')
             if institution and enabled:await asyncio.to_thread(institution.start)
             if enabled:
-                try:await asyncio.to_thread(upgrade.resume)
-                except Exception as exc:service.diagnostics.record('upgrade_recovery',code='UPGRADE_RECOVERY_START_FAILED',error=exc)
-                tasks.append(asyncio.create_task(repeated('download_retention',upgrade.maintain,3600)))
-                tasks.append(asyncio.create_task(repeated('upgrade_schedule',upgrade.tick,30)))
+                # Upgrade recovery, retention and scheduling belong to the
+                # persistent control daemon, independently of business startup.
                 if transport:
                     tasks.append(asyncio.create_task(repeated('inbox',inbox.poll_once,.5)))
                 # Expiry needs no transport; reconciliation continues while sending is paused.

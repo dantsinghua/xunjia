@@ -75,6 +75,12 @@ def input_files(root):
             if source.is_symlink() or not source.is_file():
                 raise DeployError('XUNJIA_MOUNT_CONFIG_MISSING','deploy/'+name)
             files['deploy/'+name]=source
+    if (root/'deploy/install_upgrade_control.py').is_file():
+        for name in ('upgrade-recovery.html', 'nginx-xunjia-locations.legacy.conf'):
+            source=root/'deploy'/name
+            if source.is_symlink() or not source.is_file():
+                raise DeployError('UPGRADE_CONTROL_ASSET_MISSING','deploy/'+name)
+            files['deploy/'+name]=source
     collector_source_manifest=root/'deploy/collector-qtrade-v22/manifest.json'
     if collector_source_manifest.is_file():
         files['deploy/collector-qtrade-v22/manifest.json']=collector_source_manifest

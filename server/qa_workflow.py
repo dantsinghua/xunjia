@@ -194,7 +194,10 @@ class QAWorkflow:
         payload = base64.urlsafe_b64encode(json.dumps({'nonce': nonce, 'exp': expires,
             'owner': hashlib.sha256(owner.encode()).hexdigest()}, separators=(',', ':')).encode()).decode().rstrip('=')
         with self._db() as db:
-            db.execute('DELETE FROM qa_run WHERE expires<?', (self.clock(),))
+            # A capability expiring revokes access, not the saved query receipt.
+            # Other owners may not have visited history to import their receipts
+            # yet. Keep that source evidence until its durable migration is known.
+            db.execute("DELETE FROM qa_run WHERE expires<? AND receipt='' AND closed=1", (self.clock(),))
             db.execute('INSERT INTO qa_run(nonce,owner,expires) VALUES(?,?,?)', (nonce, owner, expires))
         return nonce, payload + '.' + self._sign(payload, config['capability_secret'])
 

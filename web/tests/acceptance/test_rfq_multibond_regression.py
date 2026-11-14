@@ -136,13 +136,22 @@ def test_late_preview_for_prior_binding_version_cannot_enable_confirmation(multi
     assert len(control['held']) == 1
     control['version'] = 2
     # Existing main bar polls real link state every 5s. No direct Vue state mutation.
-    expect(modal).to_contain_text('当前账号已变化', timeout=9000)
+    # Binding changes now discard the old authorization form entirely. Reopen
+    # in the new scope before releasing the old response to prove its fencing.
+    expect(modal).to_have_count(0, timeout=9000)
+    expect(page.locator('.mkt-row')).to_have_count(2)
+    for checkbox in page.locator('.mkt-row input[type=checkbox]').all():
+        checkbox.check()
+    page.get_by_role('button',name='开始询价',exact=True).click()
+    modal=page.get_by_test_id('rfq-modal');expect(modal).to_be_visible()
     control['held'].pop().fulfill(content_type='application/json', body=json.dumps({'ok':True,'data':{
         'batch_id':'late-old-account-preview','version':1,'status':'PREVIEW','items':[],
         'commands_preview':[{'peer_id':'910100','text':'不准采用旧账号预览'}]}}))
     expect(modal.get_by_test_id('rfq-server-preview')).to_have_count(0)
     expect(modal.get_by_test_id('rfq-confirm')).to_be_disabled()
     assert ui[4]['/api/im/rfq/send'] == 0
+    assert ui[4]['/api/im/rfq/confirm'] == 0
+    assert [urlsplit(req.url).path for req in writes(ui)]==['/api/im/rfq/preview']
 
 
 def test_quote_compact_and_monitor_retains_book_actions_without_detail_list(multibond):

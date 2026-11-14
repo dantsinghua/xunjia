@@ -53,10 +53,6 @@ def router(service,market,tools,transport,*,collector_selection=None):
         a=adapters.get((b['owner_user_id'],b['account_uid'],route))
         if a is None:raise InvalidFact('传输适配器尚未配置')
         return a
-    def current_command(who,command_id):
-        row=commands.get(who,command_id)
-        with store.db.transaction(write=False) as tx:store.require_current_thread(tx,who,row['thread_id'])
-        return row
     @r.get('/negotiation/capacity')
     def capacity(request:Request):
         b=bound(request)
@@ -282,23 +278,28 @@ def router(service,market,tools,transport,*,collector_selection=None):
         return {'ok':True,'data':{'archived_group':g['group_id']}}
     @r.get('/im/receipts/{command_id}')
     def receipt(request:Request,command_id:str):
-        row=current_command(owner(request),command_id);result=json.loads(row['result_json'])
+        row=commands.review(owner(request),command_id);result=json.loads(row['result_json'])
         reason=result.get('reason','')
         if not reason and row['state'] in ('FAILED','UNKNOWN'):
             reason=next((r.get('evidence','') for r in reversed(result.get('receipts',[]))
                          if r.get('status')==row['state']), '')
-        return {'ok':True,'data':{'cmd_id':command_id,'status':row['state'].lower(),'ok':row['state']=='SENT','reason':reason,'expected_result_hash':digest(result),'native_id':row['native_id']}}
+        return {'ok':True,'data':{'cmd_id':command_id,'status':row['state'].lower(),'ok':row['state']=='SENT','reason':reason,'expected_result_hash':row['expected_result_hash'],'native_id':row['native_id'],
+            'review_context':row['review_context'],'result':result,'reconcile_status':row['reconcile_status']}}
     @r.get('/im/commands/unknown')
     def unknown(request:Request):
-        return {'ok':True,'data':[{'cmd_id':c['command_id'],'peer_id':c['peer_id'],'text':c['text'],'created_at':c['created_at'],'expected_result_hash':digest(json.loads(c['result_json'])),'conflict':json.loads(c['result_json']).get('conflict',False)} for c in service.commands(owner(request)) if c['state']=='UNKNOWN']}
+        return {'ok':True,'data':[{'cmd_id':c['command_id'],'peer_id':c['review_context']['peer_id'],
+            'account_uid':c['review_context']['account_uid'],'workbench_id':c['review_context']['workbench_id'],
+            'retired':c['review_context']['retired'],'status':c['state'].lower(),
+            'text':json.loads(c['body_json']).get('text',''),'created_at':c['created_at'],
+            'expected_result_hash':c['expected_result_hash'],'review_context':c['review_context'],
+            'reconcile_status':c['reconcile_status'],
+            'conflict':json.loads(c['result_json']).get('conflict',False)}
+            for c in commands.unresolved(owner(request)) if c['state']=='UNKNOWN' or c['review_context']['retired']]}
     @r.post('/im/receipts/{command_id}/reconcile')
     def reconcile(request:Request,command_id:str,body:dict=Body(default_factory=dict)):
-        row=current_command(owner(request),command_id)
-        if not body.get('confirmed') or body.get('expected_result_hash')!=digest(json.loads(row['result_json'])):raise InvalidFact('请刷新原始执行证据后明确确认')
-        with store.db.transaction(write=False) as tx:thread=store._thread(tx,owner(request),row['thread_id'])
         status=str(body.get('status','')).upper()
         if status=='SENT' and not body.get('native_id'):raise InvalidFact('确认已发送必须提供原生消息ID，不可只凭文字推断')
-        value=commands.receipt(owner(request),command_id,account_uid=thread['account_uid'],peer_uid=thread['peer_uid'],content_hash=row['content_hash'],status=status,evidence=body.get('evidence'),native_id=body.get('native_id'))
+        value=commands.adjudicate(owner(request),command_id,confirmed=body.get('confirmed'),expected_result_hash=body.get('expected_result_hash'),status=status,evidence=body.get('evidence'),native_id=body.get('native_id'))
         return {'ok':True,'data':{'state':value,'needs_review':value=='UNKNOWN'}}
     def links_view(request):
         if (collector_selection and collector_selection.configured

@@ -94,6 +94,12 @@ def build(baselines, target, output, *, allow_optional_reply_migration=False, au
     capsule = {'schema': 1, 'build_id': version['build_id'], 'manifest_sha256': files['SHA256SUMS.txt'],
                'baselines': {hashes['SHA256SUMS.txt']: info['build_id'] for _, info, hashes in sources},
                'files': files, 'sizes': {name: (target / name).stat().st_size for name in files}}
+    if 'deploy/install_upgrade_control.py' in files:
+        for required in ('deploy/upgrade_daemon.py', 'deploy/control_bootstrap.py', 'deploy/upgrade-recovery.html',
+                         'deploy/nginx-xunjia-locations.legacy.conf'):
+            if required not in files:
+                raise runtime.IncrementalError('UPGRADE_CONTROL_IMPLEMENTATION_REQUIRED')
+        capsule['independent_upgrade_control'] = True
     if optional_reply:
         capsule['optional_database_migrations'] = [{
             'path': OPTIONAL_REPLY_MIGRATION, 'table': 'xj2_message', 'column': 'reply_json',

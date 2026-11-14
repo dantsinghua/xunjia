@@ -14,14 +14,23 @@ from test_deployment_contract import FastManager, bundle
 
 class SystemctlBoundary:
     """Only the OS boundary is synthetic; use the real service/transaction logic."""
-    def __init__(self, prefix, *, load_state='loaded\n', load_exit=0, active=True):
+    def __init__(self, prefix, *, load_state='loaded\n', load_exit=0, active=True, child_remains=False):
         self.prefix = prefix
         self.load_state, self.load_exit = load_state, load_exit
         self.running = active
         self.calls, self.generation = [], 0
+        self.status_overrides = {}
+        self.child_remains = child_remains
+        self.unit = 'xunjia-agent-presence-test.service'
+        self.cgroup = prefix.parent/'presence-cgroup'
+        (self.cgroup/'system.slice'/self.unit).mkdir(parents=True)
+        (self.cgroup/'cgroup.controllers').write_text('cpu memory\n')
+        self.events = self.cgroup/'system.slice'/self.unit/'cgroup.events'
+        self.events.write_text('populated '+str(int(active))+'\n')
 
     def run(self, command, **kwargs):
-        assert command[0] == 'systemctl', command
+        assert Path(command[0]).name == 'systemctl', command
+        assert self.unit in command, command
         self.calls.append(list(command))
         action = command[1]
         stdout, stderr, code = '', '', 0
@@ -35,7 +44,15 @@ class SystemctlBoundary:
             elif '--property=ExecStart' in command:
                 stdout = str(self.prefix/'app/deploy/start.sh')+'\n'
             elif '--property=MainPID' in command:
-                stdout = '4242\n'
+                stdout = '4242\n' if self.running else '0\n'
+            elif command == ['/usr/bin/systemctl', 'show', self.unit]:
+                values = {'Id':self.unit,'Names':self.unit,'LoadState':self.load_state.strip(),
+                          'ActiveState':'active' if self.running else 'inactive',
+                          'MainPID':'4242' if self.running else '0','ControlPID':'0',
+                          'ControlGroup':'/system.slice/'+self.unit,
+                          'ExecStart':str(self.prefix/'app/deploy/start.sh')}
+                values.update(self.status_overrides)
+                stdout = '\n'.join(key+'='+value for key,value in values.items())+'\n'
             else:
                 raise AssertionError(command)
         elif action == 'is-active':
@@ -45,9 +62,11 @@ class SystemctlBoundary:
                 code, stderr = 0, 'Running in chroot, ignoring request: is-active\n'
         elif action == 'stop':
             self.running = False
+            self.events.write_text('populated '+str(int(self.child_remains))+'\n')
         elif action == 'start':
             self.running = True
             self.generation += 1
+            self.events.write_text('populated 1\n')
         else:
             raise AssertionError(command)
         return subprocess.CompletedProcess(command, code, stdout, stderr)
@@ -57,8 +76,11 @@ class SystemctlBoundary:
         return [command[1] for command in self.calls if command[1] in ('start', 'stop')]
 
 
-def system_service(monkeypatch, prefix, *, load_state='loaded\n', load_exit=0, active=True, available=True):
-    boundary = SystemctlBoundary(prefix, load_state=load_state, load_exit=load_exit, active=active)
+def system_service(monkeypatch, prefix, *, load_state='loaded\n', load_exit=0, active=True, available=True, child_remains=False):
+    boundary = SystemctlBoundary(prefix, load_state=load_state, load_exit=load_exit, active=active, child_remains=child_remains)
+    import upgrade_supervisor
+    monkeypatch.setattr(upgrade_supervisor, 'Path',
+                        lambda value,*parts: boundary.cgroup if value=='/sys/fs/cgroup' else Path(value,*parts))
     original_which = dm.shutil.which
     monkeypatch.setattr(dm.shutil, 'which', lambda name: ('/synthetic/systemctl' if available else None)
                         if name == 'systemctl' else original_which(name))
@@ -115,6 +137,26 @@ def test_loaded_unit_preserves_stopped_install_or_running_restart_and_health(mon
     assert len(health_calls) == (2 if active else 0)
     transaction = json.loads(next((prefix/'deployments').glob('*.json')).read_text())
     assert transaction['phase'] == 'COMMITTED' and transaction['active_before'] is active
+    full_status = ['/usr/bin/systemctl','show',service.name]
+    assert boundary.calls.count(full_status) == (2 if active else 0)
+
+
+@pytest.mark.parametrize('field,value',[
+    ('Id','unrelated.service'),('Names','xunjia-agent-presence-test.service unrelated.service'),
+    ('ControlGroup','/system.slice/unrelated.service'),
+])
+def test_stop_refuses_unproven_identity_before_service_mutation(monkeypatch,tmp_path,field,value):
+    service,boundary=system_service(monkeypatch,tmp_path/'site')
+    boundary.status_overrides[field]=value
+    with pytest.raises(dm.DeployError,match='SERVICE_IDENTITY_UNPROVEN'):service.stop()
+    assert boundary.mutations==[] and boundary.running
+
+
+def test_successful_stop_and_zero_main_pid_do_not_hide_remaining_cgroup_children(monkeypatch,tmp_path):
+    service,boundary=system_service(monkeypatch,tmp_path/'site',child_remains=True)
+    with pytest.raises(dm.DeployError,match='SERVICE_STOP_NOT_CONFIRMED'):service.stop()
+    assert boundary.mutations==['stop'] and not boundary.running
+    assert boundary.events.read_text()=='populated 1\n'
 
 
 def test_no_systemctl_is_inactive_and_install_uses_no_system_command(monkeypatch, tmp_path):

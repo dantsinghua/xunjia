@@ -82,7 +82,20 @@ class SystemService:
                         return True
         except (OSError,ValueError):return False
         return False
-    def stop(self): run(['systemctl','stop',self.name], timeout=120)
+    def stop(self):
+        self.validate()
+        from upgrade_supervisor import unit_status, unit_quiescent, InstallerNotStopped
+        try:
+            before = unit_status(self.name)
+            if (before.get('Id') != self.name or before.get('Names', self.name).split() != [self.name]
+                    or before.get('ControlGroup', '') not in ('', '/system.slice/' + self.name)):
+                raise DeployError('SERVICE_IDENTITY_UNPROVEN')
+            run(['systemctl','stop',self.name], timeout=120)
+            after = unit_status(self.name)
+            if after.get('Id') != self.name or not unit_quiescent(self.name, after):
+                raise DeployError('SERVICE_STOP_NOT_CONFIRMED')
+        except InstallerNotStopped:
+            raise DeployError('SERVICE_STOP_NOT_CONFIRMED') from None
     def start(self): run(['systemctl','start',self.name], timeout=120)
 def read_health(url: str) -> dict:
     class NoRedirect(urllib.request.HTTPRedirectHandler):

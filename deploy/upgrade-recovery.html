@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>询价升级恢复</title>
+<style>body{font:16px system-ui;max-width:760px;margin:48px auto;padding:0 20px;color:#223}button,a{margin:8px 12px 8px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f4f6;padding:18px}</style>
+<h1>询价升级状态与恢复日志</h1><p>升级期间可保留此页。任务结果待核对时不会重复领取升级包。</p>
+<button id="refresh" disabled>刷新状态</button><button id="start" disabled>同步并升级</button><button id="log" disabled>下载诊断日志</button>
+<a href="/xunjia/">返回询价</a><pre id="status" role="status">正在读取状态…</pre>
+<script>
+let job = null;
+let authenticated = false;
+const status = document.getElementById('status');
+const tokenKey = 'xj_auth_token';
+// Same query/hash and legacy-field contract as web/src/lib/sso.ts.
+function consumeSsoLocation() {
+  const keys = ['userId','user_id','userName','user_name','nickName','nick_name','ts','timestamp','sign','md5','sig','token','secret'];
+  const query = new URLSearchParams(location.search), split = location.hash.indexOf('?');
+  const hashPath = split < 0 ? location.hash : location.hash.slice(0, split);
+  const hashQuery = new URLSearchParams(split < 0 ? '' : location.hash.slice(split + 1));
+  const present = keys.some(key => query.has(key) || hashQuery.has(key));
+  if (!present) return {present: false, proof: null};
+  localStorage.removeItem(tokenKey); // Incoming proof must never fall back to the previous identity.
+  const read = (...names) => {
+    for (const name of names) { const value = query.get(name) ?? hashQuery.get(name); if (value) return value.trim(); }
+    return '';
+  };
+  const legacy = read('userId','user_id'), user = read('userName','user_name');
+  const userName = legacy || user, nickName = read('nickName','nick_name') || (legacy ? user : '');
+  const ts = read('ts','timestamp'), sign = read('sign','md5','sig','token');
+  for (const key of keys) { query.delete(key); hashQuery.delete(key); }
+  history.replaceState(null, '', location.pathname + (query.size ? '?' + query.toString() : '') + hashPath + (hashQuery.size ? '?' + hashQuery.toString() : ''));
+  return {present, proof: userName && nickName && ts && sign ? {userName,nickName,ts,sign} : null};
+}
+function lockControls() {
+  authenticated = false; job = null;
+  for (const id of ['refresh','start','log']) document.getElementById(id).disabled = true;
+}
+async function request(path = '', method = 'GET') {
+  if (!authenticated) throw new Error('请重新从门户进入询价，以验证登录身份。');
+  const token = localStorage.getItem(tokenKey) || '';
+  const response = await fetch('/xunjia/api/system/upgrade' + path, {
+    method, headers: {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
+    ...(method === 'POST' ? {body: '{}'} : {})
+  });
+  if (token !== (localStorage.getItem(tokenKey) || '')) {
+    lockControls(); throw new Error('登录身份已变化，请刷新页面重新读取。');
+  }
+  if (response.status === 401) {
+    localStorage.removeItem(tokenKey); lockControls();
+    throw new Error('登录已过期，请重新从门户进入询价以查看升级状态。');
+  }
+  if (!response.ok) throw new Error('状态请求未成功，请稍后刷新；不要重复点击升级。');
+  return response;
+}
+async function refresh(method = 'GET') {
+  try {
+    const result = await (await request('', method)).json();
+    if (!result.ok) throw new Error(result.message || '状态读取失败');
+    job = result.data.job;
+    document.getElementById('log').disabled = !job;
+    document.getElementById('start').disabled = !result.data.can_upgrade || !!(job && ['queued','downloading','verifying','installing','unknown'].includes(job.state));
+    status.textContent = job ? job.message + '\n' + JSON.stringify(job.detail || {}, null, 2) : (result.data.hint || '当前没有升级任务');
+  } catch (error) { status.textContent = error.message; }
+}
+document.getElementById('refresh').onclick = () => refresh();
+document.getElementById('start').onclick = async () => { document.getElementById('start').disabled = true; await refresh('POST'); };
+document.getElementById('log').onclick = async () => {
+  try {
+    const blob = await (await request('/' + encodeURIComponent(job.id) + '/log')).blob();
+    const url = URL.createObjectURL(blob), link = document.createElement('a');
+    link.href = url; link.download = 'xunjia-upgrade-' + job.id + '.txt'; link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) { status.textContent = error.message; }
+};
+async function initialize() {
+  try {
+    const incoming = consumeSsoLocation();
+    if (incoming.present) {
+      if (!incoming.proof) throw new Error('登录参数不完整，请重新从门户进入。');
+      const response = await fetch('/xunjia/api/auth/sso', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(incoming.proof)
+      });
+      const result = await response.json();
+      if (!response.ok || !result.ok || typeof result.token !== 'string' || !result.token)
+        throw new Error(result.hint || '登录验证失败，请重新从门户进入。');
+      localStorage.setItem(tokenKey, result.token);
+    }
+    authenticated = !!localStorage.getItem(tokenKey);
+    if (!authenticated) throw new Error('请重新从门户进入询价，以验证登录身份。');
+    document.getElementById('refresh').disabled = false;
+    await refresh();
+    setInterval(() => { if (authenticated) refresh(); }, 5000);
+  } catch (error) { lockControls(); status.textContent = error.message; }
+}
+initialize();
+</script></html>

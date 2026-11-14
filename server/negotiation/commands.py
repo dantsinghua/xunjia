@@ -41,6 +41,88 @@ class Commands:
     def get(self, owner, command_id):
         with self.store.db.transaction(write=False) as tx:
             return self._command(tx, owner, command_id)
+    def _retired(self, tx, owner, row):
+        thread=self.store._thread(tx,owner,row['thread_id'])
+        reset=self.store._account_reset(tx,owner,thread['account_uid'],workbench_id=thread.get('workbench_id') or '',applied_only=True)
+        binding=tx.execute('SELECT config_json FROM xj2_binding WHERE owner_id=?',(owner,)).fetchone()
+        epoch=reset['account_epoch'] if reset else int(json.loads(binding['config_json']).get('context_epoch',0)) if binding else 0
+        return (self.store.group_is_retired(tx,owner,row['group_id'])
+                or not self.store.thread_is_current(tx,thread)
+                or row['account_epoch']!=epoch)
+    def _review_context(self, tx, owner, row):
+        thread = self.store._thread(tx, owner, row['thread_id'])
+        binding = tx.execute('SELECT version,config_json,account_uid,workbench_id FROM xj2_binding WHERE owner_id=?',(owner,)).fetchone()
+        control = tx.execute('SELECT control_version FROM xj2_owner WHERE owner_id=?',(owner,)).fetchone()
+        group=self.store._group(tx,owner,row['group_id'])
+        return {'owner_id':owner,'command_id':row['command_id'],'account_uid':thread['account_uid'],
+                'workbench_id':thread['workbench_id'],'peer_id':thread['peer_uid'],
+                'account_epoch':row['account_epoch'],'content_hash':row['content_hash'],
+                'binding_version':binding['version'] if binding else None,
+                'context_id':json.loads(binding['config_json']).get('context_id') if binding else None,
+                'original_context_id':json.loads(row['result_json']).get('wire',{}).get('context_id'),
+                'owner_control':control['control_version'],'dispatch_version':thread['dispatch_version'],
+                'group_control':group['control_version'],'group_policy':group['policy_version'],
+                'receiver_fence_id':thread['receiver_fence_id'],'receiver_fence_version':thread['receiver_fence_version'],
+                'member_control':self.store._member(tx,owner,row['member_id'])['control_version'],
+                'retired':self._retired(tx,owner,row), 'state':row['state']}
+    def _review_hash(self, tx, owner, row):
+        return hashlib.sha256(encoded({'result':json.loads(row['result_json']),
+            'context':self._review_context(tx,owner,row)}).encode()).hexdigest()
+    @staticmethod
+    def _reconcile_diagnostic(tx, owner, command_id):
+        row=tx.execute("SELECT data_json FROM xj2_audit WHERE owner_id=? AND entity_id=? AND kind='command_reconcile_unavailable' ORDER BY created_at DESC,audit_id DESC LIMIT 1",(owner,command_id)).fetchone()
+        return json.loads(row['data_json'])['code'] if row else None
+    def review(self, owner, command_id):
+        with self.store.db.transaction(write=False) as tx:
+            row=self._command(tx,owner,command_id)
+            return {**row,'review_context':self._review_context(tx,owner,row),
+                    'reconcile_status':self._reconcile_diagnostic(tx,owner,command_id),
+                    'expected_result_hash':self._review_hash(tx,owner,row)}
+    def unresolved(self, owner):
+        with self.store.db.transaction(write=False) as tx:
+            rows=tx.execute("SELECT c.* FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id WHERE g.owner_id=? AND c.state IN ('PENDING','UNKNOWN') ORDER BY c.created_at,c.command_id",(owner,)).fetchall()
+            return [{**dict(row),'review_context':self._review_context(tx,owner,dict(row)),
+                     'reconcile_status':self._reconcile_diagnostic(tx,owner,row['command_id']),
+                     'expected_result_hash':self._review_hash(tx,owner,dict(row))} for row in rows]
+    def adjudicate(self, owner, command_id, *, confirmed, expected_result_hash, status, evidence, native_id=None):
+        """Human resolution is a fenced decision, not another native receipt."""
+        if confirmed is not True or status not in ('SENT','FAILED','CANCELLED'):
+            raise InvalidFact('Explicit terminal delivery adjudication required')
+        identity(evidence,'adjudication evidence',2000)
+        if status=='SENT':identity(native_id,'native message id')
+        with self.store.write(owner) as tx:
+            row=self._command(tx,owner,command_id)
+            if (row['state']!='UNKNOWN' and not (row['state']=='PENDING' and self._retired(tx,owner,row))
+                    or expected_result_hash!=self._review_hash(tx,owner,row)):
+                raise InvalidFact('请刷新原始执行证据、账号和控制版本后明确确认')
+            context=self._review_context(tx,owner,row)
+            result=json.loads(row['result_json'])
+            # Preserve legacy projected evidence before future receipts rotate
+            # it out of the bounded result window.
+            for old in result.get('receipts',[]):
+                receipt_id=hashlib.sha256(encoded([owner,command_id,old]).encode()).hexdigest()
+                if not tx.execute('SELECT 1 FROM xj2_audit WHERE audit_id=?',(receipt_id,)).fetchone():
+                    tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES(?,?,?,?,?,?)',
+                               (receipt_id,owner,'native_receipt',command_id,self.store.clock(),encoded(old)))
+            decision={'status':status,'evidence':evidence,'native_id':native_id,'owner_id':owner,
+                      'expected_result_hash':expected_result_hash,'context':context,'created_at':self.store.clock(),'active':True}
+            if result.get('adjudication'):
+                result.setdefault('adjudication_history',[]).append(result['adjudication'])
+            result['adjudication']=decision
+            tx.execute('UPDATE xj2_command SET state=?,cancel_requested=1,result_json=? WHERE command_id=?',
+                       (status,encoded(result),command_id))
+            # Resolve this delivery only. The original facts/conflicts remain;
+            # restarting automation requires a separate explicit user action.
+            thread=self.store._thread(tx,owner,row['thread_id'])
+            peers=tx.execute('SELECT p.member_id FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id WHERE t.owner_id=? AND t.account_uid=? AND t.peer_uid=?',
+                             (owner,thread['account_uid'],thread['peer_uid'])).fetchall()
+            for peer in peers:
+                tx.execute('UPDATE xj2_peer SET send_allowed=0,control_version=control_version+1 WHERE member_id=?',(peer['member_id'],))
+                self.store._cancel_commands(tx,member_id=peer['member_id'],reason='HUMAN_DELIVERY_ADJUDICATION')
+            tx.execute('UPDATE xj2_peer SET pending_command_id=NULL WHERE pending_command_id=?',(command_id,))
+            tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES(?,?,?,?,?,?)',
+                       (new_id(),owner,'command_adjudicated',command_id,self.store.clock(),encoded(decision)))
+            return status
     def _reconfirmation_waiting(self,tx,owner,member,group,thread):
         """A current native SENT question is waiting for facts, not yet confirmed."""
         day=group['trade_day']
@@ -309,7 +391,11 @@ class Commands:
             if row['account_epoch']!=self.store.account_epoch(tx,owner,thread['account_uid'],workbench_id=thread.get('workbench_id') or ''):
                 self._cancel_unsubmitted(tx,row,'ACCOUNT_EPOCH_CHANGED')
                 return None
-            busy = tx.execute("SELECT command_id FROM xj2_command WHERE thread_id=? AND account_epoch=? AND state IN ('PENDING','UNKNOWN') AND command_id<>? LIMIT 1", (row["thread_id"],row['account_epoch'], command_id)).fetchone()
+            # Context ACK/epoch rotation cannot prove an older native callback
+            # has stopped. Keep a barrier across workbenches for this physical
+            # account/counterparty, scoped strictly to its owner.
+            busy = tx.execute("SELECT c.command_id FROM xj2_command c JOIN xj2_thread t ON t.thread_id=c.thread_id WHERE t.owner_id=? AND t.account_uid=? AND t.peer_uid=? AND c.state IN ('PENDING','UNKNOWN') AND c.command_id<>? LIMIT 1",
+                              (owner,thread['account_uid'],thread['peer_uid'],command_id)).fetchone()
             if busy:
                 return None
             thread = self.store._thread(tx, owner, row["thread_id"])
@@ -328,6 +414,8 @@ class Commands:
                 return False
             thread=self.store._thread(tx,owner,row['thread_id'])
             if row['account_epoch']!=self.store.account_epoch(tx,owner,thread['account_uid'],workbench_id=thread.get('workbench_id') or ''):return False
+            if tx.execute("SELECT 1 FROM xj2_command c JOIN xj2_thread t ON t.thread_id=c.thread_id WHERE t.owner_id=? AND t.account_uid=? AND t.peer_uid=? AND c.state IN ('PENDING','UNKNOWN') AND c.command_id<>? LIMIT 1",
+                          (owner,thread['account_uid'],thread['peer_uid'],command_id)).fetchone():return False
             reason = self._scope_gate(tx, owner, row["member_id"], json.loads(row["basis_json"]), json.loads(row["body_json"]), command_id=command_id)
             if reason or row["expires_at"] <= self.store.clock():
                 tx.execute("UPDATE xj2_command SET cancel_requested=1 WHERE command_id=?", (command_id,))
@@ -349,7 +437,7 @@ class Commands:
             message_id = "out_" + row["command_id"]
             revision = thread["ingest_revision"] + 1
             old_epoch=row['account_epoch']<self.store.account_epoch(tx,owner,thread['account_uid'],workbench_id=thread.get('workbench_id') or '')
-            retired=self.store.group_is_retired(tx,owner,row['group_id'])
+            retired=self._retired(tx,owner,row)
             tx.execute("INSERT INTO xj2_message(message_id,thread_id,event_id,content_hash,source_seq,ingest_revision,direction,kind,text,native_id,occurred_at,received_at,trade_day,historical) VALUES(?,?,?,?,?,?,'out','message',?,?,?,?,?,?)",
                        (message_id, row["thread_id"], "command:" + row["command_id"], row["content_hash"], -1, revision,
                         body["text"], native_id, occurred_at, self.store.clock(), basis["trade_day"],int(old_epoch or retired)))
@@ -392,8 +480,13 @@ class Commands:
             result = json.loads(row["result_json"])
             receipt = {"status": status, "evidence": evidence, "native_id": native_id}
             receipts = list(result.get("receipts", []))
-            if receipt in receipts:
+            receipt_id=hashlib.sha256(encoded([owner,command_id,receipt]).encode()).hexdigest()
+            if receipt in receipts or tx.execute("SELECT 1 FROM xj2_audit WHERE audit_id=? AND owner_id=? AND kind='native_receipt' AND entity_id=?",(receipt_id,owner,command_id)).fetchone():
                 return row["state"]
+            # The compact projection is bounded; original evidence and replay
+            # identity survive there being more than 64 subsequent observations.
+            tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES(?,?,?,?,?,?)',
+                       (receipt_id,owner,'native_receipt',command_id,self.store.clock(),encoded({**receipt,'occurred_at':occurred_at})))
             native_conflict = status == "SENT" and row["native_id"] is not None and row["native_id"] != native_id
             notice_reason=None;notice_candidate=False
             if status == "SENT" and row["native_id"] is None:
@@ -402,14 +495,21 @@ class Commands:
                     notice_candidate=True
                     notice_reason=self._handoff_receipt_control(tx,owner,row,basis,body)
                 self._record_native_send(tx, owner, row, native_id, stamp)
-                tx.execute("UPDATE xj2_command SET native_id=?,sent_at=? WHERE command_id=?", (native_id, stamp, command_id))
+                verified_stamp=stamp if occurred_at is not None and 0 < row['created_at'] <= stamp <= self.store.clock() else None
+                tx.execute("UPDATE xj2_command SET native_id=?,sent_at=? WHERE command_id=?", (native_id, verified_stamp, command_id))
             terminal = {"SENT", "FAILED", "CANCELLED"}
             known = set(result.get("terminal_statuses", []))
             if row["state"] in terminal:
                 known.add(row["state"])
             if status in terminal:
                 known.add(status)
-            conflict = bool(result.get("conflict")) or len(known) > 1 or native_conflict
+            adjudication=result.get('adjudication',{})
+            if adjudication.get('active'):
+                conflict = status in terminal and (status!=adjudication['status'] or
+                    status=='SENT' and native_id!=adjudication.get('native_id'))
+                if conflict:adjudication['active']=False
+            else:
+                conflict = bool(result.get("conflict")) or len(known) > 1 or native_conflict
             if conflict:
                 final = "UNKNOWN"
             elif row["state"] in terminal and status == "UNKNOWN":
@@ -418,13 +518,21 @@ class Commands:
                 final = status
             receipts.append(receipt)
             result.update({"receipts": receipts[-64:], "terminal_statuses": sorted(known),
-                           "conflict": conflict, "native_id_conflict": bool(result.get("native_id_conflict")) or native_conflict})
+                           "conflict": bool(result.get('conflict')) or conflict, "native_id_conflict": bool(result.get("native_id_conflict")) or native_conflict})
             tx.execute("UPDATE xj2_command SET state=?,result_json=? WHERE command_id=?", (final, encoded(result), command_id))
             if final in terminal:
                 tx.execute("UPDATE xj2_peer SET pending_command_id=NULL WHERE pending_command_id=?", (command_id,))
-            if conflict:
-                tx.execute("UPDATE xj2_peer SET send_allowed=0,control_version=control_version+1 WHERE member_id=?", (row["member_id"],))
-                self.store._cancel_commands(tx, member_id=row["member_id"], reason="CONFLICTING_NATIVE_EVIDENCE")
+            retired=self._retired(tx,owner,row)
+            if conflict or retired and final in terminal:
+                peers=tx.execute('SELECT p.member_id,p.group_id FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id WHERE t.owner_id=? AND t.account_uid=? AND t.peer_uid=?',
+                                 (owner,thread['account_uid'],thread['peer_uid'])).fetchall()
+                for peer in peers:
+                    # Retirement already fenced the original scope. A late
+                    # terminal receipt pauses any replacement scope, without
+                    # rewriting the old authorization history again.
+                    if retired and not conflict and peer['group_id']==row['group_id']:continue
+                    tx.execute('UPDATE xj2_peer SET send_allowed=0,control_version=control_version+1 WHERE member_id=?',(peer['member_id'],))
+                    self.store._cancel_commands(tx,member_id=peer['member_id'],reason='CONFLICTING_NATIVE_EVIDENCE' if conflict else 'RETIRED_COMMAND_RECONCILED')
             if notice_candidate:
                 applied=final=='SENT' and not conflict and notice_reason is None
                 if applied:

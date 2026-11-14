@@ -338,6 +338,11 @@ def deploy(bundle, prefix, *, apply=False, manager_factory=None, mount_function=
             raise IncrementalError('INSTALLED_RELEASE_CHANGED_DURING_CHECK')
         result = None
         try:
+            if meta.get('independent_upgrade_control'):
+                from install_upgrade_control import install as install_control
+                report['control'] = install_control(Path(bundle), prefix, config_dir=config_root)
+                if common.config_fingerprint(cfg) != before:
+                    raise IncrementalError('CONFIG_CHANGED_BEFORE_MIGRATION')
             if automatic:
                 with ctl.lock():
                     ctl.ensure_idle()

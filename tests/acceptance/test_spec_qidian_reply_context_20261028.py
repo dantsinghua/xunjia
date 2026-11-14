@@ -95,10 +95,11 @@ def git(*args):
 
 @functools.lru_cache(maxsize=None)
 def head_module(relative, name):
-    """Pre-batch module executed from git HEAD as a byte oracle."""
+    """Execute the immutable pre-batch baseline, independent of later commits."""
+    baseline = 'ff3d14e3dfdf13c83439707fb2e17218c63a8aad'
     module = types.ModuleType(name)
     module.__file__ = str(ROOT / relative)
-    exec(compile(git('show', 'HEAD:' + relative), 'HEAD:' + relative, 'exec'), module.__dict__)
+    exec(compile(git('show', baseline + ':' + relative), baseline + ':' + relative, 'exec'), module.__dict__)
     return module
 
 
