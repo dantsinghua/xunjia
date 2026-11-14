@@ -233,6 +233,13 @@ def plan_fresh(before, *, quote_enabled=False):
         qualified = sql.replace("CREATE TABLE IF NOT EXISTS " + table,
                                 "CREATE TABLE IF NOT EXISTS `xunjia_business`." + identifier(table), 1)
         steps.append({"kind": "create_table", "object": table, "sql": qualified})
+    # Use the same additive QA schema as incremental upgrades. App construction
+    # requires these tables even before the first QA request is received.
+    from qa_history_migration import statements as qa_statements
+    for table, sql in qa_statements().items():
+        steps.append({"kind": "create_table", "object": table, "sql": sql})
+    steps.append({"kind": "initialize_qa_history", "object": "xj2_qa_meta",
+                  "sql": "INSERT IGNORE INTO `xunjia_business`.`xj2_qa_meta` (`key`,`value`) VALUES ('created_at',UNIX_TIMESTAMP())"})
     if quote_enabled:
         steps.extend(quote_statements())
     return {"database": DATABASE, "preserve_history": False, "quote_enabled": quote_enabled,
@@ -335,8 +342,13 @@ def verify_fresh(connection, *, quote_enabled=False):
     health = schema_health(repository)
     if not health.get("ready"):
         raise UpgradeError("FRESH_SCHEMA_HEALTH_FAILED")
+    from qa_history_migration import SCHEMA as qa_schema, inspect as inspect_qa
+    if set(inspect_qa(connection)) != set(qa_schema):
+        raise UpgradeError("FRESH_QA_SCHEMA_HEALTH_FAILED")
+    from server.qa_history import OceanBaseHistory
+    OceanBaseHistory(repository.db)
     rows = query(connection, "SELECT TABLE_NAME,TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA=%s", (DATABASE,))
-    expected = {(table, "BASE TABLE") for table in TABLES}
+    expected = {(table, "BASE TABLE") for table in (*TABLES, *qa_schema)}
     if quote_enabled:
         expected |= {(table, "BASE TABLE") for table in QB_TABLES} | {(QB_VIEW, "VIEW")}
     if {(row["TABLE_NAME"], row["TABLE_TYPE"]) for row in rows} != expected:
@@ -407,10 +419,11 @@ def run_fresh(values, evidence_dir, *, apply=False, connect=None, service="xunji
             apply_plan(connection, plan, evidence)
             health = verify_fresh(connection, quote_enabled=qb)
             atomic_json(evidence / "schema-health.json", health)
+            table_count = sum(step['kind'] == 'create_table' for step in plan['steps'])
             result = {"status": "FRESH_SCHEMA_VERIFIED", "database": DATABASE,
-                      "ddl_executed": len(plan["steps"]), "tables": len(TABLES), "history_preserved": False}
+                      "ddl_executed": len(plan["steps"]), "tables": table_count, "history_preserved": False}
             if qb:
-                result.update(tables=len(TABLES) + len(QB_TABLES), views=1,
+                result.update(views=1,
                               quote_schema_ready=True, dictionary_ready=False,
                               quote_status="REAL_DICTIONARY_IMPORT_REQUIRED")
             atomic_json(state_path, {"status": "VERIFIED", "evidence": str(evidence), "at": time.time()})

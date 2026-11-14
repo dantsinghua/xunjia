@@ -22,6 +22,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import threading
 import time
 from functools import wraps
@@ -231,26 +232,50 @@ class QBSource:
         row = named[0][2] if sized else fallback_row
         return {"yield": target, "vol": vol, "side": "/".join(names), "row": row}
 
-    def _best_of(self, rows: list[dict]) -> dict | None:
-        bb = self._best_side(rows, "bid_yield", "bid_vol", pick_max=False)
-        bo = self._best_side(rows, "ofr_yield", "ofr_vol", pick_max=True)
-        if bb is None and bo is None:
+    @staticmethod
+    def _clearing(raw):
+        # A missing label is not T+1 or variable settlement. Relative-day
+        # wording needs a dated calendar contract before it can be compared.
+        text = str(raw or '')
+        if any(word in text for word in ('明天', '后天', '明日', '次日')):
             return None
-        vol_str = ((bb or {}).get("row") or {}).get("bid_vol_str") or ((bo or {}).get("row") or {}).get("ofr_vol_str") or ""
-        pending = ((bb and bb["row"].get("bid_pending")) or (bo and bo["row"].get("ofr_pending")))
-        times = [r["update_time"] for r in rows if r.get("update_time")]
+        labels = set(re.findall(r'(?<![0-9A-Za-z])\+(?:[0-9]+|N)(?![0-9A-Za-z])', text.upper()))
+        return next(iter(labels)) if len(labels) == 1 else None
+
+    def _best_of(self, rows: list[dict]) -> dict | None:
+        # Keep each side in its native settlement bucket before any price or
+        # size aggregation. The table remains one bond/one selected settlement.
+        clearings = list(dict.fromkeys(self._clearing(r.get(side+'_vol_str'))
+                                      for r in rows for side in ('bid', 'ofr')))
+        times = [r['update_time'] for r in rows if r.get('update_time')]
         issue = max(times) if times else None
-        return {
-            "best_bid": bb["yield"] if bb else None,
-            "best_bid_vol": bb["vol"] if bb else None,
-            "best_bid_side": bb["side"] if bb else None,
-            "best_ofr": bo["yield"] if bo else None,
-            "best_ofr_vol": bo["vol"] if bo else None,
-            "best_ofr_side": bo["side"] if bo else None,
-            "firmness": "请示盘" if pending else "实盘",
-            "clearing": "+0" if "+0" in vol_str and "明天" not in vol_str else "+1",
-            "issue_time": int(issue.timestamp() * 1000) if issue else int(time.time() * 1000),
-        }
+        issue_ms = int(issue.timestamp()*1000) if issue else int(time.time()*1000)
+        groups = []
+        for clearing in clearings:
+            bb = self._best_side([r for r in rows if self._clearing(r.get('bid_vol_str')) == clearing],
+                                 'bid_yield', 'bid_vol', pick_max=False)
+            bo = self._best_side([r for r in rows if self._clearing(r.get('ofr_vol_str')) == clearing],
+                                 'ofr_yield', 'ofr_vol', pick_max=True)
+            if bb is None and bo is None:
+                continue
+            groups.append({
+                'best_bid': bb['yield'] if bb else None,
+                'best_bid_vol': bb['vol'] if bb else None,
+                'best_bid_side': bb['side'] if bb else None,
+                'best_ofr': bo['yield'] if bo else None,
+                'best_ofr_vol': bo['vol'] if bo else None,
+                'best_ofr_side': bo['side'] if bo else None,
+                'firmness': '请示盘' if ((bb and bb['row'].get('bid_pending')) or (bo and bo['row'].get('ofr_pending'))) else '实盘',
+                'clearing': clearing, 'issue_time': issue_ms,
+            })
+        if not groups:
+            return None
+        bids = [g for g in groups if g['best_bid'] is not None]
+        # Preserve yield direction and a deterministic existing-order tie break.
+        default = (min(bids, key=lambda g: (g['best_bid'], -(g['best_bid_vol'] or 0))) if bids
+                   else max(groups, key=lambda g: (g['best_ofr'], g['best_ofr_vol'] or 0)))
+        variants = {g['clearing'] or 'unknown': g for g in groups}
+        return {**default, 'settlement_quotes': json.dumps(variants, ensure_ascii=False, sort_keys=True, separators=(',', ':'))}
 
     def _best(self, uni: int) -> dict | None:
         return self._best_of(list(self.book.get(uni, {}).values()))
@@ -286,7 +311,8 @@ class QBSource:
             best = self._best_of([row])
             if not best:
                 continue
-            if not self._matches_groups(uni, best.get("clearing") or "+1", groups):
+            best = db.project_settlement(best, db.requested_clearings({'chips': {}, 'groups': groups}))
+            if not self._matches_groups(uni, best.get("clearing"), groups):
                 continue
             items.append((int(best["issue_time"]), int(uni), best))
         items.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -394,7 +420,9 @@ class QBSource:
                 for uni in self.book:
                     previous = self.last_best.get(uni)
                     best = self._best(uni)
-                    if previous and best and any(best.get(k) != previous[db.DYN_COLS.index(k)] for k in source_columns):
+                    if previous and best and (len(previous) != len(db.DYN_COLS)+5
+                            or best.get('settlement_quotes') != previous[db.DYN_COLS.index('settlement_quotes')]
+                            or any(best.get(k) != previous[db.DYN_COLS.index(k)] for k in source_columns)):
                         force.add(uni)
             rows = self._fetch()
             with db.transaction() as c:
@@ -476,12 +504,12 @@ class QBSource:
                 times = [r["update_time"] for r in self.book.get(u, {}).values() if r.get("update_time")]
                 issue = max(times) if times else dt.datetime.now()
                 best = {k: None for k in db.DYN_COLS if k.startswith("best_") or k == "firmness"}
-                best.update(clearing="+1", issue_time=int(issue.timestamp() * 1000))
+                best.update(clearing=None, settlement_quotes='{}', issue_time=int(issue.timestamp() * 1000))
             key = tuple(best.get(k) for k in db.DYN_COLS) + (best["issue_time"], it.get("ib"), it.get("ibv"), it.get("io"), it.get("iov"))
             if u not in force and self.last_best.get(u) == key:
                 continue
             self.last_best[u] = key
-            q = {"bond_uni_code": str(u), "group_name": db.clearing_group(best.get("clearing", "+1")),
+            q = {"bond_uni_code": str(u), "group_name": db.clearing_group(best.get("clearing")),
                  "status": "待询价", "ib": it.get("ib"), "ibv": it.get("ibv"),
                  "io": it.get("io"), "iov": it.get("iov"), **best, "cap_ms": cap.get(u)}
             quotes.append(q)
@@ -512,19 +540,25 @@ class QBSource:
         quotes = []
         for bid, r in sorted(self.book[u].items()):
             best = self._best_of([r]) or {}
-            quotes.append({
-                "channel": self.broker_name(bid),
-                "best_bid": best.get("best_bid"), "best_bid_vol": best.get("best_bid_vol"),
-                "best_bid_side": best.get("best_bid_side"),
-                "best_ofr": best.get("best_ofr"), "best_ofr_vol": best.get("best_ofr_vol"),
-                "best_ofr_side": best.get("best_ofr_side"),
-                "firmness": best.get("firmness"),
-                "clearing": best.get("clearing"),
-                "updated_at": r["update_time"].timestamp() if r.get("update_time") else None,
-                "bid_vol_str": r.get("bid_vol_str"), "ofr_vol_str": r.get("ofr_vol_str"),
-                "bid_quote_type": r.get("bid_quote_type"), "ofr_quote_type": r.get("ofr_quote_type"),
-                "bid_net_price": self._f(r.get("bid_net_price")), "ofr_net_price": self._f(r.get("ofr_net_price")),
-            })
+            for best in (db.settlement_quotes(best.get('settlement_quotes')).values() or [best]):
+                quotes.append({
+                    "channel": self.broker_name(bid)+" · "+(best.get("clearing") or "清算未知"),
+                    "best_bid": best.get("best_bid"), "best_bid_vol": best.get("best_bid_vol"),
+                    "best_bid_side": best.get("best_bid_side"),
+                    "best_ofr": best.get("best_ofr"), "best_ofr_vol": best.get("best_ofr_vol"),
+                    "best_ofr_side": best.get("best_ofr_side"),
+                    "firmness": best.get("firmness"),
+                    "clearing": best.get("clearing"),
+                    "settlement_quotes": db.settlement_quotes(best.get('settlement_quotes')),
+                    "bid_clearing": self._clearing(r.get('bid_vol_str')),
+                    "ofr_clearing": self._clearing(r.get('ofr_vol_str')),
+                    "raw_bid_yield": self._f(r.get('bid_yield')), "raw_ofr_yield": self._f(r.get('ofr_yield')),
+                    "raw_bid_vol": self._f(r.get('bid_vol')), "raw_ofr_vol": self._f(r.get('ofr_vol')),
+                    "updated_at": r["update_time"].timestamp() if r.get("update_time") else None,
+                    "bid_vol_str": r.get("bid_vol_str"), "ofr_vol_str": r.get("ofr_vol_str"),
+                    "bid_quote_type": r.get("bid_quote_type"), "ofr_quote_type": r.get("ofr_quote_type"),
+                    "bid_net_price": self._f(r.get("bid_net_price")), "ofr_net_price": self._f(r.get("ofr_net_price")),
+                })
         trades, intra_bid, intra_ofr, intra_val = [], [], [], []
         today = dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
         with self._c().cursor() as c:
@@ -535,14 +569,14 @@ class QBSource:
                                "mark": "TRD", "deal_type": dtp,  # Native direction code is not yet verified.
                                "yield": self._f(y), "vol_wan": None})
             # 盘中:该券各经纪商报价流水(今日),按时间取 bid/ofr 与中债估值
-            c.execute("SELECT update_time, bid_yield, ofr_yield, cnbd_yield_mat, bid_quote_type, ofr_quote_type FROM qb_live_best_quote "
+            c.execute("SELECT update_time, bid_yield, ofr_yield, cnbd_yield_mat, bid_quote_type, ofr_quote_type, bid_vol_str, ofr_vol_str FROM qb_live_best_quote "
                       "WHERE bond_uni_code=%s AND update_time >= %s ORDER BY update_time DESC,id DESC LIMIT 2000", (u, today))
-            for t, by, oy, vy, bt, ot in reversed(c.fetchall()):
+            for t, by, oy, vy, bt, ot, bc, oc in reversed(c.fetchall()):
                 ts = t.timestamp()
                 if by is not None and bt in (1, 3):
-                    intra_bid.append({"t": ts, "y": float(by)})
+                    intra_bid.append({"t": ts, "y": float(by), "clearing": self._clearing(bc)})
                 if oy is not None and ot in (1, 3):
-                    intra_ofr.append({"t": ts, "y": float(oy)})
+                    intra_ofr.append({"t": ts, "y": float(oy), "clearing": self._clearing(oc)})
                 if vy is not None:
                     intra_val.append({"t": ts, "y": float(vy)})
         return {"uni": u, "quotes": quotes, "trades": trades,

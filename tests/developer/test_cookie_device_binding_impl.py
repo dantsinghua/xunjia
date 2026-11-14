@@ -62,6 +62,8 @@ def test_matching_explicit_device_is_accepted(tmp_path):
 def test_loading_older_saved_cookie_derives_device_without_disk_mutation(tmp_path):
     (tmp_path / 'cookie.txt').write_text('sid=synthetic; device_id=synthetic-current')
     (tmp_path / 'device_id.txt').write_text('synthetic-stale')
+    (tmp_path / 'cookie.txt').chmod(0o600)
+    (tmp_path / 'device_id.txt').chmod(0o600)
     assert load_for_probe(tmp_path)[1] == 'synthetic-current'
     assert (tmp_path / 'device_id.txt').read_text() == 'synthetic-stale'
 
@@ -69,7 +71,10 @@ def test_loading_older_saved_cookie_derives_device_without_disk_mutation(tmp_pat
 class Socket:
     async def __aenter__(self): return self
     async def __aexit__(self, *args): return False
-    async def recv(self): return b'synthetic'
+    async def send(self, payload): pass
+    async def recv(self):
+        from collector import qb_ws
+        return qb_ws.encode_packet(5, ack_id=1)
 
 
 @pytest.mark.parametrize('device,success', [('', True), ('synthetic-device', True), ('synthetic-conflict', False)])

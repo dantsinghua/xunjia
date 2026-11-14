@@ -204,6 +204,8 @@ def test_collector_uses_configured_directory_and_sid(tmp_path, monkeypatch):
     (tmp_path / 'cookie.txt').write_text('x=1; other_sid=ignored')
     (tmp_path / 'sid.txt').write_text('fresh-session')
     (tmp_path / 'device_id.txt').write_text('fake-device')
+    for name in ('cookie.txt', 'sid.txt', 'device_id.txt'):
+        (tmp_path / name).chmod(0o600)
     cookie, device = qb_gateway.load_creds()
     assert cookie == 'x=1; other_sid=ignored; sid=fresh-session'
     assert device == 'fake-device'

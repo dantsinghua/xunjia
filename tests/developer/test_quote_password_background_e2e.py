@@ -2,6 +2,8 @@
 import asyncio
 import json
 import time
+from types import SimpleNamespace
+import httpx
 
 from fastapi.testclient import TestClient
 
@@ -45,14 +47,15 @@ def test_password_collector_keeps_running_after_portal_logout_and_process_restar
     app, control = _app(tmp_path, session=session, login=login, clock=lambda: now[0])
     with TestClient(app) as client:
         headers = {'Authorization': 'Bearer ' + app.state.auth.issue_token(AuthUser('alice', 'Alice'))}
-        saved = client.put('/api/im/quote', json={'account': 'anlin9', 'password': 'synthetic-pass'},
+        saved = client.put('/api/im/quote', json={'account': 'anlin9', 'password': 'synthetic-pass',
+                           'expected_revision': control.status('alice')['revision']},
                            headers=headers)
         assert saved.status_code == 200, saved.text
         body = saved.json()['data']
         assert body['password_set'] and body['configured'] and body['collector_state'] == 'stopped'
         assert 'synthetic-pass' not in saved.text
         assert logins == [('anlin9', 'synthetic-pass')]
-        started = client.post('/api/im/quote/start', headers=headers)
+        started = client.post('/api/im/quote/start', json={'expected_revision': body['revision']}, headers=headers)
         assert started.status_code == 200, started.text
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline and len([x for x in ticks if x != 'closed']) < 3:
@@ -91,8 +94,11 @@ def test_password_collector_keeps_running_after_portal_logout_and_process_restar
         assert logins == [('anlin9', 'synthetic-pass')]
 
 
-def test_innodealing_session_expiry_relogs_without_portal_user(tmp_path):
+def test_innodealing_cookie_rejection_relogs_without_portal_user(tmp_path, monkeypatch):
     import asyncio
+    import server.quote_control as control_module
+    monotonic = [1000.0]
+    monkeypatch.setattr(control_module, 'time', SimpleNamespace(time=time.time, monotonic=lambda: monotonic[0]))
     rounds = {'n': 0}
     logins = []
 
@@ -103,7 +109,9 @@ def test_innodealing_session_expiry_relogs_without_portal_user(tmp_path):
     async def session(values, update):
         rounds['n'] += 1
         if rounds['n'] == 1:
-            raise QuoteAuthenticationError('QUOTE_TOKEN_MISSING')
+            request = httpx.Request('GET', 'https://synthetic.invalid/token')
+            raise httpx.HTTPStatusError('synthetic explicit rejection', request=request,
+                                        response=httpx.Response(401, request=request))
         assert values['sid'] == 'refresh-2'
         update(state='streaming')
         await asyncio.Event().wait()
@@ -111,9 +119,12 @@ def test_innodealing_session_expiry_relogs_without_portal_user(tmp_path):
     app, control = _app(tmp_path, session=session, login=login, clock=lambda: 1_800_000_000)
     with TestClient(app) as client:
         headers = {'Authorization': 'Bearer ' + app.state.auth.issue_token(AuthUser('alice', 'Alice'))}
-        assert client.put('/api/im/quote', json={'account': 'anlin9', 'password': 'synthetic-pass'},
+        assert client.put('/api/im/quote', json={'account': 'anlin9', 'password': 'synthetic-pass',
+                          'expected_revision': control.status('alice')['revision']},
                           headers=headers).status_code == 200
-        assert client.post('/api/im/quote/start', headers=headers).status_code == 200
+        monotonic[0] += 61  # Preserve the real password rate gate without a wall-clock sleep.
+        assert client.post('/api/im/quote/start', json={'expected_revision': control.status('alice')['revision']},
+                           headers=headers).status_code == 200
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline and control.status('system')['collector_state'] != 'streaming':
             time.sleep(0.01)

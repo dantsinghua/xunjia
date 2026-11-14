@@ -230,6 +230,7 @@ def upgrade(tmp_path, monkeypatch):
     ('2026-10-31T15:59:59', 0), ('2026-10-31T23:59:59', 0),
 ])
 def test_shanghai_midnight_window_and_business_hours_never_catch_up(upgrade, local, expected):
+    automation.save_schedule(upgrade.control, OWNER, {'enabled': True})
     upgrade.now[0] = shanghai(local)
     automation.tick(upgrade.control, now=upgrade.now[0])
     assert len(upgrade.launches) == expected
@@ -237,6 +238,7 @@ def test_shanghai_midnight_window_and_business_hours_never_catch_up(upgrade, loc
 
 
 def test_schedule_is_once_per_day_across_restart_and_concurrent_ticks(upgrade):
+    automation.save_schedule(upgrade.control, OWNER, {'enabled': True})
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(lambda _: automation.tick(upgrade.control, now=upgrade.now[0]), range(2)))
     assert len(upgrade.launches) == 1
@@ -253,6 +255,7 @@ def test_schedule_is_once_per_day_across_restart_and_concurrent_ticks(upgrade):
 
 @pytest.mark.parametrize('state', [*ACTIVE, 'unknown'])
 def test_manual_active_or_unknown_blocks_automatic_without_consuming_day(upgrade, state):
+    automation.save_schedule(upgrade.control, OWNER, {'enabled': True})
     upgrade.control.start(OWNER)
     store = upgrade.control.store()
     store.update(store.latest()['id'], state)

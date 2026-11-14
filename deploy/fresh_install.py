@@ -3,7 +3,7 @@
 Database mutation runs only in the newly installed interpreter. This controller
 uses the standard library and never imports a database driver or old site config.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import fcntl
 import hashlib
 import json
@@ -109,15 +109,21 @@ def reject_mounts(prefix):
             raise DeployError('FRESH_PREFIX_CONTAINS_MOUNT')
 
 
-def verify_old_prefix(prefix):
+def verify_old_prefix(prefix, *, control_unit_dir=None):
     if not prefix.exists():
         return None
     original = identity(prefix)
     reject_mounts(prefix)
     allowed = {'app', 'venv', 'python', 'config', 'state', 'current', 'releases',
-               'backups', 'deployments', 'logs', '.xunjia-deploy.lock'}
+               'backups', 'deployments', 'logs', 'control', '.xunjia-deploy.lock', '.xunjia-incremental.lock'}
     if any(path.name not in allowed for path in prefix.iterdir()):
         raise DeployError('FRESH_UNKNOWN_PREFIX_CONTENT')
+    if (prefix / 'control').exists() or (prefix / 'control').is_symlink():
+        from install_upgrade_control import _existing_control, CONTROL_UNIT_DIR
+        _existing_control(prefix, Path(control_unit_dir) if control_unit_dir is not None else CONTROL_UNIT_DIR)
+    incremental_lock = prefix / '.xunjia-incremental.lock'
+    if incremental_lock.is_symlink() or incremental_lock.exists() and not incremental_lock.is_file():
+        raise DeployError('FRESH_DIRECTORY_IDENTITY_INVALID')
     app = prefix / 'app/server/app.py'
     python = prefix / 'venv/bin/python'
     nested = prefix / 'app/app/server/app.py'
@@ -169,7 +175,49 @@ def verify_database_history(prefix):
             raise DeployError('FRESH_DATABASE_RECONCILIATION_REQUIRED')
 
 
-def plan(manager):
+def require_upgrade_idle(prefix):
+    # Load the same read-only barrier in both source and packaged app layouts;
+    # importing the application or creating a second upgrade ledger is forbidden.
+    import importlib.util
+    root = Path(__file__).resolve().parents[1]
+    source = root / 'app/server/upgrade_barrier.py'
+    if not source.is_file():source = root / 'server/upgrade_barrier.py'
+    if not source.is_file():raise DeployError('FRESH_UPGRADE_BARRIER_UNAVAILABLE')
+    spec = importlib.util.spec_from_file_location('xunjia_fresh_upgrade_barrier', source)
+    barrier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(barrier)
+    try:blockers = barrier.deployment_blockers(prefix)
+    except (OSError, ValueError):raise DeployError('FRESH_UPGRADE_UNRESOLVED') from None
+    if blockers:
+        first = blockers[0]
+        raise DeployError('FRESH_UPGRADE_UNRESOLVED',
+                          str(first.get('job_id') or first.get('record') or 'ledger')+' '+first['code'])
+
+
+@contextmanager
+def fresh_upgrade_guard(prefix):
+    """Keep old worker/apply admission locked through isolation and completion."""
+    if not prefix.exists():
+        yield
+        return
+    with ExitStack() as locks:
+        try:
+            for path in (prefix / 'state/upgrade/operation.lock', prefix / '.xunjia-incremental.lock'):
+                if path.parent.resolve() != path.parent:raise DeployError('FRESH_UPGRADE_LOCK_UNPROVEN')
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                locks.callback(os.close, fd)
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                    raise DeployError('FRESH_UPGRADE_LOCK_UNPROVEN')
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:raise DeployError('FRESH_UPGRADE_BUSY') from None
+        except OSError:raise DeployError('FRESH_UPGRADE_LOCK_UNPROVEN') from None
+        require_upgrade_idle(prefix)
+        yield
+
+
+def plan(manager, *, control_unit_dir=None):
     prefix = safe_prefix(manager.prefix)
     safe_service(manager.service.name)
     if not re.fullmatch(r'/[A-Za-z0-9_./-]+', str(prefix)):
@@ -212,7 +260,8 @@ def plan(manager):
         if not source.is_file() or source.is_symlink():
             raise DeployError('FRESH_SITE_CONFIG_MISSING', key)
     verify_database_history(prefix)
-    original = verify_old_prefix(prefix)
+    require_upgrade_idle(prefix)
+    original = verify_old_prefix(prefix, control_unit_dir=control_unit_dir)
     verify_service(manager)
     verify_port(manager, values)
     return version, values, original, config_fingerprint(bundle / 'config')
@@ -303,16 +352,17 @@ def remove_isolated(path, expected, parent):
     fsync_dir(parent)
 
 
-def run_fresh_install(manager, *, apply=False):
-    version, values, original, fingerprint = plan(manager)
+def run_fresh_install(manager, *, apply=False, control_unit_dir=None):
+    options = {'control_unit_dir': control_unit_dir} if control_unit_dir is not None else {}
+    version, values, original, fingerprint = plan(manager, **options)
     if not apply:
         return {'mode': 'check', 'status': 'fresh_plan_valid', 'build_id': version['build_id'],
                 'database': 'xunjia_business', 'prefix': str(manager.prefix),
                 'service': manager.service.name, 'old_prefix_present': original is not None}
     require_system()
-    with fresh_lock(manager.prefix):
+    with fresh_lock(manager.prefix), fresh_upgrade_guard(manager.prefix):
         # Re-read all mutable site input and ownership immediately before stopping.
-        version, values, original, fingerprint = plan(manager)
+        version, values, original, fingerprint = plan(manager, **options)
         evidence = Path(tempfile.mkdtemp(prefix='.xunjia-fresh-evidence-', dir=manager.prefix.parent))
         os.chmod(evidence, 0o700)
         record = {'operation': 'fresh-install', 'build_id': version['build_id'],
@@ -327,6 +377,10 @@ def run_fresh_install(manager, *, apply=False):
         isolated = None
         stopped = False
         try:
+            from install_upgrade_control import stop_existing_control
+            phase('CONTROL_STOPPING')
+            record['previous_control'] = stop_existing_control(manager.prefix, unit_dir=control_unit_dir)
+            phase('CONTROL_STOPPED')
             phase('STOPPING')
             if manager.service.exists():
                 manager.service.stop()
@@ -365,6 +419,9 @@ def run_fresh_install(manager, *, apply=False):
                 phase('DATABASE_APPLYING')
                 database_step(manager, evidence, True)
                 phase('DATABASE_READY')
+                from full_install import prepare_full_control
+                record['upgrade_control'] = prepare_full_control(manager)
+                phase('CONTROL_READY')
                 verify_service(manager)
                 install_unit(manager)
                 manager.service.start()
@@ -375,7 +432,8 @@ def run_fresh_install(manager, *, apply=False):
                     remove_isolated(isolated, original, manager.prefix.parent)
                 phase('COMMITTED')
             return {'status': 'fresh_running_verified', 'build_id': version['build_id'],
-                    'evidence': str(evidence), 'old_prefix_removed': isolated is not None}
+                    'evidence': str(evidence), 'old_prefix_removed': isolated is not None,
+                    'upgrade_control': record['upgrade_control']}
         except BaseException as exc:
             # Never restore old code or old data after a fresh database operation.
             if stopped:

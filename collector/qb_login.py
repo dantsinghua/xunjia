@@ -15,7 +15,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36")
 
 
-class QuoteLoginError(RuntimeError):
+class QuoteLoginError(ValueError):
     """Username/password did not produce a usable DM session."""
 
 
@@ -41,6 +41,12 @@ def _request(client, method, url, headers, **kwargs):
         # Cookie domains belong to the website, not the TCP gateway address.
         response.request = original
         client.cookies.extract_cookies(response)
+    if response.status_code >= 500 or response.status_code == 429:
+        import httpx
+        raise httpx.HTTPStatusError('QUOTE_LOGIN_SERVICE_UNAVAILABLE',
+                                   request=httpx.Request(method,url),response=response)
+    if response.status_code in (401,403):
+        raise QuoteLoginError('登录认证被拒绝，请检查账号权限和密码')
     return response
 
 
@@ -51,8 +57,8 @@ def _error_text(response) -> str:
         location = str(headers.get("location") or "")
     text = getattr(response, "text", "") or ""
     match = re.search(r'id="errorTip"[^>]*>([^<]*)', text)
-    if match and match.group(1).strip():
-        return match.group(1).strip()
+    if match and match.group(1).strip() == '账号或密码错误':
+        return '账号或密码错误'
     if "error" in location:
         return "账号或密码错误"
     return "登录未获得会话，请检查用户名和密码"

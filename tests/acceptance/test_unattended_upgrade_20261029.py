@@ -89,7 +89,7 @@ def installed_case(unattended):
         if not source.is_file():
             source = old / name
         write(prefix, 'app/' + name, source.read_bytes())
-    write(prefix, 'config/xunjia.env', 'SYNTHETIC_CONFIG=preserve\n')
+    write(prefix, 'config/xunjia.env', 'SYNTHETIC_CONFIG=preserve\n').chmod(0o600)
     write(prefix, 'state/history', 'historical messages remain')
     config = old.parent / 'nginx'
     write(config, 'nginx.conf', f'events {{}}\nhttp {{\n include {config}/conf.d/*.conf;\n}}\n')
@@ -100,6 +100,7 @@ def installed_case(unattended):
 class Service:
     def __init__(self, events, stop_error=False):
         self.events, self.running, self.stop_error = events, True, stop_error
+        self.credentials_recovered = False
 
     def active(self):
         return self.running
@@ -110,18 +111,29 @@ class Service:
     def stop(self):
         self.events.append('stop')
         self.running = False
+        self.credentials_recovered = False
         if self.stop_error:
             raise RuntimeError('stop response lost after service stopped')
 
     def start(self):
+        assert self.credentials_recovered, 'Credentials must be recovered before restarting the old service'
         self.events.append('start')
         self.running = True
 
 
 class Controller:
-    def __init__(self, prefix, events, stop_error=False):
+    def __init__(self, prefix, events, stop_error=False, recovery_error=False):
         self.prefix, self.events = prefix, events
         self.service = Service(events, stop_error)
+        self.recovery_error = recovery_error
+
+    def recover_quote_credentials(self):
+        assert not self.service.active(), 'Credential recovery requires a stopped service'
+        self.events.append('recover-credentials')
+        if self.recovery_error:
+            raise RuntimeError('synthetic credential recovery failure')
+        self.service.credentials_recovered = True
+        return {'recovered': True}
 
     def preflight(self):
         return {}
@@ -167,25 +179,29 @@ def test_installed_code_drift_blocks_before_database_or_service(unattended, dama
     assert events == []
 
 
-def test_database_failure_recovers_original_service_without_switch(unattended):
+@pytest.mark.parametrize('recovery_error', [False, True])
+def test_database_failure_recovers_original_service_without_switch(unattended, recovery_error):
     capsule, bundle, prefix, config = installed_case(unattended)
     events = []
-    ctl = Controller(prefix, events)
+    ctl = Controller(prefix, events, recovery_error=recovery_error)
     def migrate(*_, apply):
         events.append('apply-db' if apply else 'check-db')
         if apply:
             assert not ctl.service.active()
             raise RuntimeError('synthetic DDL failure')
         return {'ddl_executed': False, 'status': 'MIGRATION_REQUIRED'}
-    with pytest.raises(RuntimeError, match='DDL failure'):
+    expected = 'credential recovery failure' if recovery_error else 'DDL failure'
+    with pytest.raises(RuntimeError, match=expected):
         capsule.deploy(bundle, prefix, apply=True, nginx_config=config,
                        manager_factory=lambda *_: ctl, database_function=migrate)
-    assert events == ['check-db', 'check-db', 'stop', 'apply-db', 'start']
-    assert ctl.service.active()
+    expected_events = ['check-db', 'check-db', 'stop', 'apply-db', 'recover-credentials']
+    assert events == expected_events + ([] if recovery_error else ['start'])
+    assert ctl.service.active() is (not recovery_error)
+    assert 'install' not in events and 'rollback' not in events
     assert (prefix / 'state/history').read_text() == 'historical messages remain'
 
 
-def test_failed_stop_response_recovers_original_service(unattended):
+def test_failed_stop_response_preserves_recovery_boundary_without_restart(unattended):
     capsule, bundle, prefix, config = installed_case(unattended)
     events = []
     ctl = Controller(prefix, events, stop_error=True)
@@ -195,7 +211,10 @@ def test_failed_stop_response_recovers_original_service(unattended):
     with pytest.raises(RuntimeError, match='stop response lost'):
         capsule.deploy(bundle, prefix, apply=True, nginx_config=config,
                        manager_factory=lambda *_: ctl, database_function=migrate)
-    assert ctl.service.active(), 'Failed stop must not leave the previously running service down'
+    # DPR01: an inactive main process does not prove residual writers stopped.
+    # Recovery must re-establish quiescence before a later restart.
+    assert not ctl.service.active()
+    assert 'start' not in events
     assert 'install' not in events
 
 

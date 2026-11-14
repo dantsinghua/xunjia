@@ -75,6 +75,12 @@ def input_files(root):
             if source.is_symlink() or not source.is_file():
                 raise DeployError('XUNJIA_MOUNT_CONFIG_MISSING','deploy/'+name)
             files['deploy/'+name]=source
+    if (root/'deploy/install_upgrade_control.py').is_file():
+        for name in ('upgrade-recovery.html', 'nginx-xunjia-locations.legacy.conf'):
+            source=root/'deploy'/name
+            if source.is_symlink() or not source.is_file():
+                raise DeployError('UPGRADE_CONTROL_ASSET_MISSING','deploy/'+name)
+            files['deploy/'+name]=source
     collector_source_manifest=root/'deploy/collector-qtrade-v22/manifest.json'
     if collector_source_manifest.is_file():
         files['deploy/collector-qtrade-v22/manifest.json']=collector_source_manifest
@@ -258,13 +264,15 @@ def render_package(output:Path,wheels:Path,arm_runtime:Path|None=None,collector_
              'python':'3.12','minimum_glibc':'2.28','architectures':['x86_64','aarch64'],
              'public_tools_require_token':False,'dify_admin_required':False,
              'collector_runtime':'collector-runtime/'+collector_wheel.name,
-             'customer_database_ddl_executed_by_installer':False,
+             'customer_database_ddl_executed_by_installer':{
+                 'install':'no_ddl','check_mode':'no_ddl',
+                 'fresh_install_apply':'explicit_recreation_of_xunjia_business_only',
+                 'incremental_apply':'declared_by_the_signed_incremental_manifest'},
              'live_chain_e2e':'not performed / not claimed'}
     if minimal_aarch64:
         version.update(package_profile='minimal-aarch64',architectures=['aarch64'],
                        archive_tests='Not included; deploy/06-check-runtime.sh verifies the installed runtime offline',
-                       database_deployment='Explicit fresh-install clears only xunjia_business and recreates current schema',
-                       customer_database_ddl_executed_by_installer='only with explicit fresh-install --apply')
+                       database_deployment='Explicit fresh-install clears only xunjia_business and recreates current schema')
     version['system_tar_required_for_bootstrap']=bootstrap_tools is None
     with tempfile.TemporaryDirectory(prefix='xunjia-build-batch1-') as tmp:
         stage=Path(tmp)/name;stage.mkdir()

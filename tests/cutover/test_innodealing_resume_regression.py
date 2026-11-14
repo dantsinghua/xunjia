@@ -5,6 +5,7 @@ These gates prove wiring and lifecycle, not authentication or live vendor traffi
 import asyncio
 from datetime import datetime
 import json
+import threading
 import time
 
 from fastapi.testclient import TestClient
@@ -23,7 +24,7 @@ from server.quote_runtime import QBMarket
 
 
 @pytest.mark.parametrize('failure,expected_state,expected_code', [
-    ('missing-token', 'auth_failed', 'QUOTE_AUTH_REJECTED'),
+    ('missing-token', 'retrying', 'QUOTE_TOKEN_MISSING'),
     ('network-timeout', 'retrying', 'QUOTE_CONNECTION_FAILED'),
 ])
 def test_authentication_envelope_and_network_failures_are_distinct(
@@ -54,9 +55,10 @@ def test_authentication_envelope_and_network_failures_are_distinct(
             await managed_session.collect(values, update, {})
 
         control = QuoteControl(directory=tmp_path, reader=object(),
-                               session=session, db_check=lambda: {'ok': True})
+                               session=session, db_check=lambda: {'ok': True},
+                               login=lambda *args: pytest.fail('Missing token or network error cannot imply password rejection'))
         try:
-            await control.start('manager')
+            await control.start('manager',{'expected_revision':control.status('manager')['revision']})
             for _ in range(100):
                 await asyncio.sleep(.01)
                 status = control.status('manager')
@@ -65,12 +67,7 @@ def test_authentication_envelope_and_network_failures_are_distinct(
             assert status['code'] == expected_code
             assert 'synthetic-review-secret' not in status['note']
             assert 'synthetic private diagnostic detail' not in status['note']
-            if failure == 'missing-token':
-                assert not status['collector_active']
-                # A rejected account can be corrected without a phantom live task.
-                await control.save('manager', {'cookie': 'sid=synthetic-corrected'})
-            else:
-                assert status['collector_active']
+            assert status['collector_active'], 'The existing Cookie remains eligible for bounded retry'
         finally:
             await control.stop('manager')
 
@@ -193,11 +190,13 @@ def test_current_environment_reaches_reader_after_module_import(recovery):
 def test_old_schema_saved_credentials_current_entrypoint_and_resume(recovery):
     database, make_app, folder = recovery
     sessions = {'started': 0, 'closed': 0}
+    session_started = threading.Event()
 
     async def session(values, update):
         assert qb_gateway.merge_sid(values['cookie'], values['sid']) == 'sid=synthetic-current'
         sessions['started'] += 1
         update(state='streaming')
+        session_started.set()
         try: await asyncio.Event().wait()
         finally: sessions['closed'] += 1
 
@@ -211,14 +210,15 @@ def test_old_schema_saved_credentials_current_entrypoint_and_resume(recovery):
         result = check_database()
         assert result['code'] == 'QUOTE_SCHEMA_MIGRATION_REQUIRED'
         for name in sorted(database.missing): assert name in result['note']
-        denied = client.post('/api/im/quote/start', headers=headers)
+        denied = client.post('/api/im/quote/start', json={'expected_revision': control.status('manager')['revision']}, headers=headers)
         assert denied.status_code == 400
         assert sessions['started'] == 0
         # Represent the explicitly applied three-column migration at the SQL seam.
         database.missing.clear()
         assert check_database()['code'] == 'QUOTE_DATABASE_READY'
         for _ in range(2):
-            assert client.post('/api/im/quote/start', headers=headers).status_code == 200
+            assert client.post('/api/im/quote/start', json={'expected_revision': control.status('manager')['revision']}, headers=headers).status_code == 200
+        assert session_started.wait(4), 'Accepted start must reach the real synthetic session'
         assert sessions['started'] == 1
         deadline = time.monotonic() + 4
         while True:
@@ -244,14 +244,18 @@ def test_old_schema_saved_credentials_current_entrypoint_and_resume(recovery):
             assert update['items'][0]['s']['windcode'] == row['code']
         assert client.post('/api/im/quote/stop', headers=headers).status_code == 200
         assert sessions['closed'] == 1
-        assert client.post('/api/im/quote/start', headers=headers).status_code == 200
+        session_started.clear()
+        assert client.post('/api/im/quote/start', json={'expected_revision': control.status('manager')['revision']}, headers=headers).status_code == 200
+        assert session_started.wait(4)
         assert sessions['started'] == 2
     # Service shutdown releases its lease but preserves the explicit resume intent.
     assert sessions['closed'] == 2
     assert json.loads((control.directory / 'collector-state.json').read_text()) == {'enabled': True}
     second = make_app()
     second.state.quote_control._session = session
+    session_started.clear()
     with TestClient(second) as client:
+        assert session_started.wait(4), 'Deferred startup must resume the persisted collector intent'
         for _ in range(2):
             status = client.get('/api/im/quote', headers=headers).json()['data']
             assert status['configured'] and status['collector_active'] and status['reader_configured']

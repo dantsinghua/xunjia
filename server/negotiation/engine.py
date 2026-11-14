@@ -698,20 +698,25 @@ class Engine:
         context['reconfirmation_sent_at']=waiting['sent_at'] if waiting else None
         actual=context['our_quote']
         actual['verified_sent']=False
+        actual['native_delivered']=False
         if all(actual.get(key) for key in ('command_id','message_id','native_id','price')):
-            sent=tx.execute("SELECT c.*,m.trade_day AS message_day,m.text AS message_text,m.native_id AS message_native,m.direction AS message_direction,m.thread_id AS message_thread FROM xj2_command c JOIN xj2_message m ON m.message_id=? JOIN xj2_command_member cm ON cm.command_id=c.command_id AND cm.member_id=? WHERE c.command_id=? AND c.thread_id=? AND c.state='SENT'",
+            sent=tx.execute("SELECT c.*,m.trade_day AS message_day,m.text AS message_text,m.native_id AS message_native,m.direction AS message_direction,m.thread_id AS message_thread,m.historical AS message_historical FROM xj2_command c JOIN xj2_message m ON m.message_id=? JOIN xj2_command_member cm ON cm.command_id=c.command_id AND cm.member_id=? WHERE c.command_id=? AND c.thread_id=? AND c.state='SENT'",
                 (actual['message_id'],mid,actual['command_id'],member['thread_id'])).fetchone()
             if sent:
                 sent=dict(sent);body=json.loads(sent['body_json'])
                 sent_price=body.get('scope_prices',{}).get(mid) or (body.get('our_price') if sent['member_id']==mid else None)
-                actual['verified_sent']=(body.get('kind')!='MANUAL' and sent_price==actual['price']
+                from .store import native_delivered, native_sent_at
+                actual['native_delivered']=(native_delivered(sent) and body.get('kind')!='MANUAL' and sent_price==actual['price']
                     and sent['native_id']==actual['native_id']==sent['message_native']
-                    and sent['message_direction']=='out' and sent['message_thread']==member['thread_id']
+                    and sent['message_direction']=='out' and sent['message_thread']==member['thread_id'] and not sent['message_historical']
                     and sent['message_text']==body.get('text') and sent['message_day']==group['trade_day']
                     and hashlib.sha256(encoded(body).encode()).hexdigest()==sent['content_hash']
                     and sent['account_epoch']==self.store.account_epoch(tx,owner,thread['account_uid'],
                         workbench_id=thread.get('workbench_id') or ''))
-                if actual['verified_sent']:actual['text']=body['text']
+                actual['verified_sent']=actual['native_delivered'] and native_sent_at(sent) is not None
+                if actual['native_delivered']:
+                    actual['text']=body['text']
+                    actual['sent_at']=native_sent_at(sent)
         context['quote_constraints']=self._quote_constraints(context)
         context['handoff_evidence']=self.commands._handoff_evidence(tx,mid,context['quotes'],actual,thread['analyzed_revision'])
         context['analysis_tool_results']=[]
@@ -870,7 +875,7 @@ class Engine:
                 if not isinstance(proposal,dict) or not isinstance(proposal.get('render_plan'),dict):
                     raise InvalidFact('Ordinary model SEND requires a source-bound natural reply plan')
                 body=self._validate_reply(context,proposal)
-                if (proposal.get('kind')=='REPLY' and context['our_quote'].get('verified_sent')
+                if (proposal.get('kind')=='REPLY' and context['our_quote'].get('native_delivered')
                         and body['text']==context['our_quote'].get('text')):
                     raise InvalidFact('Reply repeats the last verified native quotation')
             except Exception as exc:error=exc
@@ -952,10 +957,19 @@ class Engine:
         if self.client is None:return {'analyzed':0,'decided':0}
         if self.aggregation is None and not force:raise InvalidFact('AGGREGATION_MEASUREMENT_REQUIRED')
         with self.store.db.transaction(write=False) as tx:
-            candidates=tx.execute('SELECT * FROM xj2_thread WHERE analyzed_revision<ingest_revision ORDER BY pending_since').fetchall()
+            cursor=getattr(self,'_analysis_cursor','')
+            base='SELECT * FROM xj2_thread WHERE analyzed_revision<ingest_revision '
+            candidates=list(tx.execute(base+'AND thread_id>? ORDER BY thread_id LIMIT 100',(cursor,)).fetchall())
+            if len(candidates)<100 and cursor:
+                candidates.extend(tx.execute(base+'AND thread_id<=? ORDER BY thread_id LIMIT ?',(cursor,100-len(candidates))).fetchall())
             threads=[]
             for candidate in candidates:
-                if self.store._analysis_pending(tx,dict(candidate)):threads.append(candidate)
+                self._analysis_cursor=candidate['thread_id']
+                if not self.store._analysis_pending(tx,dict(candidate)):continue
+                old=tx.execute("SELECT lease_until FROM xj2_analysis WHERE thread_id=? AND state IN ('RUNNING','RETRY') ORDER BY through_revision LIMIT 1",(candidate['thread_id'],)).fetchone()
+                if old and old['lease_until']>self.store.clock():continue
+                if not old and not force and not self.aggregation.ready(now=self.store.clock(),first_pending=candidate['pending_since'],last_received=candidate['last_ingest_at']):continue
+                threads.append(candidate)
                 if len(threads)==10:break
         analyzed=0
         analyzed_scopes=[]

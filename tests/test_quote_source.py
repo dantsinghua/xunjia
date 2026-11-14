@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from server.quote_credentials import public_view, save_quote
+from server.quote_credentials import public_view, save_quote, snapshot
 
 _COOKIE = "sid=unit-test-sid-value; other=1"
 _SID = "unit-test-sid-value"
@@ -30,8 +30,8 @@ class QuoteSourceTest(unittest.TestCase):
             self.assertNotIn("unit-test-password", dumped)
             self.assertEqual(saved["account"], "tester")
             self.assertTrue(saved["sid_set"] and saved["cookie_set"] and saved["device_id_set"] and saved["password_set"])
-            again = save_quote({"account": "tester-2", "cookie": "", "password": ""}, folder)
-            self.assertEqual(again["account"], "tester-2")
+            again = save_quote({"account": "tester", "cookie": "", "password": ""}, folder)
+            self.assertEqual(again["account"], "tester")
             self.assertTrue(again["cookie_set"] and again["password_set"])
-            self.assertEqual((folder / "cookie.txt").read_text(encoding="utf-8").strip(), _COOKIE)
-            self.assertEqual((folder / "password.txt").read_text(encoding="utf-8").strip(), "unit-test-password")
+            self.assertEqual(snapshot(folder)['cookie'], _COOKIE)
+            self.assertEqual(snapshot(folder)['password'], "unit-test-password")

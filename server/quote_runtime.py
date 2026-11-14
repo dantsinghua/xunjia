@@ -18,8 +18,10 @@ def public_static(raw):
 
 
 def public_row(latest,static):
+    from .market_cache import settlement_quotes
     return {'code':static['windcode'],'name':static['sec_name'],'bondUniCode':str(static['bond_uni_code']),
             'flowId':latest['flow_id'],'issueTime':latest['issue_time'],
+            'settlement_quotes':settlement_quotes(latest.get('settlement_quotes')),
             **{key:latest.get(col) for col,key in [('best_bid','ob'),('best_bid_vol','obv'),('best_bid_side','obs'),('best_ofr','oo'),('best_ofr_vol','oov'),('best_ofr_side','oos'),('firmness','firmness'),('clearing','clearing')]},
             **{key:static.get(col) for col,key in [('residual_maturity','term'),('residual_days','residual_days'),('bond_type','bondType'),('bond_rating','bondRating'),('issuer_rating','issuerRating'),('implied_rating','implied'),('issuer','issuer'),('industry','industry'),('prov','prov'),('nature','nature'),('tags','tags'),('val_yield','val_yield'),('net_price','net_price'),('val_date','valDate'),('mod_dur','dur'),('coupon','coupon')]}}
 
@@ -45,27 +47,49 @@ class QBMarket:
         if total>100000:raise ValueError('行情超过10万行，请缩小范围')
         return rows
 
-    def query(self,f,statuses,*,before=0,before_uni=0,limit=50,codes=None,excluded=()):
+    def query_private(self,f,statuses,*,windcodes,before=0,before_uni=0,limit=50,
+                      codes=None,excluded=(),exclude_public=False):
+        rows,total=self.db.query_private_static(f,statuses,windcodes=windcodes,before=before,
+            before_uni=before_uni,limit=limit,codes=codes,excluded=excluded,exclude_public=exclude_public)
+        return [public_row(r['latest'],r['static']) for r in rows],total
+
+    def query(self,f,statuses,*,before=0,before_uni=0,limit=50,codes=None,excluded=(),private_codes=()):
         if f['channel'] in ('qt','mm'):return [],0
         if f['channel']=='broker' and f['broker'] and f['broker']!='best':
             return self._query_broker(f,statuses,before=before,before_uni=before_uni,
-                                      limit=limit,codes=codes,excluded=excluded)
+                                      limit=limit,codes=codes,excluded=excluded,private_codes=private_codes)
+        if private_codes:
+            from .qt_market import page
+            with self.db.transaction():
+                raw,total=self.db.query_public(f,statuses,before=before,before_uni=before_uni,
+                    limit=limit,codes=codes,excluded=excluded,private_codes=private_codes)
+                public=[public_row(r['latest'],r['static']) for r in raw]
+                private,extra=self.query_private(f,statuses,windcodes=private_codes,before=before,
+                    before_uni=before_uni,limit=limit,codes=codes,excluded=excluded,exclude_public=True)
+            return page(public+private,before,before_uni,limit),total+extra
         rows,total=self.db.query_public(f,statuses,before=before,before_uni=before_uni,
                                         limit=limit,codes=codes,excluded=excluded)
         return [public_row(r['latest'],r['static']) for r in rows],total
 
-    def _query_broker(self,f,statuses,*,before,before_uni,limit,codes,excluded):
+    def _query_broker(self,f,statuses,*,before,before_uni,limit,codes,excluded,private_codes=()):
         # Per-broker quotes live in QBSource's current-day book, not quote_latest.
         # Hold its RLock while making a public snapshot; fail explicitly beyond
         # capacity instead of returning an incomplete selection or stale bests.
         from .market import matches
+        private_codes=set(private_codes)
         try:broker_id=int(f['broker'])
         except ValueError:raise ValueError('经纪商编号无效') from None
         with self.source._lock:
             records,total,*_=self.source.page_one_broker(broker_id,0,0,self.MAX_BROKER_BOOK+1,['bond-all'])
             if total>self.MAX_BROKER_BOOK:
                 raise ValueError('单经纪商行情超过查询容量，请缩小范围或扩容后重试')
-            sources=[public_row({**r['best'],'flow_id':r['best']['issue_time']},r['static']) for r in records]
+            sources=[public_row({**self.db.project_settlement(r['best'], self.db.requested_clearings(f)),
+                                 'flow_id':r['best']['issue_time']},r['static']) for r in records]
+            # Use complete broker membership, not only this page or its matches.
+            private,extra=(self.query_private(f,statuses,windcodes=private_codes,before=before,
+                before_uni=before_uni,limit=limit,codes=codes,
+                excluded=set(excluded)|{r['code'] for r in sources if r['code'] in private_codes})
+                if private_codes else ([],0))
         wanted=set(codes) if codes is not None else None
         omitted=set(excluded)
         rows=[r for r in sources if (wanted is None or r['code'] in wanted) and r['code'] not in omitted
@@ -74,7 +98,8 @@ class QBMarket:
         total=len(rows)
         if before:
             rows=[r for r in rows if r['flowId']<before or (r['flowId']==before and before_uni and str(r['bondUniCode'])<str(before_uni))]
-        return rows[:limit],total
+        from .qt_market import page
+        return page(rows[:limit]+private,before,before_uni,limit),total+extra
 
     def valuation(self, code):
         """Return only explicitly labelled ChinaBond valuation fields in Inno.
@@ -139,7 +164,10 @@ class QBMarket:
         for fid,q in incoming:
             u=str(q['bond_uni_code']);rows=self.db.static_by_codes([u])
             if not rows:continue
-            static=rows[0];new=self.db.groups_of(static,q.get('clearing'));old=self.groups.get(u,new)
+            static=rows[0];new=self.db.groups_of(static,q.get('clearing'))
+            for variant in self.db.settlement_quotes(q.get('settlement_quotes')).values():
+                new |= self.db.groups_of(static,variant.get('clearing'))
+            old=self.groups.get(u,new)
             self.groups[u]=new
             delta={'f':fid,'u':u,'t':q['issue_time'],'s':static}
             for column,key in PUBLIC_DELTA:

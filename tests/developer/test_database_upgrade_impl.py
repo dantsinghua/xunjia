@@ -17,12 +17,13 @@ def snapshot():
             "external_references": [], "routines": [], "events": []}
 
 
-def test_old_nine_removed_inside_exact_database_and_sixteen_created():
+def test_old_nine_removed_inside_exact_database_and_twenty_created_with_qa_metadata():
     plan = fresh.plan_fresh(snapshot())
-    assert len(plan["steps"]) == 25
-    assert [x["kind"] for x in plan["steps"]] == ["drop_table"] * 9 + ["create_table"] * 16
+    assert len(plan["steps"]) == 30
+    assert [x["kind"] for x in plan["steps"]] == ["drop_table"] * 9 + ["create_table"] * 20 + ['initialize_qa_history']
     assert all("`xunjia_business`." in step["sql"] for step in plan["steps"])
-    assert all(not re.match(r"(?:DROP DATABASE|INSERT|UPDATE|TRUNCATE|DELETE)\b", step["sql"], re.I) for step in plan["steps"])
+    assert all(not re.match(r"(?:DROP DATABASE|INSERT|UPDATE|TRUNCATE|DELETE)\b", step["sql"], re.I) for step in plan["steps"][:-1])
+    assert plan['steps'][-1]['sql']=="INSERT IGNORE INTO `xunjia_business`.`xj2_qa_meta` (`key`,`value`) VALUES ('created_at',UNIX_TIMESTAMP())"
     assert plan["preserve_history"] is False
 
 
@@ -33,7 +34,7 @@ def test_views_removed_before_tables_and_new_database_created_when_missing():
     before.update(database_exists=False, objects=[])
     plan = fresh.plan_fresh(before)
     assert plan["steps"][0]["kind"] == "create_database"
-    assert len(plan["steps"]) == 17
+    assert len(plan["steps"]) == 22
 
 
 @pytest.mark.parametrize("key,value", [
@@ -161,6 +162,7 @@ class MetadataConnection:
         self.executed = []
         self.fail_drop, self.version, self.mode = fail_drop, version, mode
         self.closed = False
+        self.qa_created_at = None
     def cursor(self):
         outer = self
         class Cursor:
@@ -177,6 +179,20 @@ class MetadataConnection:
                     self.rows = [{"SCHEMA_NAME": fresh.DATABASE}]
                 elif sql == "SELECT DATABASE() AS selected":
                     self.rows = [{"selected": outer.selected}]
+                elif sql == 'SELECT DATABASE() AS database_name':
+                    self.rows = [{'database_name':outer.selected}]
+                elif 'information_schema.TABLES' in sql and 'TABLE_NAME=%s' in sql:
+                    if args[1] in outer.tables:
+                        self.rows=[{'TABLE_TYPE':'BASE TABLE','TABLE_COLLATION':'utf8mb4_bin'}]
+                elif 'information_schema.COLUMNS' in sql:
+                    from deploy.qa_history_migration import SCHEMA
+                    self.rows=[{'COLUMN_NAME':key,'DATA_TYPE':kind,'IS_NULLABLE':'NO',
+                        'CHARACTER_MAXIMUM_LENGTH':length,'EXTRA':''} for key,(kind,length) in SCHEMA[args[1]].items()]
+                elif 'information_schema.STATISTICS' in sql:
+                    from deploy.qa_history_migration import INDEXES
+                    self.rows=[{'INDEX_NAME':name,'NON_UNIQUE':unique,'SEQ_IN_INDEX':i+1,
+                        'COLUMN_NAME':column,'SUB_PART':None} for name,(unique,columns) in INDEXES[args[1]].items()
+                        for i,column in enumerate(columns)]
                 elif "information_schema.TABLES" in sql:
                     self.rows = [{"TABLE_NAME": name, "TABLE_TYPE": "BASE TABLE"} for name in sorted(outer.tables)]
                     self.rows += [{"TABLE_NAME": name, "TABLE_TYPE": "VIEW"} for name in sorted(outer.views)]
@@ -188,6 +204,10 @@ class MetadataConnection:
                     outer.tables.remove(re.findall(r"`([^`]+)`", sql)[-1])
                 elif sql.startswith("CREATE TABLE"):
                     outer.tables.add(re.findall(r"`([^`]+)`", sql)[1])
+                elif sql.startswith('INSERT IGNORE INTO `xunjia_business`.`xj2_qa_meta`'):
+                    outer.qa_created_at=1000.0
+                elif sql.startswith('SELECT value FROM `xunjia_business`.`xj2_qa_meta`'):
+                    self.rows=[{'value':outer.qa_created_at}] if outer.qa_created_at is not None else []
                 elif sql.startswith("CREATE OR REPLACE VIEW"):
                     outer.views.add(re.findall(r"`([^`]+)`", sql)[1])
                 elif sql.startswith("SELECT COUNT(*) AS n"):
@@ -241,8 +261,8 @@ def test_complete_fresh_flow_uses_real_schema_health_and_clears_old_tables(tmp_p
     db = MetadataConnection()
     result = fresh.run_fresh(VALUES, tmp_path / "apply", apply=True, connect=lambda **kw: db)
     assert result == {"status": "FRESH_SCHEMA_VERIFIED", "database": "xunjia_business",
-                      "ddl_executed": 25, "tables": 16, "history_preserved": False}
-    assert db.tables == set(fresh.TABLES)
+                      "ddl_executed": 30, "tables": 20, "history_preserved": False}
+    assert db.tables == set(fresh.TABLES) | {'xj2_qa_session','xj2_qa_turn','xj2_qa_meta','xj2_qa_import'}
     assert len(stopped) == 2
     assert json.loads((tmp_path / "apply/schema-health.json").read_text())["ready"]
     assert db.closed
@@ -306,7 +326,7 @@ def test_qb_mismatch_rejected_before_any_connection(tmp_path, key, value):
 
 def test_qb_schema_uses_current_fixed_four_tables_and_one_view():
     plan = fresh.plan_fresh(snapshot(), quote_enabled=True)
-    assert len(plan["steps"]) == 30
+    assert len(plan["steps"]) == 35
     extras = plan["steps"][-5:]
     assert [x["kind"] for x in extras] == ["create_table"] * 4 + ["create_view"]
     assert {x["object"] for x in extras} == set(fresh.QB_TABLES) | {fresh.QB_VIEW}
@@ -329,21 +349,23 @@ def test_qb_ddl_rejects_additional_statements_or_external_reference(monkeypatch)
         fresh.quote_statements(sql.replace("    cnbd_date       DATE NULL COMMENT '来源明确的估值日，未知留空',\n", ""))
 
 
-def test_qb_addition_never_changes_non_qb_sixteen_table_contract():
+def test_qb_addition_never_changes_core_and_qa_table_contract():
     plain = fresh.plan_fresh({**snapshot(), "objects": []})
     quoted = fresh.plan_fresh({**snapshot(), "objects": []}, quote_enabled=True)
-    assert plain["steps"] == quoted["steps"][:16]
+    assert len(plain['steps'])==21
+    assert plain["steps"] == quoted["steps"][:21]
 
 
-def test_complete_qb_fresh_schema_is_twenty_tables_one_view_but_dictionary_not_ready(tmp_path, monkeypatch):
+def test_complete_qb_fresh_schema_is_twenty_four_tables_one_view_but_dictionary_not_ready(tmp_path, monkeypatch):
     monkeypatch.setattr(fresh, "require_service_stopped", lambda service: None)
     db = MetadataConnection()
     result = fresh.run_fresh(QB_VALUES, tmp_path / "qb-apply", apply=True, connect=lambda **kw: db)
     assert result["status"] == "FRESH_SCHEMA_VERIFIED"
-    assert result["tables"] == 20 and result["views"] == 1 and result["ddl_executed"] == 30
+    assert result["tables"] == 24 and result["views"] == 1 and result["ddl_executed"] == 35
     assert result["quote_schema_ready"] is True and result["dictionary_ready"] is False
     assert result["quote_status"] == "REAL_DICTIONARY_IMPORT_REQUIRED"
-    assert db.tables == set(fresh.TABLES) | set(fresh.QB_TABLES) and db.views == {fresh.QB_VIEW}
+    assert db.tables == set(fresh.TABLES) | set(fresh.QB_TABLES) | {'xj2_qa_session','xj2_qa_turn','xj2_qa_meta','xj2_qa_import'}
+    assert db.views == {fresh.QB_VIEW}
     health = json.loads((tmp_path / "qb-apply/schema-health.json").read_text())
     assert health["ready"] is True and health["quote"]["dictionary_ready"] is False
 

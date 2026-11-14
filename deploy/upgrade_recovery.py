@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import DeployError, config_fingerprint, load_json
+from common import DeployError, config_fingerprint, effective_env, load_json, read_env
 from manager import Manager, TERMINAL
 
 
@@ -26,7 +26,7 @@ def snapshot_baseline(prefix):
                 'config': config_fingerprint(prefix / 'config'), 'active': True}
 
 
-def recover_job(prefix, job_id, baseline):
+def recover_job(prefix, job_id, baseline, *, on_admitted=None):
     prefix = Path(prefix)
     if not re.fullmatch('[0-9a-f]{32}', job_id):
         raise DeployError('INVALID_UPGRADE_JOB')
@@ -39,8 +39,6 @@ def recover_job(prefix, job_id, baseline):
         old = manager.validate_release(previous)
         if old.get('build_id') != baseline['build_id'] or not baseline.get('active'):
             raise DeployError('RECOVERY_BASELINE_INVALID')
-        if config_fingerprint(prefix / 'config') != baseline['config']:
-            raise DeployError('RECOVERY_CONFIG_CHANGED')
         records = [load_json(p) for p in (prefix / 'deployments').glob('*.json')]
         if any(r.get('phase') not in TERMINAL and r.get('upgrade_job') != job_id for r in records):
             raise DeployError('RECOVERY_OTHER_TRANSACTION_ACTIVE')
@@ -62,16 +60,51 @@ def recover_job(prefix, job_id, baseline):
                 if record.get('operation') != 'rollback' or record.get('previous') != str(target) or record.get('target') != str(previous):
                     raise DeployError('RECOVERY_TRANSACTION_MISMATCH')
             touched = bool(txn.get('service_touched') or txn.get('switched'))
-            if current != previous or any(r.get('phase') not in TERMINAL for r in own):
-                manager.restore(txn)
-                for record in own:
-                    if record is not txn and record.get('phase') not in TERMINAL:
-                        manager.phase(record, 'RECOVERED')
         elif own or current != previous:
             raise DeployError('RECOVERY_TRANSACTION_UNPROVEN')
+        # Reconcile an already completed owned restoration without granting any
+        # new stop/switch/write authority. Old code may have refreshed credentials
+        # after restart, so require the exact recorded application boot again.
+        if current==previous and own and all(r.get('phase') in TERMINAL for r in own) and manager.service.active():
+            for record in own:
+                receipt=record.get('restoration')
+                expected_phase=('ABORTED','RECOVERED') if record.get('operation')=='install' else ('COMMITTED',)
+                if (record.get('phase') not in expected_phase or not isinstance(receipt,dict)
+                        or receipt.get('job_id')!=job_id or receipt.get('transaction')!=record['id']
+                        or receipt.get('release')!=str(previous)
+                        or receipt.get('config_before_start')!=baseline['config']):continue
+                saved=receipt.get('health')
+                if (not isinstance(saved,dict) or not saved.get('boot_id')
+                        or saved.get('build_id')!=baseline['build_id']
+                        or saved.get('release_id')!=old.get('release_id')):continue
+                manager.ensure_idle()
+                cfg=effective_env(read_env(prefix/'config/xunjia.env'),prefix,previous/'app')
+                health=manager.check_health(previous,cfg)
+                if any(health.get(key)!=saved.get(key) for key in ('build_id','release_id','boot_id','pid')):
+                    raise DeployError('RECOVERY_RESTORED_PROCESS_CHANGED')
+                if on_admitted is not None:
+                    on_admitted()
+                # Keep the established result schema: an older worker forwards
+                # these fields directly into its strict UpgradeStore.detail().
+                return {'rollback':'restored','health':'ready','previous_build':baseline['build_id']}
+        # All new recovery actions still require the complete configuration guard.
+        if config_fingerprint(prefix / 'config') != baseline['config']:
+            raise DeployError('RECOVERY_CONFIG_CHANGED')
+        # Manual requests are claimed only after this same admission check,
+        # under the deployment lock, before any recovery action can run.
+        if on_admitted is not None:
+            on_admitted()
+        if installs and (current != previous or any(r.get('phase') not in TERMINAL for r in own)):
+            manager.restore(txn)
+            for record in own:
+                if record is not txn and record.get('phase') not in TERMINAL:
+                    manager.phase(record, 'RECOVERED')
         if manager.current() != previous:
             raise DeployError('RECOVERY_WRONG_RELEASE')
-        if not manager.service.active():manager.service.start()
+        if not manager.service.active():
+            manager.service.stop()
+            manager.recover_quote_credentials()
+            manager.service.start()
         health = manager.verify_installed()
         if health.get('build_id') != baseline['build_id']:
             raise DeployError('RECOVERY_WRONG_RELEASE')

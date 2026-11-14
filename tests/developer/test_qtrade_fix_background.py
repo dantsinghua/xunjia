@@ -270,7 +270,7 @@ def test_actual_authenticated_api_configures_shared_fix_with_private_rows_and_in
             response=api.put('/api/im/qt-quote',headers=b,json={'expected_revision':shared['revision'],'qt_account_ids':['qt-bob']})
             assert response.status_code==200,response.text
             revision=response.json()['data']['revision']
-            assert api.post('/api/im/quote/start',headers=a).status_code==200
+            assert api.post('/api/im/quote/start',json={'expected_revision':inno.status('alice')['revision']},headers=a).status_code==200
             response=api.post('/api/im/qt-quote/start',headers=b,json={'expected_revision':revision})
             assert response.status_code==200,response.text
             c=app.state.qt_control;wait(lambda:c.stats['quotes_written']==2)

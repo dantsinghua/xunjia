@@ -19,7 +19,18 @@ import type { OrgStatus } from './lib/imLink'
 import { authFetch, HttpError, requestJson } from './lib/http'
 import type { BondStatic } from './lib/quoteTypes'
 import type { QuoteFilterState } from './lib/quoteFilter'
-export interface UnknownCommand {cmd_id:string;peer_id:string;text:string;created_at:number;expected_result_hash:string;conflict:boolean}
+export interface CommandReviewContext {
+  owner_id:string; command_id:string; account_uid:string; workbench_id:string; peer_id:string
+  account_epoch:number; content_hash:string; binding_version:number|null; context_id:string|null
+  original_context_id:string|null; owner_control:number; dispatch_version:number
+  group_control:number; group_policy:number; receiver_fence_id:string|null; receiver_fence_version:number
+  member_control:number; retired:boolean; state:string
+}
+export interface UnknownCommand {
+  cmd_id:string; peer_id:string; text:string; created_at:number; expected_result_hash:string; conflict:boolean
+  account_uid:string; workbench_id:string; retired:boolean; status:string
+  review_context:CommandReviewContext; reconcile_status:string|null
+}
 export interface SessionResetStatus {
   reset_id: string
   scope: { workbench_id: string; account_uid: string }
@@ -49,7 +60,7 @@ type Dict = Record<string, unknown>
 type Resp<T> = { ok: boolean; data: T; hint?: string; revision?:number }
 /** 批量操作的选择口径:枚举 或 谓词,二选一 */
 export type Selection =
-  | { windcodes: string[] }
+  | { windcodes: string[]; filter?: FilterSpec }
   | { rowIds: string[]; filter: FilterSpec }
   | { selectAll: true; groups?: string[]; filter: FilterSpec; except?: string[] }
 export interface RfqPolicy {
@@ -135,6 +146,7 @@ export interface UpgradeJobDetail {
 export interface UpgradeJob {
   id: string; state: UpgradeJobState; message: string; target_build?: string
   created_at: number; updated_at: number; detail?: UpgradeJobDetail
+  can_recover?: boolean; recovery?: { attempts?: number; state?: string; code?: string; original_code?: string }
 }
 export interface UpgradeDiagnostics {
   job: Omit<UpgradeJob, 'message'> & {
@@ -183,7 +195,7 @@ export interface QtSourceState {
   fix_session_connected:boolean; stats:{quotes_received:number;quotes_written:number;duplicate_quotes:number;rejected_quotes:number;reconnects:number;last_error_code?:string|null}
 }
 export type QtSourceInput = Pick<QtSourceState,'host'|'port'|'username'|'sender_comp_id'|'target_comp_id'|'transport'|'plaintext_confirmed'|'server_name'|'ca_file'|'client_cert_file'|'client_key_file'|'heartbeat_seconds'|'connect_timeout_seconds'|'encoding'|'sending_timezone'|'timezone'|'qt_account_ids'> & {password:string;expected_revision:string}
-export type BondsResp = Resp<BondRow[]> & { total: number; hasMore: boolean; nextBefore: number; nextUni?: number | string; source?: string; emptyReason?: string | null; qtColumns?: import('./lib/types').QtColumn[]; privateCombined?: boolean; sourceNotice?: string; qtStatus?: {configured:boolean; state?:string; mapped?:boolean} }
+export type BondsResp = Resp<BondRow[]> & { total: number; hasMore: boolean; nextBefore: number; nextUni?: number | string; source?: string; emptyReason?: string | null; qtColumns?: import('./lib/types').QtColumn[]; privateCombined?: boolean; quoteConfigRevision?: string; sourceNotice?: string; qtStatus?: {configured:boolean; state?:string; mapped?:boolean} }
 
 function jget<T>(url: string): Promise<T> { return requestJson<T>(url) }
 function jpost<T>(url: string, body: unknown): Promise<T> {
@@ -408,7 +420,7 @@ function normChart(c: Dict | undefined): ChartSpec | undefined {
 }
 
 /* ============================ 债券详情组装 ============================ */
-function detailCurve(value: unknown, fields: Record<string, string>, intraday: boolean): Record<string, string> {
+function detailCurve(value: unknown, fields: Record<string, string>, intraday: boolean, clearing?: string | null): Record<string, string> {
   const source = value && typeof value === 'object' ? value as Dict : {}
   const result: Record<string, string> = { max: '—', min: '—', d0: '', d1: '', d2: '' }
   const points: Record<string, {t: number; y: number}[]> = {}
@@ -419,7 +431,8 @@ function detailCurve(value: unknown, fields: Record<string, string>, intraday: b
     if (!Array.isArray(values)) continue
     raw = true
     points[target] = values.filter(v => v && typeof v === 'object' && v.t != null && v.t !== '' && v.y != null && v.y !== ''
-      && typeof v.t !== 'boolean' && typeof v.y !== 'boolean')
+      && typeof v.t !== 'boolean' && typeof v.y !== 'boolean'
+      && (!intraday || key === 'val' || (v.clearing ?? null) === (clearing ?? null)))
       .map(v => ({ t: Number(v.t), y: Number(v.y) }))
       .filter(v => Number.isFinite(v.t) && Number.isFinite(v.y))
       .sort((a, b) => a.t - b.t)
@@ -453,9 +466,9 @@ async function assembleDetail(code: string, bond?: BondRow, signal?: AbortSignal
     label: s(q.channel), bid: num2(q.best_bid), ofr: num2(q.best_ofr),
     bidVol: num2(q.best_bid_vol), ofrVol: num2(q.best_ofr_vol), bidSide: s(q.best_bid_side), ofrSide: s(q.best_ofr_side),
   })) : []
-  const cps = await api.counterparties(signal)
   const hist = detailCurve(d.hist, {avg: 'avg_trade', zz: 'cnbd_val'}, false)
-  const intra = detailCurve(d.intra, {bid: 'bid', ofr: 'ofr', zz: 'val'}, true)
+  const intra = detailCurve(d.intra, {bid: 'bid', ofr: 'ofr', zz: 'val'}, true, nb.clearing ?? null)
+  intra.clearing = nb.clearing || '清算未知'
   return {
     bond: nb, channels,
     instructions: Array.isArray(d.instructions) ? (d.instructions as Dict[]).map(item => {
@@ -470,7 +483,7 @@ async function assembleDetail(code: string, bond?: BondRow, signal?: AbortSignal
     })) : [],
     hist: { avg:'', zz:'', max:'—', min:'—', d0:'', d1:'', d2:'', ...hist },
     intra: { bid:'', ofr:'', zz:'', max:'—', min:'—', ...intra },
-    modalCps: cps.ok ? cps.data.flatMap(cp => cp.bonds.filter(cb => cb.code === nb.code).map(cb => ({ id:cp.id, name:cp.name, stage:cb.stage, spread:cb.spread, updated:cb.updated }))) : [],
+    modalCps: [],
   }
 }
 
@@ -502,13 +515,13 @@ async function downloadXlsx(path:string):Promise<{blob:Blob;filename:string}> {
 }
 
 export const api = {
-  unknownCommands: () => jget<Resp<UnknownCommand[]>>('/api/im/commands/unknown'),
-  reconcileCommand: (id:string,body:{status:string;evidence:string;expected_result_hash:string;confirmed:boolean}) => jpost<Resp<{status:string}>>('/api/im/receipts/'+encodeURIComponent(id)+'/reconcile',body),
+  unknownCommands: (signal?:AbortSignal) => requestJson<Resp<UnknownCommand[]>>('/api/im/commands/unknown',{signal}),
+  reconcileCommand: (id:string,body:{status:string;evidence:string;native_id?:string;expected_result_hash:string;confirmed:boolean}) => jpost<Resp<{state:string;needs_review:boolean}>>('/api/im/receipts/'+encodeURIComponent(id)+'/reconcile',body),
   /* ---------- 屏1 意向询价 ---------- */
   /** 行情分页:keyset 游标。before=0 取最新一页,之后传上一页的 nextBefore。
    *  不用 offset —— WS 往头部灌新券会让 offset 整体右移,翻页重复取行。
-   *  失败不回退示例券:列表只接受 innodealing 实时源,接口不通就空表。 */
-  async bonds(before = 0, limit = 0, groups: string[] = [], channel = 'best', broker = '', beforeUni: number | string = 0, filter?: FilterSpec): Promise<BondsResp> {
+   *  失败不回退示例券:仅接受正式行情或本人内部意向来源，未知来源拒绝。 */
+  async bonds(before = 0, limit = 0, groups: string[] = [], channel = 'best', broker = '', beforeUni: number | string = 0, filter?: FilterSpec, signal?: AbortSignal): Promise<BondsResp> {
     const empty = (hint: string): BondsResp => ({ ok: false, data: [], total: 0, hasMore: false, nextBefore: 0, hint })
     try {
       const p = new URLSearchParams()
@@ -519,11 +532,11 @@ export const api = {
       if (channel && channel !== 'best') p.set('channel', channel)
       if (broker) p.set('broker', broker)
       const qs = p.toString() ? `?${p}` : ''
-      const r = await jget<Resp<Dict[]> & { total?: number; hasMore?: boolean; nextBefore?: number; nextUni?: number | string; source?: string; emptyReason?: string | null; qtColumns?: import('./lib/types').QtColumn[]; privateCombined?: boolean; sourceNotice?: string; qtStatus?: {configured:boolean; state?:string; mapped?:boolean} }>(`/api/bonds${qs}`)
+      const r = await requestJson<Resp<Dict[]> & { total?: number; hasMore?: boolean; nextBefore?: number; nextUni?: number | string; source?: string; emptyReason?: string | null; qtColumns?: import('./lib/types').QtColumn[]; privateCombined?: boolean; quoteConfigRevision?: string; sourceNotice?: string; qtStatus?: {configured:boolean; state?:string; mapped?:boolean} }>(`/api/bonds${qs}`, { signal })
       if (r?.ok === true && r.data != null) {
-        if (r.source && !['innodealing', 'public', 'not_configured', 'qt_private', 'public_with_private_qt'].includes(r.source)) return empty('后端未返回正式公共行情来源')
+        if (r.source && !['innodealing', 'public', 'not_configured', 'qt_private', 'public_with_private_qt', 'private_intent'].includes(r.source)) return empty('后端未返回正式公共行情来源')
         const data = normBonds(r.data)
-        return { ok: true, data, total: r.total ?? data.length, hasMore: r.hasMore ?? false, nextBefore: r.nextBefore ?? 0, nextUni: r.nextUni ?? 0, source: r.source, emptyReason: r.emptyReason, qtColumns:r.qtColumns, privateCombined:r.privateCombined, sourceNotice:r.sourceNotice, qtStatus:r.qtStatus }
+        return { ok: true, data, total: r.total ?? data.length, hasMore: r.hasMore ?? false, nextBefore: r.nextBefore ?? 0, nextUni: r.nextUni ?? 0, source: r.source, emptyReason: r.emptyReason, qtColumns:r.qtColumns, privateCombined:r.privateCombined, quoteConfigRevision:r.quoteConfigRevision, sourceNotice:r.sourceNotice, qtStatus:r.qtStatus }
       }
       return empty(r.hint || '行情接口没有返回报价')
     } catch (e) {
@@ -534,11 +547,11 @@ export const api = {
   },
   exportBonds: (filter:FilterSpec) => downloadXlsx('/api/bonds/export?' + new URLSearchParams({filter:JSON.stringify(filter)})),
   exportMonitor: (start:string,end:string,peer?:string) => downloadXlsx('/api/monitor/export?' + new URLSearchParams({start,end,...(peer ? {peer} : {})})),
-  resolveBonds: (selection: Selection) => result(async () => {
-    const r = await jpost<Resp<Dict[]>>('/api/bonds/resolve', { selection })
+  resolveBonds: (selection: Selection, signal?: AbortSignal): Promise<Resp<BondRow[]> & { privateCombined?: boolean; quoteConfigRevision?: string }> => result(async () => {
+    const r = await requestJson<Resp<Dict[]> & { privateCombined?: boolean; quoteConfigRevision?: string }>('/api/bonds/resolve', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ selection }), signal })
     return { ...r, data: r.ok ? normBonds(r.data) : [] }
   }, [] as BondRow[]),
-  getFloors: () => jget<Resp<{items:{code:string;kind:'bp'|'yield';value:number|string;revision:number}[]}>>('/api/im/inquiry/floor'),
+  getFloors: (signal?: AbortSignal) => requestJson<Resp<{items:{code:string;kind:'bp'|'yield';value:number|string;revision:number}[]}>>('/api/im/inquiry/floor', { signal }),
   brokers: () => jget<{ ok: boolean; data: { id: number; name: string }[] }>('/api/brokers'),
 
   bond: async (windcode: string, bond?: BondRow, signal?: AbortSignal): Promise<Resp<BondDetail>> => ({ ok: true, data: await assembleDetail(windcode, bond, signal) }),
@@ -549,8 +562,8 @@ export const api = {
   rfqStart: (sel: Selection) => result(() => jpost<Resp<BulkResult>>('/api/rfq/start', sel), { started: [], count: 0 }),
   rfqStop: (sel: Selection) => result(() => jpost<Resp<BulkResult>>('/api/rfq/stop', sel), { stopped: [], count: 0 }),
   floor: (sel: Selection, bp: number) => result(() => jpost<Resp<BulkResult>>('/api/instruction/floor', { ...sel, bp }), { applied: [], bp }),
-  getStrategy: () => result(async () => {
-    const r = await jget<Resp<Dict>>('/api/strategy')
+  getStrategy: (signal?: AbortSignal) => result(async () => {
+    const r = await requestJson<Resp<Dict>>('/api/strategy', { signal })
     return { ...r, data: r.ok ? normStrategy(r.data) : { ...STRATEGY_DEFAULT } }
   }, { ...STRATEGY_DEFAULT }),
   saveStrategy: (st: Strategy) => result(async () => {
@@ -672,6 +685,9 @@ export const api = {
   syncUpgrade: (signal?: AbortSignal) => requestJson<Resp<UpgradeSyncStatus>>('/api/system/upgrade', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal,
   }),
+  recoverUpgrade: (jobId: string, signal?: AbortSignal) => requestJson<Resp<UpgradeSyncStatus>>('/api/system/upgrade/' + encodeURIComponent(jobId) + '/recover', {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:'{}', signal,
+  }),
   upgradeDiagnostics: (jobId: string, signal?: AbortSignal) =>
     requestJson<Resp<UpgradeDiagnostics>>('/api/system/upgrade/' + encodeURIComponent(jobId) + '/diagnostics', { signal }),
   upgradeLog: async (jobId: string, signal?: AbortSignal): Promise<{blob: Blob; filename: string}> => {
@@ -700,25 +716,25 @@ export const api = {
     jpost<Resp<RfqSubmission>>('/api/im/rfq/send-direct', {request_id:requestId, items}),
   imRfqSend: (batchId: string, version: number, requestId: string) =>
     jpost<Resp<RfqSubmission>>('/api/im/rfq/send', {batch_id:batchId, expected_version:version, request_id:requestId}),
-  imRfqStatus: () => jget<{ ok: boolean; hint?: string; data?: { items?: { code: string; status: string; quote?: Record<string, string | number> | null }[] } }>('/api/im/rfq/status'),
+  imRfqStatus: (signal?: AbortSignal) => requestJson<{ ok: boolean; hint?: string; data?: { items?: { code: string; status: string; quote?: Record<string, string | number> | null }[] } }>('/api/im/rfq/status', { signal }),
   archiveSession: (id: string) => result(() => jpost<Resp<Dict>>('/api/sessions/' + encodeURIComponent(id) + '/archive', {}), {}),
   imCatalog: () => jget<Resp<CollectorCatalog>>('/api/im/catalog'),
   refreshImCatalog: () => jpost<Resp<CollectorCatalog>>('/api/im/catalog/refresh', {}),
   selectImBinding: (body: CollectorSelection) => jpost<Resp<CollectorSelectionResult>>('/api/im/binding/select', {
     workbench_id: body.workbench_id, account_uid: body.account_uid, expected_version: body.version,
   }),
-  startQuoteSource: () => jpost('/api/im/quote/start', {}),
-  stopQuoteSource: () => jpost('/api/im/quote/stop', {}),
+  startQuoteSource: (revision:string, signal?:AbortSignal) => requestJson('/api/im/quote/start', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({expected_revision:revision}),signal}),
+  stopQuoteSource: (signal?:AbortSignal) => requestJson('/api/im/quote/stop', {method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal}),
   qtSource: () => jget<Resp<QtSourceState>>('/api/im/qt-quote'),
   saveQtSource: (body:QtSourceInput) => requestJson<Resp<QtSourceState>>('/api/im/qt-quote', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}),
   startQtSource: (revision:string) => jpost<Resp<QtSourceState>>('/api/im/qt-quote/start',{expected_revision:revision}),
   stopQtSource: (revision:string) => jpost<Resp<QtSourceState>>('/api/im/qt-quote/stop',{expected_revision:revision}),
   testQtSource: (revision:string) => jpost<Resp<{ok:boolean;note:string;saved:boolean;reused?:boolean;code?:string}>>('/api/im/qt-quote/test',{expected_revision:revision}),
-  quoteSource: () => jget<{ ok: boolean; hint?: string; data: { account: string; password_set: boolean } }>('/api/im/quote'),
-  saveQuoteSource: (body: { account: string; password: string }) =>
-    requestJson('/api/im/quote', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
-  testQuoteSource: (body: { account: string; password: string }) =>
-    requestJson('/api/im/quote/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  quoteSource: (signal?:AbortSignal) => requestJson<{ ok: boolean; hint?: string; data: { account: string; password_set: boolean; revision:string } }>('/api/im/quote',{signal}),
+  saveQuoteSource: (body: { account: string; password: string; expected_revision:string }, signal?:AbortSignal) =>
+    requestJson('/api/im/quote', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal }),
+  testQuoteSource: (body: { account: string; password: string; expected_revision:string }, signal?:AbortSignal) =>
+    requestJson('/api/im/quote/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal }),
   imReceipt: (cmdId: string) => jget<{ ok: boolean; hint?: string; data: { cmd_id: string; status: string; ok: boolean; code: string; reason: string } }>('/api/im/receipts/' + encodeURIComponent(cmdId)),
 
   difyFlow: (stage: 'analysis'|'reply', signal?: AbortSignal) => requestJson<Resp<DifyFlowState>>('/api/dify/'+stage+'/config', {signal}),

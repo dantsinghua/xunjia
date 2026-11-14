@@ -113,7 +113,8 @@ def test_automatic_builder_requires_runtime_and_embeds_exact_baseline_files(chan
 
 
 @pytest.mark.parametrize('failure', [False, True])
-def test_database_gate_precedes_install_and_service_is_restored_on_failure(change, failure):
+@pytest.mark.parametrize('recovery_failure', [False, True])
+def test_database_gate_precedes_install_and_service_is_restored_on_failure(change, failure, recovery_failure):
     old, new, output = change
     write(new, 'deploy/incremental_database.py', Path(db.__file__).read_bytes())
     seal(new, 'target-release')
@@ -130,11 +131,24 @@ def test_database_gate_precedes_install_and_service_is_restored_on_failure(chang
     ctl.validate_release = lambda _: {'build_id': 'base-one'}
     ctl.verify_installed = lambda **_: ctl.calls.append('verify-live')
     running = [True]
+    recovered = [False]
     def service(action):
+        if action == 'start':
+            assert recovered[0], 'Credentials must be recovered before restarting the old service'
+        else:
+            recovered[0] = False
         ctl.calls.append(action)
         running[0] = action == 'start'
     ctl.service = SimpleNamespace(active=lambda: running[0], validate=lambda: None,
                                   stop=lambda: service('stop'), start=lambda: service('start'))
+    def recover_credentials():
+        assert running == [False], 'Credential recovery requires a stopped service'
+        ctl.calls.append('recover-credentials')
+        if recovery_failure:
+            raise db.MigrationError('SYNTHETIC_CREDENTIAL_RECOVERY_FAILED')
+        recovered[0] = True
+        return {'recovered': True}
+    ctl.recover_quote_credentials = recover_credentials
     def database(_, *, apply):
         if not apply: return {'status': 'MIGRATION_REQUIRED'}
         assert running == [False]
@@ -143,13 +157,19 @@ def test_database_gate_precedes_install_and_service_is_restored_on_failure(chang
         return {'ddl_executed': True}
     kwargs = dict(apply=True, manager_factory=lambda *_: ctl, mount_function=lambda: {},
                   nginx_config=nginx, database_function=database)
+    if recovery_failure:
+        with pytest.raises(db.MigrationError, match='SYNTHETIC_CREDENTIAL_RECOVERY_FAILED'):
+            capsule.deploy(bundle, prefix, **kwargs)
+        assert ctl.calls == ['preflight', 'verify-live', 'stop', 'ddl', 'recover-credentials']
+        assert running == [False]
+        return
     if failure:
         with pytest.raises(db.MigrationError, match='SYNTHETIC_DDL_FAILURE'):
             capsule.deploy(bundle, prefix, **kwargs)
-        assert ctl.calls == ['preflight', 'verify-live', 'stop', 'ddl', 'start']
+        assert ctl.calls == ['preflight', 'verify-live', 'stop', 'ddl', 'recover-credentials', 'start']
     else:
         assert capsule.deploy(bundle, prefix, **kwargs)['database_ddl_executed']
-        assert ctl.calls == ['preflight', 'verify-live', 'stop', 'ddl', 'start', 'install']
+        assert ctl.calls == ['preflight', 'verify-live', 'stop', 'ddl', 'recover-credentials', 'start', 'install']
     assert running == [True]
 
 

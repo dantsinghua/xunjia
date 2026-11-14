@@ -20,10 +20,15 @@ class ThreadState:
         self.alive = False
 
 
-def test_live_thread_cannot_claim_changed_disk_revision_and_same_settings_save_reloads(selection):
+def test_live_thread_cannot_claim_changed_disk_revision_and_same_settings_save_reloads(selection, monkeypatch):
     s = selection
     runtime = s['runtime']
     runtime._thread = ThreadState()
+    old_thread = runtime._thread
+    def restart():
+        assert not old_thread.is_alive(), 'Old revision worker must stop before replacing it'
+        runtime._thread = ThreadState()
+    monkeypatch.setattr(runtime, 'start', restart)
     original_revision = runtime.applied_revision
     assert runtime.settings_status(OWNER)['applied'] is True
     # Persist equivalent settings with different bytes: the old worker has not loaded them.
@@ -38,6 +43,7 @@ def test_live_thread_cannot_claim_changed_disk_revision_and_same_settings_save_r
         'config_yaml': '', 'expected_revision': revision})
     assert result['saved'] is True and result['applied'] is True
     assert result['revision'] == runtime.applied_revision == revision
+    assert runtime._thread is not old_thread and not old_thread.is_alive()
     assert s['wire'].calls == calls
     rendered = json.dumps(result)
     assert runtime.auth.key not in rendered and runtime.auth.sm4_key.decode() not in rendered

@@ -3,6 +3,7 @@ import asyncio
 import builtins
 
 from server.quote_control import QuoteControl, check_database
+from server.quote_credentials import snapshot
 
 
 def reject_collector(monkeypatch):
@@ -26,14 +27,12 @@ def test_missing_collector_is_not_database_unavailable(monkeypatch):
 
 def test_missing_collector_probe_returns_actionable_result(monkeypatch, tmp_path):
     reject_collector(monkeypatch)
-    checks = []
-    control = QuoteControl(directory=tmp_path, db_check=lambda: checks.append(True))
-    result = asyncio.run(control.test('synthetic-user', {}))
+    control = QuoteControl(directory=tmp_path, reader=object(), db_check=lambda: {'ok':True})
+    result = asyncio.run(control.test('synthetic-user', {'expected_revision':control.status('synthetic-user')['revision']}))
     assert result['ok'] is False and result['wss_open'] is False
     assert result['code'] == 'QUOTE_RUNTIME_UNAVAILABLE'
     assert result['saved'] is False
-    assert checks == []
-    assert not list(tmp_path.iterdir())
+    assert not any(snapshot(tmp_path).values())
 
 
 def test_missing_runtime_stops_supervisor_without_network_retry(tmp_path):

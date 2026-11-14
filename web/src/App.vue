@@ -36,7 +36,7 @@ async function authenticate(provided?: SsoProof, destination?: string) {
     if (provided || incoming.present) {
       clearImState(); setAuthUserId(""); setAuthToken(""); identity.value = null; portalFailure.value = false
       if (!proof) throw new Error("门户登录参数不完整，请从门户重新进入")
-      const res = await requestJson<{ok:boolean;token?:string;hint?:string}>("/api/auth/sso", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(proof)})
+      const res = await requestJson<{ok:boolean;token?:string;hint?:string}>("/api/auth/business-sso", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(proof)})
       if (!res.ok || !res.token) throw new Error(res.hint || "单点登录失败")
       setAuthToken(res.token)
     }

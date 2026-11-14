@@ -17,6 +17,19 @@ def schedule(store):
             'last_day':store.get('scheduled_day',''),'log_queue':LOG_QUEUE}
 
 
+def migrate_schedule_defaults(store):
+    """Persist the original midnight default once, preserving explicit choices."""
+    with store.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute("SELECT 1 FROM setting WHERE key='schedule'").fetchone():
+            return
+        value = {'enabled': True, 'owner': 'system'}
+        db.execute('INSERT INTO setting(key,value) VALUES(?,?)', ('schedule', json.dumps(value)))
+        db.execute('INSERT OR IGNORE INTO setting(key,value) VALUES(?,?)',
+                   ('migration:schedule-default-v1', json.dumps({'applied': True, 'at': time.time(),
+                    'reason': 'preserve_original_midnight_default'})))
+
+
 def save_schedule(control,owner,body):
     config=control.configured()
     if '*' not in config['operators'] and owner not in config['operators']:raise PermissionError('没有升级配置权限')
@@ -33,6 +46,7 @@ def upload_log(prefix,job_id):
     from relay.file_gateway import GatewayAuth,FileGatewayError
     from relay.file_gateway_connection import connection_client,resolve_tls_files,protected_auth_path
     from deploy.common import read_env,effective_env
+    from deploy.process_identity import owner_identity, owner_state
     prefix=Path(prefix);store=UpgradeStore(prefix/'state/upgrade')
     with store.db() as db:
         row=db.execute('SELECT state,code FROM job WHERE id=?',(job_id,)).fetchone()
@@ -45,10 +59,17 @@ def upload_log(prefix,job_id):
         db.execute('BEGIN IMMEDIATE')
         previous=db.execute('SELECT value FROM setting WHERE key=?',(key,)).fetchone()
         previous=json.loads(previous[0]) if previous else {}
-        if previous.get('state') in ('sending','unknown'):return previous
+        if previous.get('state') == 'sending':
+            execution = owner_state(previous.get('executor'))
+            if execution != 'alive':
+                previous.update(state='unknown',code='LOG_UPLOAD_EXECUTOR_INTERRUPTED' if execution=='ended' else 'LOG_UPLOAD_EXECUTOR_UNPROVEN')
+                db.execute('UPDATE setting SET value=? WHERE key=?',(json.dumps(previous),key))
+            return previous
+        if previous.get('state') == 'unknown':return previous
         if previous.get('sha256')==digest and previous.get('state')=='uploaded':return previous
         if time.time()-previous.get('at',0)<300:return previous
-        record={'state':'sending','sha256':digest,'at':time.time(),'queue':LOG_QUEUE}
+        record={'state':'sending','sha256':digest,'at':time.time(),'queue':LOG_QUEUE,
+                'executor':owner_identity()}
         db.execute('INSERT INTO setting VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,json.dumps(record)))
     attempted=False
     try:

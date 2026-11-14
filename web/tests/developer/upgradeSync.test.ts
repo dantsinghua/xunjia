@@ -39,6 +39,90 @@ function component() {
   return { scope, vm }
 }
 
+test('async recovery acceptance follows pending/running/complete without another POST', async () => {
+  setupGlobals(); let posts=0
+  const same=(phase:string, attempts:number, canRecover=false)=>status({job:{...job('unknown','same-durable-job'),
+    state:phase==='complete'?'failed':'unknown',can_recover:canRecover,
+    recovery:{state:phase,attempts,code:phase==='pending'?'UPGRADE_RECOVERY_REQUESTED':'UPGRADE_ROLLBACK_SUCCEEDED'},
+    detail:{rollback:phase==='complete'?'restored':phase==='running'?'running':'unknown',health:phase==='complete'?'ready':'unverified'}}})
+  let current=same('pending',3,true)
+  globalThis.fetch=async(_url,init)=>{
+    if(init?.method==='POST'){posts++;current=same('pending',3);return new Response(JSON.stringify({ok:true,data:current}),{status:202})}
+    return response(current)
+  }
+  const {vm,scope}=component()
+  try {
+    vm.applyStatus(current);await vm.recoverCurrent();await new Promise(r=>setImmediate(r))
+    assert.equal(vm.state.value.job.recovery.state,'pending');assert.equal(vm.state.value.job.recovery.attempts,3)
+    await vm.recoverCurrent();assert.equal(posts,1)
+    current=same('running',4);await vm.refresh();assert.equal(vm.state.value.job.recovery.state,'running')
+    current=same('complete',4);await vm.refresh();assert.equal(vm.state.value.job.recovery.state,'complete')
+    assert.equal(vm.state.value.job.id,'same-durable-job');assert.equal(posts,1)
+  }finally{scope.stop()}
+})
+
+test('recover HTTP 401 locks further recovery actions instead of only displaying an error', async()=>{
+  setupGlobals();let posts=0
+  const pending=status({job:{...job('unknown','same-durable-job'),can_recover:true}})
+  globalThis.fetch=async(_url,init)=>{
+    if(init?.method==='POST'){posts++;return new Response(JSON.stringify({ok:false,hint:'synthetic expired'}),{status:401})}
+    return response(pending)
+  }
+  const {vm,scope}=component()
+  try {
+    vm.applyStatus(pending);await vm.recoverCurrent();await new Promise(r=>setImmediate(r))
+    await vm.recoverCurrent();assert.equal(posts,1,'Expired identity cannot submit another recovery')
+  }finally{scope.stop()}
+})
+
+test('identity change while recovery POST is pending fences its response and later actions',async()=>{
+  setupGlobals();let posts=0;let finish!:(r:Response)=>void
+  const pending=status({job:{...job('unknown','old-owner-job'),can_recover:true}})
+  globalThis.fetch=async(_url,init)=>{
+    if(init?.method==='POST'){posts++;if(posts>1)return response(pending);return new Promise<Response>(resolve=>{finish=resolve})}
+    return response(pending)
+  }
+  const {vm,scope}=component()
+  try {
+    vm.applyStatus(pending);const recovering=vm.recoverCurrent()
+    localStorage.setItem('xj_auth_token','synthetic-other-token');setAuthUserId('other-owner')
+    finish(new Response(JSON.stringify({ok:true,data:pending}),{status:202}));await recovering
+    await new Promise(r=>setImmediate(r));await vm.recoverCurrent()
+    assert.equal(posts,1,'A response belonging to the prior identity must not re-enable recovery')
+  }finally{scope.stop()}
+})
+
+test('manual recovery busy is visible and retryable without creating another job', async () => {
+  setupGlobals(); let posts = 0
+  const pending = status({ job: { ...job('unknown', 'same-recovery-job'), can_recover: true } })
+  const recovered = status({ job: { ...job('unknown', 'same-recovery-job'), state: 'failed', can_recover: false } })
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === 'POST') {
+      assert.equal(String(url), '/xunjia/api/system/upgrade/same-recovery-job/recover')
+      posts++
+      return posts === 1
+        ? new Response(JSON.stringify({ ok: false, code: 'UPGRADE_RECOVERY_BUSY', hint: '恢复正在处理，请稍后重试当前任务' }), { status: 409 })
+        : response(recovered)
+    }
+    return response(posts >= 2 ? recovered : pending)
+  }
+  const { vm, scope } = component()
+  try {
+    vm.applyStatus(pending)
+    await vm.recoverCurrent()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.match(vm.submitError.value, /UPGRADE_RECOVERY_BUSY|忙|处理中|稍后.*重试/)
+    assert.equal(vm.submitting.value, false)
+    assert.equal(vm.state.value.job.can_recover, true)
+    assert.equal(posts, 1, 'Busy cannot trigger an automatic resubmission')
+    await vm.recoverCurrent()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(posts, 2)
+    assert.equal(vm.state.value.job.id, 'same-recovery-job')
+    assert.equal(vm.state.value.job.can_recover, false)
+  } finally { scope.stop() }
+})
+
 test('upgrade GET and POST keep auth, empty request body and application subpath', async () => {
   setupGlobals()
   const calls: { url: string; init?: RequestInit }[] = []

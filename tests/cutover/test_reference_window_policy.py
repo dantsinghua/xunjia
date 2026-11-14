@@ -36,6 +36,7 @@ class Desk:
 
     def inbound(self, text, **changes):
         self.seq += 1
+        changes.setdefault('occurred_at', self.now)
         return self.store.ingest(OWNER, self.thread, event_id='synthetic-in-'+str(self.seq),
             source_seq=self.seq, text=text, trade_day=self.service.trade_day(), **changes)
 

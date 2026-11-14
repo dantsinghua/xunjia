@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS xj2_thread (
         pending_since DOUBLE, last_ingest_at DOUBLE,
         source_watermark BIGINT NOT NULL DEFAULT 0, dispatch_version BIGINT NOT NULL DEFAULT 0,
         receiver_fence_id VARCHAR(160), receiver_fence_version BIGINT NOT NULL DEFAULT 0,
-        UNIQUE(owner_id,workbench_id,account_uid,peer_uid)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+        UNIQUE(owner_id,workbench_id,account_uid,peer_uid), KEY idx_xj2_thread_physical (account_uid,peer_uid)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS xj2_peer (
         member_id VARCHAR(64) PRIMARY KEY, group_id VARCHAR(64) NOT NULL,

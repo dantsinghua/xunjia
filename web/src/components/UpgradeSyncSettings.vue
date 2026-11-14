@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, type UpgradeDiagnostics, type UpgradeJobState, type UpgradeSyncStatus } from '../api'
-import { authUserId, HttpError } from '../lib/http'
+import { authToken, authUserId, HttpError } from '../lib/http'
+import { appPath } from '../lib/appBase'
 
+const recoveryPath = appPath('/upgrade-recovery')
 const state = ref<UpgradeSyncStatus | null>(null)
 const scheduleEnabled = ref(true), scheduleDirty = ref(false), savingSchedule = ref(false)
 const reading = ref(false), submitting = ref(false), fresh = ref(false)
@@ -12,6 +14,7 @@ const diagnosticsLoading = ref(false), downloadingLog = ref(false)
 const diagnosticsError = ref(''), logError = ref('')
 // A lost POST response must not turn a page refresh into another queue download.
 const pendingKey = 'xj_upgrade_pending:' + authUserId()
+const mountedToken = authToken(), mountedOwner = authUserId()
 const uncertainBaseline = ref<string | null>(null)
 let disposed = false, authExpired = false
 let timer: ReturnType<typeof setInterval> | undefined
@@ -37,12 +40,18 @@ const active = computed(() => !!state.value?.job && activeStates.includes(state.
 const unknown = computed(() => state.value?.job?.state === 'unknown' || uncertainBaseline.value !== null)
 const detail = computed(() => state.value?.job?.detail)
 const stage = computed(() => {
+  if (state.value?.job?.recovery?.code === 'UPGRADE_RECOVERY_REQUESTED') return '恢复请求已受理，等待后台执行'
+  if (state.value?.job?.recovery?.state === 'running') return '后台正在恢复旧版'
   if (detail.value?.rollback === 'running') return '升级失败，正在恢复旧版'
   if (detail.value?.rollback === 'restored') return '升级失败，已回退旧版'
   if (detail.value?.rollback === 'failed') return '升级失败，自动恢复失败'
   return state.value?.job ? labels[state.value.job.state] || '状态待确认' : '尚无升级任务'
 })
 const recoveryMessage = computed(() => {
+  if (state.value?.job?.recovery?.code === 'UPGRADE_RECOVERY_REQUESTED')
+    return '恢复请求已受理，等待后台执行。本页会自动读取结果，请勿重复提交。'
+  if (state.value?.job?.recovery?.state === 'running')
+    return '后台正在恢复旧版，本页会自动读取恢复结果。'
   if (detail.value?.rollback === 'running') return '正在自动恢复升级前版本，请等待恢复结果。'
   if (detail.value?.rollback === 'restored' && detail.value.health === 'failed')
     return '已回退到升级前版本，但旧版服务健康检查未通过，请下载诊断日志并联系技术支持。'
@@ -67,6 +76,7 @@ function rememberPending(value: string | null) {
   } catch { /* The mounted component still guards uncertain submissions. */ }
 }
 function applyStatus(value: UpgradeSyncStatus) {
+  if (!identityCurrent()) return
   if (state.value?.job?.id !== value.job?.id) resetDiagnostics()
   state.value = value
   if (!scheduleDirty.value) scheduleEnabled.value = value.schedule?.enabled ?? true
@@ -87,12 +97,24 @@ async function saveSchedule() {
   finally { savingSchedule.value=false }
 }
 async function bounded<T>(call: (signal: AbortSignal) => Promise<T>, forJob = false): Promise<T> {
+  if (!identityCurrent()) throw Error('登录身份已变化，请重新进入页面。')
   const controller = new AbortController()
   requests.add(controller)
   if (forJob) jobRequests.add(controller)
   const timeout = setTimeout(() => controller.abort(), 20000)
-  try { return await call(controller.signal) }
+  try {
+    const response = await call(controller.signal)
+    if (!identityCurrent()) throw Error('登录身份已变化，请重新进入页面。')
+    return response
+  } catch (e) { identityCurrent(); throw e }
   finally { clearTimeout(timeout); requests.delete(controller); jobRequests.delete(controller) }
+}
+function identityCurrent() {
+  if (authToken() === mountedToken && authUserId() === mountedOwner) return !authExpired
+  authExpired = true; fresh.value = false; reconnecting.value = false
+  error.value = '登录身份已变化，请重新进入页面后查看恢复结果。'
+  for (const request of requests) request.abort()
+  return false
 }
 function resetDiagnostics() {
   jobRevision++
@@ -150,7 +172,7 @@ async function downloadLog() {
   } finally { if (revision === jobRevision) downloadingLog.value = false }
 }
 async function refresh() {
-  if (disposed || authExpired || reading.value || submitting.value) return
+  if (disposed || !identityCurrent() || reading.value || submitting.value) return
   reading.value = true
   try {
     const response = await bounded(signal => api.upgradeStatus(signal))
@@ -197,6 +219,24 @@ async function synchronize() {
     if (!disposed) void refresh()
   }
 }
+async function recoverCurrent() {
+  const job = state.value?.job
+  if (!job?.can_recover || submitting.value || disposed || !identityCurrent()) return
+  submitting.value = true; submitError.value = ''
+  try {
+    const response = await bounded(signal => api.recoverUpgrade(job.id, signal))
+    if (disposed) return
+    if (!response.ok || !response.data) throw Error(response.hint || '当前任务恢复尚未确认')
+    applyStatus(response.data)
+  } catch (e) {
+    if (!disposed) {
+      if (e instanceof HttpError && e.status === 401) { authExpired = true; fresh.value = false }
+      submitError.value = authExpired ? '登录已过期或身份已变化，请重新进入页面后查看恢复结果。'
+        : e instanceof Error ? e.message : '请刷新当前任务恢复状态'
+    }
+  }
+  finally { submitting.value = false; if (!disposed) void refresh() }
+}
 onMounted(() => {
   try { uncertainBaseline.value = sessionStorage.getItem(pendingKey) } catch { /* Storage may be unavailable. */ }
   void refresh()
@@ -213,6 +253,7 @@ onBeforeUnmount(() => {
   <section class="upgrade-settings" aria-labelledby="upgrade-title" data-testid="upgrade-sync-settings" :aria-busy="submitting || active">
     <h3 id="upgrade-title">升级包同步</h3>
     <p>从升级专用通道同步增量升级包，准备期间旧版继续运行；校验通过后切换版本，服务会短暂停顿。升级失败时自动恢复旧版，本页会自动读取升级和恢复结果。</p>
+    <p><a :href="recoveryPath" target="_blank" rel="noopener noreferrer" data-testid="upgrade-recovery-link">升级恢复与诊断</a>：可提前打开或收藏此独立页面，业务服务暂时不可用时仍可查看升级状态与诊断。</p>
     <div class="autoupgrade" data-testid="upgrade-auto-settings"><slot name="autoupgrade">
       <label><input v-model="scheduleEnabled" type="checkbox" :disabled="!state?.can_upgrade || savingSchedule" @change="scheduleDirty=true" />每天北京时间00:00自动检查并升级</label>
       <p>每天自动检查一次；与手动升级共用互斥保护，正在升级时不会重复执行。手动升级仍可随时发起。</p>
@@ -264,6 +305,8 @@ onBeforeUnmount(() => {
     <div class="controls settings-actions">
       <button class="btn-primary" type="button" data-testid="upgrade-sync" :disabled="!canStart" @click="synchronize">{{ submitting ? '正在提交…' : active ? '升级进行中…' : '同步并升级' }}</button>
       <button class="btn-ghost" type="button" :disabled="reading || submitting || authExpired" @click="refresh">{{ reading ? '正在读取…' : '刷新升级状态' }}</button>
+      <button v-if="state?.job?.can_recover" class="btn-ghost" type="button" :disabled="reading || submitting || authExpired" @click="recoverCurrent">恢复当前任务</button>
+      <span v-if="state?.job?.recovery?.attempts">恢复已尝试 {{ state.job.recovery.attempts }} 次 · {{ state.job.recovery.code }}</span>
       <template v-if="state?.job">
         <button class="btn-ghost" type="button" data-testid="upgrade-diagnostics-toggle" :aria-expanded="diagnosticsOpen" aria-controls="upgrade-timeline" :disabled="authExpired" @click="toggleDiagnostics">{{ diagnosticsOpen ? '收起诊断' : '查看诊断' }}</button>
         <button class="btn-ghost" type="button" data-testid="upgrade-log-download" :disabled="downloadingLog || authExpired" @click="downloadLog">{{ downloadingLog ? '正在下载…' : '下载诊断日志' }}</button>

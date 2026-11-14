@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 
 import pytest
 
@@ -20,6 +21,33 @@ def entry():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize('relative',[
+    'deploy/upgrade-recovery.html','deploy/nginx-xunjia-locations.conf',
+    'deploy/systemd/xunjia-upgrade-control.service.example',
+    'deploy/xunjia-upgrade-control.service','deploy/upgrade.timer',
+    'deploy/upgrade.socket','web/src/recovery.css',
+])
+def test_source_manifest_detects_new_control_surface_edit_and_deletion(tmp_path,monkeypatch,relative):
+    caller=entry();monkeypatch.setattr(caller,'ROOT',tmp_path)
+    subprocess.run(['git','init','-q',str(tmp_path)],check=True,timeout=15)
+    file=tmp_path/relative;file.parent.mkdir(parents=True);file.write_text('first source\n')
+    before=caller.manifest()
+    assert relative in before
+    file.write_text('changed source\n')
+    after=caller.manifest()
+    assert before[relative]!=after[relative]
+    file.unlink()  # Exact synthetic fixture created in this test's own repository.
+    assert relative not in caller.manifest()
+
+
+def test_missing_explicit_load_gate_fails_before_running_other_groups(tmp_path,monkeypatch):
+    caller=entry();monkeypatch.setattr(caller,'ROOT',tmp_path)
+    monkeypatch.setattr(caller,'run_logged',lambda *a,**k:pytest.fail('Missing requested gate reached execution'))
+    monkeypatch.setattr(sys,'argv',['run_verification.py','--browsers-path',str(tmp_path/'browser'),'--load'])
+    with pytest.raises(SystemExit) as error:caller.main()
+    assert error.value.code==2
 
 
 def test_run_logged_uses_deliverable_runner_and_survives_actual_offline_conftest(tmp_path, monkeypatch):

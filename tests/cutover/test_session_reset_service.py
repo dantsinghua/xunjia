@@ -126,7 +126,7 @@ def finish(case):
     pytest.fail('Actual signed reset handshake did not reach complete: '+repr(current))
 
 
-def test_real_signed_handshake_archives_scope_preserves_unknown_and_new_epoch_can_claim(reset_case):
+def test_real_signed_handshake_archives_scope_and_preserves_old_unknown_send_barrier(reset_case):
     from server.negotiation.prices import InvalidFact
     import json
     c=setup_wire(reset_case);service=c.app.state.inquiry;commands=service.commands_core;store=c.app.state.repository
@@ -166,14 +166,14 @@ def test_real_signed_handshake_archives_scope_preserves_unknown_and_new_epoch_ca
     with store.db.transaction(write=False) as tx:
         assert tx.execute('SELECT COUNT(*) AS n FROM xj2_message').fetchone()['n']==before_messages
         assert tx.execute('SELECT COUNT(*) AS n FROM xj2_session_reset').fetchone()['n']==1
-    # Current epoch authorization no longer inherits old-epoch UNKNOWN mutex.
+    # A reset/epoch acknowledgment cannot settle the old delivery outcome.
     new=confirmed(c,key='new-after-reset',peers=[next(x['peer_id'] for x in result['commands'] if x['command_id']==uncertain['command_id'])])
     new_row=commands.get(B.owner_user_id,new['commands'][0]['command_id'])
     assert new_row['account_epoch']==1
     claim=commands.claim(B.owner_user_id,new_row['command_id'])
-    assert claim and claim['state']=='PENDING'
-    wire=c.app.state.dispatcher._wire(B.owner_user_id,claim)
-    assert wire['account_epoch']==1
+    assert claim is None
+    assert commands.review(B.owner_user_id,uncertain['command_id'])['review_context']['retired'] is True
+    assert commands.get(B.owner_user_id,uncertain['command_id'])['state']=='UNKNOWN'
     assert start(c)==completed, 'Same request remains idempotent after completion'
 
 
@@ -412,7 +412,7 @@ def test_old_uncertain_cancel_continues_until_a_real_reset_barrier_is_applied(re
     assert current['state']=='local_applied',current
     c.now[0]+=6
     dispatcher.run_once()
-    assert [(op,wire['command_id']) for op,wire in recorder.calls]==[('cancel',cid)]
+    assert [(op,wire['command_id']) for op,wire in recorder.calls]==[('cancel',cid),('reconcile',cid)]
     assert service.commands_core.get(B.owner_user_id,cid)['state']==old_state
 
 

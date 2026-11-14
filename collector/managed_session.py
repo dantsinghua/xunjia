@@ -6,13 +6,17 @@ from contextlib import suppress
 from collector import qb_ws,qb_apollo
 from collector.qb_gateway import WS,authenticate,merge_sid,QuoteAuthenticationError
 from collector.store import Store
-from server.quote_probe import market_connect
+from server.quote_probe import market_connect, validated_token, subscription_packet, checked_packet, quote_message
 async def _join_io(call,*args):
     task=asyncio.create_task(asyncio.to_thread(call,*args))
     try:return await asyncio.shield(task)
     except asyncio.CancelledError:
         # Finish an already-issued database write before closing its connection.
-        with suppress(Exception):await task
+        while not task.done():
+            try:await asyncio.shield(task)
+            except asyncio.CancelledError:continue
+            except Exception:break
+        with suppress(Exception,asyncio.CancelledError):task.result()
         raise
 async def collect(values,update,database,*,dictionary_resolver=None):
     cookie=merge_sid(values['cookie'],values['sid'])
@@ -20,11 +24,7 @@ async def collect(values,update,database,*,dictionary_resolver=None):
         from collector.bond_dictionary import resolver_from_env
         dictionary_resolver=resolver_from_env(cookie,values['device_id'])
     tok=await _join_io(authenticate,cookie,values['device_id'])
-    token=tok.get('t') or tok.get('token')
-    if not isinstance(token,str) or not token:raise QuoteAuthenticationError('QUOTE_TOKEN_MISSING')
-    expiration=tok.get('ea')
-    deadline=float(expiration)/1000-60 if isinstance(expiration,(int,float)) and expiration else None
-    if deadline and deadline<=time.time():raise QuoteAuthenticationError('QUOTE_TOKEN_EXPIRED')
+    token,deadline=validated_token(tok)
     holder=[]
     def open_store():
         import pymysql
@@ -41,9 +41,9 @@ async def collect(values,update,database,*,dictionary_resolver=None):
             dictionary_worker=DictionaryWorker(dictionary_resolver,store,update=update)
             dictionary_worker.start()
         async with market_connect(qb_ws.ws_url(WS,token),cookie,token,15) as ws:
-            groups=[f'{kind}_{broker}' for kind in (1,5) for broker in (1,2,3,6,7,8,9)]
-            await ws.send(qb_ws.encode_packet(qb_ws.PT_EVENT,qb_ws.EV_JOIN_GROUP,qb_ws.encode_join_group(groups),ack_id=1))
-            update(state='streaming',**stats)
+            await ws.send(subscription_packet())
+            update(state='subscribing',**stats)
+            received_data=False
             async def load_day_snapshots():
                 from collector.market_snapshot import fetch_snapshot
                 for kind,path in (('quotes',qb_apollo.BEST_QUOTES),('trades',qb_apollo.TRADES)):
@@ -73,13 +73,13 @@ async def collect(values,update,database,*,dictionary_resolver=None):
                 stats['last_frame_at']=time.time()
                 if isinstance(raw,str):continue
                 try:
-                    packet=qb_ws.decode_packet(raw)
-                    if packet['eventType']!=qb_ws.EV_GROUP_MESSAGE_NOTIFICATION:continue
-                    group=qb_ws.decode_group_message(packet['data'])
-                    payload=group['messageContent'];kind=group['messageType']
-                    if not payload or kind not in (1,5):continue
-                    row=qb_apollo.parse_push_quote(payload) if kind==1 else qb_apollo.parse_push_trade(payload)
-                    if not row:continue
+                    packet=checked_packet(raw)
+                    if packet['type']==5 and packet['ackId']==1:
+                        if not received_data:update(state='subscribed',**stats)
+                        continue
+                    message=quote_message(packet)
+                    if message is None:continue
+                    kind,row=message
                 except (ValueError,TypeError,IndexError,KeyError,OverflowError):
                     stats['decode_errors']+=1;update(**stats);continue
                 if kind==1:stats['quotes_received']+=1
@@ -89,7 +89,9 @@ async def collect(values,update,database,*,dictionary_resolver=None):
                     stats['quotes_written']+=written
                     stats['last_quote_at']=time.time()
                 else:stats['trades_written']+=written
-                update(**stats)
+                received_data=True
+                update(state='streaming',**stats)
+            raise QuoteAuthenticationError('QUOTE_TOKEN_EXPIRED')
     finally:
         if snapshot_task:
             snapshot_task.cancel()

@@ -24,12 +24,21 @@ def test_explicitly_enabled_source_resumes_on_service_restart_without_page(tmp_p
     else: monkeypatch.setenv('XUNJIA_QUOTE_AUTOSTART', legacy_flag)
     async def run():
         seen=[]; first=controller(tmp_path, seen); save_quote(CREDS, tmp_path)
-        await first.start('alice'); await asyncio.sleep(0)
+        await first.start('alice',{'expected_revision':first.status('alice')['revision']}); await asyncio.sleep(0)
         await first.shutdown()
         assert json.loads((tmp_path/'collector-state.json').read_text())['enabled'] is True
         second=controller(tmp_path, seen)
         try:
-            await second.startup(); await asyncio.sleep(0)
+            # Startup deliberately returns before the deferred resume attempt.
+            # Await its real session signal, not an assumed number of loop ticks.
+            resumed=asyncio.Event()
+            original=second._session
+            async def session(values,update):
+                resumed.set()
+                await original(values,update)
+            second._session=session
+            await second.startup()
+            await asyncio.wait_for(resumed.wait(),2)
             assert second.status('bob')['collector_active'] is True
             assert seen == ['started','closed','started']
         finally: await second.shutdown()
@@ -39,7 +48,7 @@ def test_saved_credentials_alone_never_start_and_explicit_stop_survives_restart(
     async def run():
         seen=[]; c=controller(tmp_path, seen); save_quote(CREDS, tmp_path)
         await c.startup(); assert not c.status('alice')['collector_active']
-        await c.start('alice'); await asyncio.sleep(0); await c.stop('bob')
+        await c.start('alice',{'expected_revision':c.status('alice')['revision']}); await asyncio.sleep(0); await c.stop('bob')
         c2=controller(tmp_path, seen); await c2.startup()
         assert not c2.status('alice')['collector_active']
         assert seen == ['started', 'closed']
@@ -51,7 +60,7 @@ def test_unexpected_normal_disconnect_is_backed_off_not_a_hot_loop(tmp_path):
         async def collect(values, update): calls.append(1)
         c=QuoteControl(directory=tmp_path,reader=object(),session=collect,db_check=lambda:{'ok':True})
         save_quote(CREDS,tmp_path)
-        await c.start('alice')
+        await c.start('alice',{'expected_revision':c.status('alice')['revision']})
         try:
             await asyncio.sleep(.02)
             assert len(calls)==1
@@ -77,7 +86,7 @@ def test_no_page_or_valid_browser_token_is_required_after_explicit_start(tmp_pat
                    quote_control=c,auth_config=AuthConfig(sso_secret='synthetic',session_secret='k'*40,clock=lambda:now[0]))
     with TestClient(app) as client:
         headers={'Authorization':'Bearer '+app.state.auth.issue_token(AuthUser('alice','Alice'))}
-        assert client.post('/api/im/quote/start',headers=headers).status_code==200
+        assert client.post('/api/im/quote/start',json={'expected_revision':c.status('alice')['revision']},headers=headers).status_code==200
         first=len(ticks);time.sleep(.05)
         assert len(ticks)>first and app.state.quote_hub.clients=={}
         now[0]+=86401

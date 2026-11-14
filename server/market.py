@@ -60,6 +60,19 @@ def maturity_years(days, term):
     return number(match.group(1)) if match else None
 
 
+def has_private_value(floor):
+    """Only persisted owner instructions or a valid saved floor need a carrier."""
+    if not isinstance(floor,dict):return False
+    for item in floor.get('instructions') or []:
+        if (isinstance(item,dict) and item.get('our_side') in ('BUY','SELL')
+                and number(item.get('target_volume')) is not None and number(item['target_volume'])>0):
+            return True
+    if floor.get('kind') not in ('bp','yield'):return False
+    try:decimal(floor.get('value'))
+    except ValueError:return False
+    return True
+
+
 def project_intent(row, floor):
     """Owner group targets/limits, falling back to saved floors without a group."""
     row.update(ib=None, io=None, ibv=None, iov=None)
@@ -141,13 +154,15 @@ def matches(row,f):
 
 
 class MarketService:
-    def __init__(self,repository,*,rows_provider=None,static_provider=None,detail_provider=None,brokers_provider=None,qt_provider=None):
+    def __init__(self,repository,*,rows_provider=None,static_provider=None,detail_provider=None,brokers_provider=None,qt_provider=None,static_lookup=None):
         self.repo=repository
         self.rows_provider=rows_provider
         self.static_provider=static_provider
         self.detail_provider=detail_provider
         self.brokers_provider=brokers_provider
         self.qt_provider=qt_provider
+        # Keep bounded static lookup independent of live row availability.
+        self.static_lookup=static_lookup or getattr(getattr(rows_provider,'__self__',None),'query_private',None)
 
     MAX_SELECTION = 100000
 
@@ -163,6 +178,8 @@ class MarketService:
         result=[]
         for source in sources:
             row={k:deepcopy(source.get(k)) if source.get(k) is None or isinstance(source.get(k),(str,int,float,bool)) or k=='tags' and isinstance(source.get(k),list) and all(isinstance(t,str) for t in source[k]) else None for k in keys}
+            from .market_cache import settlement_quotes
+            row['settlement_quotes']=settlement_quotes(source.get('settlement_quotes'))
             if not row['code'] or not row['name']:continue
             row.update(status=status.get(row['code'],'待询价'),ib=None,io=None,ibv=None,iov=None,scheme=None)
             vy,np=row['val_yield'],row['net_price']
@@ -172,23 +189,41 @@ class MarketService:
         return result
 
     def _public_query(self,owner,f,*,before=0,before_uni=0,limit=50,codes=None,excluded=()):
-        if f['channel'] in ('qt','mm') or self.rows_provider is None:return [],0
+        if f['channel'] in ('qt','mm'):return [],0
         status,floors=self._overlays(owner)
+        private_codes={code for code,floor in floors.items() if has_private_value(floor)}
+        if len(private_codes)>100000:raise ValueError('本人内部意向候选超过10万条，请缩小范围')
+        if self.rows_provider is None:
+            if not private_codes or not callable(self.static_lookup):return [],0
+            sources,total=self.static_lookup(f,status,windcodes=private_codes,before=before,
+                before_uni=before_uni,limit=limit,codes=codes,excluded=excluded)
+            return self._project(sources,status,floors),total
         provider=getattr(self.rows_provider,'__self__',None)
         query=getattr(provider,'query',None)
         if callable(query):
-            sources,total=query(f,status,before=before,before_uni=before_uni,limit=limit,codes=codes,excluded=excluded)
+            extra={'private_codes':private_codes} if private_codes and callable(getattr(provider,'query_private',None)) else {}
+            sources,total=query(f,status,before=before,before_uni=before_uni,limit=limit,codes=codes,excluded=excluded,**extra)
             return self._project(sources,status,floors),total
         # Explicitly injected iterable providers support small offline fixtures.
         # The production QB bound provider always takes the query path above.
-        rows=self._project(self.rows_provider(f['channel'],f['broker']),status,floors)
+        from .market_cache import project_settlement, requested_clearings
+        rows=self._project([project_settlement(row,requested_clearings(f),api=True)
+                            for row in self.rows_provider(f['channel'],f['broker'])],status,floors)
+        members={r['code'] for r in rows}
         wanted=set(codes) if codes is not None else None
         omitted=set(excluded)
-        rows=[r for r in rows if matches(r,f) and (wanted is None or r['code'] in wanted) and r['code'] not in omitted]
+        rows=[r for r in rows if (any(number(r.get(k)) is not None for k in ('ob','oo')) or has_private_value(r.get('floor')))
+              and matches(r,f) and (wanted is None or r['code'] in wanted) and r['code'] not in omitted]
         rows.sort(key=lambda r:(r.get('flowId') or 0,str(r['bondUniCode'] or '')),reverse=True)
         total=len(rows)
         if before:
             rows=[r for r in rows if (r.get('flowId') or 0)<before or ((r.get('flowId') or 0)==before and before_uni and str(r['bondUniCode'])<str(before_uni))]
+        if private_codes and callable(self.static_lookup):
+            from .qt_market import page
+            sources,extra=self.static_lookup(f,status,windcodes=private_codes-members,before=before,
+                before_uni=before_uni,limit=limit,codes=codes,excluded=excluded)
+            private=self._project(sources,status,floors)
+            return page(rows[:limit]+private,before,before_uni,limit),total+extra
         return rows[:limit],total
 
     def _query(self,owner,f,*,before=0,before_uni=0,limit=50,codes=None,excluded=()):
@@ -205,6 +240,20 @@ class MarketService:
         if total>self.MAX_SELECTION:raise ValueError('选择或导出超过10万行，请缩小范围')
         return rows
 
+    def projection_mode(self, owner, selection):
+        f = parse_filter(selection.get('filter') or {'groups':selection.get('groups') or ['bond-all']})
+        status = self.qt_provider.status(owner) if self.qt_provider is not None else {'configured':False}
+        return {'privateCombined': f['channel'] == 'best' and self.qt_provider is not None
+                and bool(getattr(self.qt_provider, 'configured', True)),
+                'quoteConfigRevision': str(status.get('revision', ''))}
+
+    def resolve_page(self, owner, selection):
+        before = self.projection_mode(owner, selection)
+        rows = self.resolve(owner, selection)
+        after = self.projection_mode(owner, selection)
+        if before != after:raise ValueError('行情配置已变化，请重新读取')
+        return {'ok':True, 'data':rows, 'total':len(rows), **after}
+
     def detail(self, owner, code):
         rows = self.resolve(owner, {'windcodes': [code]})
         if not rows:return None
@@ -217,8 +266,10 @@ class MarketService:
 
     def page(self,owner,*,filter_spec=None,before=0,before_uni=0,limit=50):
         f=parse_filter(filter_spec)
+        mode=self.projection_mode(owner, {'filter': f})
         if type(limit) is not int or not 1<=limit<=500:raise ValueError('每页须1至500行')
         rows,total=self._query(owner,f,before=before,before_uni=before_uni,limit=limit+1)
+        if mode!=self.projection_mode(owner, {'filter': f}):raise ValueError('行情配置已变化，请重新读取')
         picked=rows[:limit]
         from .qt_quotes import COLUMNS
         qt=f['channel']=='qt'
@@ -230,13 +281,19 @@ class MarketService:
         elif not qt and self.rows_provider is None and (self.qt_provider is None or not getattr(self.qt_provider,'configured',True)):reason='行情数据源尚未配置'
         source=('qt_private' if qt else 'public_with_private_qt' if f['channel']=='best' and self.qt_provider is not None and getattr(self.qt_provider,'configured',True)
                 else 'public' if self.rows_provider else 'not_configured')
+        private_only=bool(picked) and all(row.get('flowId')==-1 for row in picked)
+        if private_only:
+            source='private_intent';reason=None
+        elif picked:
+            reason=None
         return {'ok':True,'data':picked,'total':total,'hasMore':len(rows)>limit,
                 'nextBefore':picked[-1]['flowId'] if picked else 0,
                 'nextUni':(picked[-1].get('pageKey') or picked[-1].get('bondUniCode') or picked[-1]['code']) if picked else 0,
                 'limit':limit,'emptyReason':reason,'source':source,'groups':f['groups'],
-                'qtColumns':COLUMNS if qt else [],'privateCombined':source=='public_with_private_qt',
+                'qtColumns':COLUMNS if qt else [],**mode,
                 'qtStatus':self.qt_provider.status(owner) if self.qt_provider is not None else {'configured':False},
-                'sourceNotice':('QT意向：本人对话报价明细；底价来自本人已保存策略，不是QT报价。'
+                'sourceNotice':('内部意向按本人保存值展示；外部未提供的报价留空。'
+                    if private_only else 'QT意向：本人对话报价明细；底价来自本人已保存策略，不是QT报价。'
                     if qt else '最优报价按同券、到期收益率及可比清算口径合并；QT不参与公共广播。'
                     if source=='public_with_private_qt' else '')}
 

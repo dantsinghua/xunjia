@@ -70,7 +70,7 @@ class ApplicationStore(Store):
     def preferences(self,owner):
         with self.db.transaction(write=False) as tx:
             row=tx.execute('SELECT config_json FROM xj2_binding WHERE owner_id=?',(owner,)).fetchone()
-        if row is None:raise PermissionError('Account binding is not configured')
+        if row is None:raise PermissionError('尚未绑定本人采集账号，请先在账号设置中完成绑定')
         return json.loads(row['config_json'])
     def save_preferences(self,owner,change):
         if not isinstance(change,dict):raise InvalidFact('Preferences must be an object')
@@ -81,7 +81,7 @@ class ApplicationStore(Store):
         return current
     def require_binding(self,tx,owner):
         row=tx.execute('SELECT * FROM xj2_binding WHERE owner_id=?',(owner,)).fetchone()
-        if row is None:raise PermissionError('Account binding is not configured')
+        if row is None:raise PermissionError('尚未绑定本人采集账号，请先在账号设置中完成绑定')
         return dict(row)
     def audit(self,tx,owner,kind,entity,data):
         tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES(?,?,?,?,?,?)',

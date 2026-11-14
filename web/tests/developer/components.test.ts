@@ -119,3 +119,35 @@ test('已有券收到静态变更即更新券种期限并移出旧筛选',()=>{
  const out=vm.applyDelta(base,{u:base.bondUniCode||base.code,f:22,t:1000,s:{bond_uni_code:base.bondUniCode||base.code,windcode:base.code,sec_name:'更新券名',bond_type:'国债',residual_maturity:'7Y',val_yield:2.5,net_price:101,val_date:'2026-10-13'}}).row
  vm.bonds.value=[out];assert.equal(out.name,'更新券名');assert.equal(out.term,'7Y');assert.equal(out.val,'2.5/101');assert.equal(vm.rows.value.length,0);scope.stop()
 })
+
+// Private-only REST and public WebSocket ordering; real Quote SFC.
+const privateProjectionSeed=()=>({...buildBonds()[0],code:'000200.IB',bondUniCode:'200',flowId:5,ib:'1.2345',ibv:'111',io:'3.4567',iov:'222',ob:'8.1000',obv:'9000',oo:'8.2000',oov:'8000',hasActiveIntent:true})
+function privateProjectionSetup(){const scope=effectScope();const vm:any=scope.run(()=>(Quote as any).setup({}, {expose(){},emit(){}}));const row=privateProjectionSeed();vm.takePage({ok:true,data:[row],total:1,hasMore:false},'replace');return {scope,vm,row}}
+const privateProjectionRow=(row:any)=>({...row,flowId:-1,privateOnly:true,ob:null,obv:null,oo:null,oov:null,obs:null,oos:null,issueTime:null})
+
+test('完成的private-only REST清空旧公开价量，保留本人的四内部值',async()=>{
+ const {scope,vm,row}=privateProjectionSetup()
+ globalThis.fetch=async()=>response({ok:true,data:[privateProjectionRow(row)]})
+ try {
+  await vm.headSync()
+  assert.equal(vm.bonds.value.length,1)
+  const result=vm.bonds.value[0]
+  assert.deepEqual([result.ib,result.ibv,result.io,result.iov],['1.2345','111','3.4567','222'])
+  assert.deepEqual([result.ob,result.obv,result.oo,result.oov],['—','—','—','—'])
+ }finally{scope.stop()}
+})
+
+test('private-only REST在途期间收到较新WS，完成时不得删掉新公开报价或内部值',async()=>{
+ const {scope,vm,row}=privateProjectionSetup();let complete!:(value:Response)=>void
+ globalThis.fetch=async()=>new Promise(resolve=>{complete=resolve})
+ const originalWindow=globalThis.window;(globalThis as any).window={}
+ try {
+  const pending=vm.headSync();assert.equal(typeof complete,'function')
+  vm.onBatch(new Map([['bond-all',[{u:'200',f:6,t:1800000000000,bb:9.1,bo:9.2,bbv:901,bov:902}]]]))
+  complete(response({ok:true,data:[privateProjectionRow(row)]}));await pending
+  const result=vm.bonds.value[0]
+  assert.equal(vm.bonds.value.length,1)
+  assert.deepEqual([result.ib,result.ibv,result.io,result.iov],['1.2345','111','3.4567','222'])
+  assert.deepEqual([result.ob,result.obv,result.oo,result.oov],['9.1000','901','9.2000','902'])
+ }finally{scope.stop();globalThis.window=originalWindow}
+})

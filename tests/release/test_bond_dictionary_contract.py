@@ -347,7 +347,7 @@ def test_managed_quote_is_persisted_before_dictionary_enqueue_and_worker_is_clos
     monkeypatch.setattr(session, 'authenticate', lambda *args: {'t': 'synthetic-token'})
     monkeypatch.setattr(session, 'market_connect', lambda *args: Websocket())
     monkeypatch.setattr(pymysql, 'connect', lambda **kwargs: SimpleNamespace(close=lambda: events.append('store-closed')))
-    monkeypatch.setattr(session.qb_ws, 'decode_packet', lambda raw: {'eventType': 16, 'data': b'synthetic'})
+    monkeypatch.setattr(session.qb_ws, 'decode_packet', lambda raw: {'type': session.qb_ws.PT_EVENT, 'eventType': 16, 'data': b'synthetic'})
     monkeypatch.setattr(session.qb_ws, 'decode_group_message', lambda data: {'messageType': 1, 'messageContent': b'synthetic'})
     monkeypatch.setattr(session.qb_apollo, 'parse_push_quote', lambda payload: {'bond_uni_code': 1001})
     async def run():

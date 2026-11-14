@@ -19,7 +19,8 @@ def release_desk(selection, browser, production_builds):
     expected_context = client.headers.pop('X-Xunjia-Context')
     app.state.market.rows_provider = lambda channel, broker: [
         {'code': 'SYN-A.IB', 'name': 'Release synthetic bond', 'bondUniCode': 1,
-         'flowId': 1, 'val_yield': '2.30', 'net_price': '100.00', 'tags': []}]
+         'flowId': 1, 'val_yield': '2.30', 'net_price': '100.00', 'tags': [],
+         'ob': '2.10', 'obv': 1000, 'obs': 'Synthetic broker', 'clearing': '+1'}]
     root = production_builds[0]['root']
     class Static(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):

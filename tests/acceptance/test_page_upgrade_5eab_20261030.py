@@ -18,6 +18,8 @@ FIELD_ROOT = Path('/home/anlin/.local/state/xunjia-auto-base-20261030/release/ta
 FIELD_BUILD = '5eab3189d0fe54510deef4cf560aa6bec726b53942a0b85c5b1a5e1a55152703'
 RECOVERY_BUILD = '404a02b31e9dd429134deb31242c50b13cfdd05853e6724905b20606fff45353'
 DSL_BUILD = 'ff0d47e83f092c22da96e743c006f15eb14818a4345d02c80ed11bb5fdf7171e'
+EEB_BUILD = 'eeb12b6dccdcd0cb624536edfceea13ceacc48c4ed9d695e5dd75fd42f67a085'
+AD7_BUILD = 'ad7a447d76dc6fc3b049c9042d9a603f2bfa31994bed20f589bb8c8816dafb1b'
 VERIFIER_SHA256 = '550c063dd44e8ca53dbd56240814a3677e0dff580e88ddb24a8b5c41a2551e78'
 # Independently verified complete local bundles, 2026-10-31. Inputs may select
 # these identities; they cannot supply an arbitrary path or replacement hash.
@@ -27,6 +29,14 @@ BASELINES = {
                      'c933fabf61c4a6cdaac1df7ae7ea951b3dd9d9c3db682cd15a5c4879e0e882f4'),
     DSL_BUILD: (Path('/home/anlin/.local/state/xunjia-qa-dsl060-20261030/target'),
                 'f0fde5a7c8d3824617bb3f5131e202706f3d05f6cfc34504c105cf9105c02f4e'),
+    # Independently rehashed 273 files and bound to the retained signed ZIP,
+    # 2026-11-06; this is an additional supported input, not current release proof.
+    EEB_BUILD: (Path('/mnt/c/Users/anlin/xunjia-fix9-artifacts-20261104/candidate8'),
+                '4d18bc2b1e10dba4c4227deb2ce8013116ae1178809cc5bec842b22ccae2a79c'),
+    # Published ad7: independently rehashed 280 files, verified its ZIP signature
+    # and capsule-to-bundle binding before admitting it as a retained baseline.
+    AD7_BUILD: (Path('/mnt/c/Users/anlin/xunjia-review-artifacts-20261106/candidate1'),
+                '6cde216441f5c91cb507c3d254b8a1dc8a08e9ba9bd7a426202dd39fd40c641b'),
 }
 
 
@@ -34,6 +44,10 @@ def checked_baselines(value):
     assert isinstance(value, list) and value and all(isinstance(item, str) for item in value)
     assert len(value) == len(set(value)) and set(value) <= set(BASELINES)
     assert set(value) == {FIELD_BUILD} or {RECOVERY_BUILD, DSL_BUILD} <= set(value), 'New field release must support both 404a02 and ff0d47'
+    if AD7_BUILD in value:
+        assert set(value) == set(BASELINES), 'Adding published ad7 must retain all four preceding supported baselines'
+    elif EEB_BUILD in value:
+        assert set(value) == {FIELD_BUILD, RECOVERY_BUILD, DSL_BUILD, EEB_BUILD}, 'Adding the installed eeb baseline cannot drop any original supported baseline'
     return value
 
 
@@ -146,6 +160,11 @@ print(json.dumps({'verifier':str(pathlib.Path(sys.argv[1]).resolve()),'target_bu
 
 
 @pytest.mark.parametrize('value', [[], [FIELD_BUILD, FIELD_BUILD], ['0'*64], [RECOVERY_BUILD], [DSL_BUILD],
+                                  [EEB_BUILD], [EEB_BUILD, RECOVERY_BUILD, DSL_BUILD],
+                                  [AD7_BUILD], [AD7_BUILD, FIELD_BUILD, RECOVERY_BUILD, DSL_BUILD],
+                                  [AD7_BUILD, EEB_BUILD, RECOVERY_BUILD, DSL_BUILD],
+                                  [AD7_BUILD, EEB_BUILD, FIELD_BUILD, DSL_BUILD],
+                                  [AD7_BUILD, EEB_BUILD, FIELD_BUILD, RECOVERY_BUILD],
                                   [{'build': FIELD_BUILD, 'root': '/tmp/unverified'}]])
 def test_expected_baselines_cannot_widen_or_silently_drop_required_field_versions(value):
     with pytest.raises(AssertionError):
@@ -155,3 +174,11 @@ def test_expected_baselines_cannot_widen_or_silently_drop_required_field_version
 def test_legacy_single_5eab_and_explicit_three_baseline_modes_remain_supported():
     assert checked_baselines([FIELD_BUILD]) == [FIELD_BUILD]
     assert checked_baselines([FIELD_BUILD, RECOVERY_BUILD, DSL_BUILD]) == [FIELD_BUILD, RECOVERY_BUILD, DSL_BUILD]
+    assert checked_baselines([FIELD_BUILD, RECOVERY_BUILD, DSL_BUILD, EEB_BUILD]) == [FIELD_BUILD, RECOVERY_BUILD, DSL_BUILD, EEB_BUILD]
+    assert checked_baselines([FIELD_BUILD, RECOVERY_BUILD, DSL_BUILD, EEB_BUILD, AD7_BUILD]) == [FIELD_BUILD, RECOVERY_BUILD, DSL_BUILD, EEB_BUILD, AD7_BUILD]
+
+
+@pytest.mark.parametrize('build', [EEB_BUILD, AD7_BUILD])
+def test_pinned_newer_verifier_is_bound_to_the_retained_bundle_manifest(build):
+    source = baseline_source_verified(build, 'app/relay/upgrade_package.py')
+    assert source.is_file()

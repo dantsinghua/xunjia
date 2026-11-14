@@ -45,6 +45,18 @@ class InstitutionSelection:
         if not channel["ready"]:raise ValueError(channel["hint"])
         return b
 
+    def require_local_binding(self, owner):
+        self._ready()
+        if not self.institution._configuration_current():
+            raise ValueError("文件中转配置已变化，请重新读取并应用配置")
+        binding = self.repository.binding_for(owner)
+        if not binding:raise ValueError("请先选择当前工作台使用的企点号")
+        preferences = self.repository.preferences(owner)
+        if (preferences.get('relay_contract') != CONTRACT
+                or preferences.get('relay_institution_id') != self.institution.keys.institution_id):
+            raise ValueError("机构配置已变化，请重新选择当前账号")
+        return binding
+
     def contacts(self, owner, *, refresh=False):
         self._ready();b=self.repository.binding_for(owner)
         if not b:raise ValueError("请先选择当前工作台使用的企点号")
@@ -107,7 +119,7 @@ class InstitutionSelection:
             with self.repository.write(owner) as tx:
                 old=tx.execute("SELECT * FROM xj2_binding WHERE owner_id=?",(owner,)).fetchone()
                 if (int(old["version"]) if old else 0)!=version:raise ValueError("账号选择已变化，请刷新后重试")
-                occupied=tx.execute("SELECT owner_id FROM xj2_binding WHERE account_uid=?",(uid,)).fetchone()
+                occupied=tx.execute("SELECT owner_id FROM xj2_binding WHERE account_uid=?" + (' FOR UPDATE' if tx.mysql else ''),(uid,)).fetchone()
                 if occupied and occupied["owner_id"]!=owner:raise ValueError("该企点号正在另一个工作台使用")
                 if not self.institution.online(wb,uid):raise ValueError("采集端状态已变化，请刷新后重试")
                 retained=clear_workspace(tx,owner,clock=self.repository.clock) if reset else {}
@@ -183,15 +195,15 @@ class InstitutionSelection:
 
 
     def history(self, owner, *, before=None, limit=50, peer=None):
-        b=self.require_online(owner)
+        b=self.require_local_binding(owner)
         result=self.institution.archive.page(b["workbench_id"],b["account_uid"],before=before,limit=limit,peer=peer)
-        current=self.require_online(owner)
+        current=self.require_local_binding(owner)
         if any(current[k]!=b[k] for k in ("workbench_id","account_uid","version")):raise ValueError("Selected account changed during history read")
         return {**result,"workbench_id":b["workbench_id"],"account_uid":b["account_uid"],"binding_version":b["version"]}
 
     def media(self, owner, sha256):
-        b=self.require_online(owner)
+        b=self.require_local_binding(owner)
         result=self.institution.archive.media(b["workbench_id"],b["account_uid"],sha256)
-        current=self.require_online(owner)
+        current=self.require_local_binding(owner)
         if any(current[k]!=b[k] for k in ("workbench_id","account_uid","version")):raise ValueError("Selected account changed during media read")
         return result

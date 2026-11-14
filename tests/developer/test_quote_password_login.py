@@ -1,5 +1,6 @@
 """Password-only Innodealing configuration; login is injected, never live."""
 import asyncio
+import httpx
 
 import pytest
 
@@ -19,7 +20,8 @@ def test_save_password_logs_in_and_hides_password(tmp_path):
                            db_check=lambda: {'ok': True})
 
     async def run():
-        status = await control.save('manager', {'account': 'anlin9', 'password': 'synthetic-pass'})
+        status = await control.save('manager', {'account': 'anlin9', 'password': 'synthetic-pass',
+            'expected_revision': control.status('manager')['revision']})
         assert status['account'] == 'anlin9'
         assert status['password_set'] and status['configured']
         assert status['cookie_set'] and status['device_id_set']
@@ -32,7 +34,8 @@ def test_save_password_logs_in_and_hides_password(tmp_path):
         assert saved['sid'] == 'synthetic-fresh'
         assert saved['device_id']
         assert seen == [('anlin9', 'synthetic-pass')]
-        again = await control.save('manager', {'account': 'anlin9', 'password': ''})
+        again = await control.save('manager', {'account': 'anlin9', 'password': '',
+            'expected_revision': control.status('manager')['revision']})
         assert again['account'] == 'anlin9'
         assert seen == [('anlin9', 'synthetic-pass')]
         assert snapshot(tmp_path)['password'] == 'synthetic-pass'
@@ -48,9 +51,11 @@ def test_save_keeps_stable_device_id_across_logins(tmp_path):
                            db_check=lambda: {'ok': True})
 
     async def run():
-        await control.save('manager', {'account': 'anlin9', 'password': 'first'})
+        await control.save('manager', {'account': 'anlin9', 'password': 'first',
+            'expected_revision': control.status('manager')['revision']})
         device = snapshot(tmp_path)['device_id']
-        await control.save('manager', {'account': 'anlin9', 'password': 'second'})
+        await control.save('manager', {'account': 'anlin9', 'password': 'second',
+            'expected_revision': control.status('manager')['revision']})
         assert snapshot(tmp_path)['device_id'] == device
         assert snapshot(tmp_path)['sid'] == 'second'
 
@@ -68,7 +73,9 @@ def test_auth_rejection_relogs_with_saved_password(tmp_path):
     async def session(values, update):
         rounds['n'] += 1
         if rounds['n'] == 1:
-            raise QuoteAuthenticationError('QUOTE_TOKEN_MISSING')
+            request = httpx.Request('GET', 'https://synthetic.invalid/token')
+            raise httpx.HTTPStatusError('synthetic explicit rejection', request=request,
+                                        response=httpx.Response(401, request=request))
         assert values['cookie'] == 'sid=after-1'
         update(state='streaming')
         await asyncio.Event().wait()
@@ -79,7 +86,7 @@ def test_auth_rejection_relogs_with_saved_password(tmp_path):
                            db_check=lambda: {'ok': True})
 
     async def run():
-        await control.start('manager')
+        await control.start('manager',{'expected_revision':control.status('manager')['revision']})
         for _ in range(200):
             await asyncio.sleep(0.01)
             if control.status('manager')['collector_state'] == 'streaming':

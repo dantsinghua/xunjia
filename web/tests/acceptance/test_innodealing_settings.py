@@ -6,15 +6,20 @@ from playwright.sync_api import expect
 @pytest.fixture
 def inno(ui):
     page,base,shared,*_=ui
-    state={'account':'synthetic-market','password_set':True,'configured':True,'can_manage':True,'reader_configured':True,'collector_state':'stopped','collector_active':False,'note':'synthetic stopped','stats':{'quotes_received':0,'quotes_written':0},'reader':{'ok':True,'note':'synthetic reader'}}
+    state={'account':'synthetic-market','revision':'synthetic-revision-1','password_set':True,'configured':True,'can_manage':True,'reader_configured':True,'collector_state':'stopped','collector_active':False,'note':'synthetic stopped','stats':{'quotes_received':0,'quotes_written':0},'reader':{'ok':True,'note':'synthetic reader'}}
+    revision=[1]
     calls=[]
     def route(r):
         req=r.request;path=urlsplit(req.url).path;body=req.post_data_json if req.post_data else None
         calls.append((req.method,path,body))
+        if req.method=='PUT' or path.endswith(('/test','/start')):
+            assert body['expected_revision']==state['revision'], 'Mutations must target the revision actually read'
         if path.endswith('/test'):
             data={'ok':True,'wss_open':True,'note':'synthetic WebSocket connected','saved':False,'database':{'ok':True,'note':'synthetic db ready'}}
         else:
-            if req.method=='PUT':state['account']=body['account']
+            if req.method=='PUT':
+                revision[0]+=1
+                state.update(account=body['account'],revision='synthetic-revision-'+str(revision[0]))
             if path.endswith('/start'):state.update(collector_state='streaming',collector_active=True)
             if path.endswith('/stop'):state.update(collector_state='stopped',collector_active=False)
             data=state
@@ -36,12 +41,25 @@ def test_save_only_does_not_test_or_start(inno):
     page.get_by_test_id('inno-save').click();expect(page.locator('[name=inno-password]')).to_have_value('')
     writes=[c for c in inno[3] if c[0]!='GET'];assert len(writes)==1
     assert writes[0][0:2]==('PUT','/api/im/quote')
-    assert writes[0][2]=={'account':'synthetic-market','password':'synthetic-only-pass'}
+    assert writes[0][2]=={'account':'synthetic-market','password':'synthetic-only-pass','expected_revision':'synthetic-revision-1'}
+    assert inno[2]['revision']=='synthetic-revision-2'
     assert page.evaluate("JSON.stringify(localStorage)").find('synthetic-only-pass')==-1
 def test_test_does_not_save(inno):
     page=open_page(inno);page.get_by_test_id('inno-test').click()
     expect(page.get_by_test_id('inno-test-result')).to_contain_text('连接测试通过')
     writes=[c for c in inno[3] if c[0]!='GET'];assert len(writes)==1 and writes[0][1]=='/api/im/quote/test'
+    assert writes[0][2]=={'account':'synthetic-market','password':'','expected_revision':'synthetic-revision-1'}
+
+def test_save_then_test_uses_published_revision_without_resending_secret(inno):
+    page=open_page(inno);page.locator('[name=inno-password]').fill('synthetic-only-pass')
+    page.get_by_test_id('inno-save').click()
+    expect(page.locator('[name=inno-password]')).to_have_value('')
+    page.get_by_test_id('inno-test').click()
+    expect(page.get_by_test_id('inno-test-result')).to_contain_text('连接测试通过')
+    writes=[c for c in inno[3] if c[0]!='GET']
+    assert [(method,path) for method,path,_ in writes]==[('PUT','/api/im/quote'),('POST','/api/im/quote/test')]
+    assert writes[0][2]=={'account':'synthetic-market','password':'synthetic-only-pass','expected_revision':'synthetic-revision-1'}
+    assert writes[1][2]=={'account':'synthetic-market','password':'','expected_revision':'synthetic-revision-2'}
 def test_start_stop_controls(inno):
     page=open_page(inno);page.get_by_test_id('inno-start').click()
     expect(page.get_by_test_id('inno-stop')).to_be_enabled();expect(page.get_by_test_id('inno-save')).to_be_disabled()

@@ -30,6 +30,12 @@ def enriched(service,owner,records):
         batch=codes[start:start+500]
         rows,_=service._public_query(owner,parse_filter(None),codes=batch,limit=501)
         public.update({row['code']:row for row in rows})
+        missing=[code for code in batch if code not in public]
+        if missing and callable(service.static_lookup):
+            # Empty public placeholders are not quotes, but their registered
+            # bond identity and labelled valuation still enrich this user's QT.
+            sources,_=service.static_lookup(parse_filter(None),status,windcodes=missing,codes=missing,limit=501)
+            public.update({row['code']:row for row in service._project(sources,status,floors)})
     result=[]
     for source in records:
         row={**deepcopy(public.get(source['code'],{})),**deepcopy(source)}
@@ -57,7 +63,7 @@ def details(service,owner,f,*,before=0,before_uni=0,limit=50,codes=None,excluded
 
 
 def combined(service,owner,f,*,before=0,before_uni=0,limit=50,codes=None,excluded=()):
-    from .market import matches,CHIPS
+    from .market import matches,CHIPS,has_private_value
     records=service.qt_provider.rows(owner)
     if not records:return service._public_query(owner,f,before=before,before_uni=before_uni,limit=limit,codes=codes,excluded=excluded)
     records,public=enriched(service,owner,records)
@@ -75,17 +81,32 @@ def combined(service,owner,f,*,before=0,before_uni=0,limit=50,codes=None,exclude
             for k in ('ob','obv','obs','oo','oov','oos'):base[k]=None
         base['rowId']=code;base['pageKey']=base.get('bondUniCode') or code
         base['flowId']=max([base.get('flowId') or 0]+[row['flowId'] for row in quotes])
-        clearing=CHIPS['清算'][f['chips']['清算']] if f['chips'].get('清算') else public.get(code,{}).get('clearing')
-        if not clearing:
+        public_row=public.get(code,{})
+        public_clearing=(public_row.get('clearing') if any(numeric(public_row.get(key)) is not None for key in ('ob','oo')) else None)
+        group_clears=[{ 'T0':'+0','T1':'+1','TN':'+N' }.get(group.partition('_')[2])
+                      for group in f['groups'] if group.startswith('bond-clearing_')]
+        clearing=CHIPS['清算'][f['chips']['清算']] if f['chips'].get('清算') else public_clearing
+        if group_clears and clearing not in group_clears:
+            clearing=next((c for c in group_clears if c in public_row.get('settlement_quotes',{})),None)
+        if clearing not in CHIPS['清算'][1:]:
             clearing=next((clear for row in quotes for side,clear in row['qt_settlement'].items()
-                           if clear and not row['qt_compare_reasons'][side]),None)
+                           if clear in CHIPS['清算'][1:] and not row['qt_compare_reasons'][side]
+                           and (not group_clears or clear in group_clears)),None)
+        from .market_cache import project_settlement
+        base=project_settlement(base,[clearing] if clearing else [],api=True)
+        selected_public=project_settlement(public_row,[clearing] if clearing else [],api=True)
+        public_clearing=selected_public.get('clearing')
         base['clearing']=clearing
         rejected={}
         for side,price,volume,source in [('bid','ob','obv','obs'),('ofr','oo','oov','oos')]:
+            # Public economics retain their original settlement identity. Never
+            # relabel a different settlement's price, quantity or provenance.
+            if not clearing or public_clearing!=clearing or numeric(base.get(price)) is None:
+                base[price]=base[volume]=base[source]=None
             winning=None;best=numeric(base.get(price))
             for row in quotes:
                 reason=row['qt_compare_reasons'][side]
-                if not reason and row['qt_settlement'][side]!=clearing:reason='SETTLEMENT_NOT_COMPARABLE'
+                if not reason and (not clearing or row['qt_settlement'][side]!=clearing):reason='SETTLEMENT_NOT_COMPARABLE'
                 if reason:
                     rejected[reason]=rejected.get(reason,0)+1;continue
                 value=numeric(row.get(price))
@@ -100,7 +121,8 @@ def combined(service,owner,f,*,before=0,before_uni=0,limit=50,codes=None,exclude
                 base['winning_'+side]={'source':'QT','row_id':winning['rowId'],
                                       'quote_time':winning['issueTime'],'settlement':clearing,'price_kind':'MATURITY_YIELD'}
         base['qt_excluded']=rejected
-        if numeric(base.get('ob')) is None and numeric(base.get('oo')) is None:continue
+        if (numeric(base.get('ob')) is None and numeric(base.get('oo')) is None
+                and not (code in public and has_private_value(base.get('floor')))):continue
         if matches(base,f):combined.append(base)
     # The broker-only shard remains a bounded SQL page, excluding touched bonds.
     other,total=service._public_query(owner,f,before=before,before_uni=before_uni,limit=limit,
