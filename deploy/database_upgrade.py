@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
 import json
@@ -96,6 +96,7 @@ def quote_statements(source=None):
     if len(parts) != 5:
         raise UpgradeError("QUOTE_SCHEMA_SOURCE_INVALID")
     result = []
+    columns = None
     for table, sql in zip(QB_TABLES, parts[:4]):
         prefix = "CREATE TABLE IF NOT EXISTS " + table + " ("
         if (not sql.startswith(prefix)
@@ -103,7 +104,9 @@ def quote_statements(source=None):
                 or re.search(r"\b(?:REFERENCES|SELECT|DROP|ALTER|GRANT|INSERT|DELETE|UPDATE)\b", sql, re.I)):
             raise UpgradeError("QUOTE_SCHEMA_SOURCE_INVALID")
         declared = set(re.findall(r"^\s*(\w+)\s+(?:BIGINT|INT|TINYINT|VARCHAR|DATETIME|DATE|DECIMAL|JSON)\b", sql, re.M))
-        if not quote_columns()[table] <= declared:
+        if columns is None:
+            columns = quote_columns()
+        if not columns[table] <= declared:
             raise UpgradeError("QUOTE_SCHEMA_SOURCE_INVALID")
         result.append({"kind": "create_table", "object": table,
                        "sql": sql.replace("CREATE TABLE IF NOT EXISTS " + table,
@@ -148,20 +151,14 @@ def quote_columns():
 
 
 def query(connection, sql, args=(), *, one=False):
-    cursor = connection.cursor()
-    try:
+    with closing(connection.cursor()) as cursor:
         cursor.execute(sql, args)
         return cursor.fetchone() if one else cursor.fetchall()
-    finally:
-        cursor.close()
 
 
 def execute(connection, sql):
-    cursor = connection.cursor()
-    try:
+    with closing(connection.cursor()) as cursor:
         cursor.execute(sql)
-    finally:
-        cursor.close()
 
 
 def verify_server(connection):
@@ -170,6 +167,64 @@ def verify_server(connection):
     if (not isinstance(version, dict) or "oceanbase" not in str(version.get("version", "")).lower()
             or not isinstance(mode, dict) or str(mode.get("Value", "")).upper() != "MYSQL"):
         raise UpgradeError("REAL_OCEANBASE_MYSQL_MODE_REQUIRED")
+
+
+@contextmanager
+def migration_connection(options, connect, verify, error, unavailable, *, missing_driver=None):
+    connection = None
+    try:
+        if connect is None:
+            try:
+                import pymysql
+            except ImportError:
+                raise error(missing_driver or unavailable) from None
+            connection = pymysql.connect(**options, cursorclass=pymysql.cursors.DictCursor)
+        else:
+            connection = connect(**options)
+        verify(connection)
+        connection.select_db(DATABASE)
+        yield connection
+    except error:
+        raise
+    except Exception:
+        raise error(unavailable) from None
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+class AdditiveMigrationJournal:
+    def __init__(self, folder, options, ddl, error, code, write):
+        self.write = write
+        self.state = folder / 'journal.json'
+        self.error, self.code = error, code
+        identity = hashlib.sha256(json.dumps([options['host'], options['port'], DATABASE]).encode()).hexdigest()
+        self.record = {'database_identity': identity, 'ddl': ddl}
+        if folder.resolve() != folder or folder.is_symlink() or self.state.is_symlink():
+            raise error(code + '_JOURNAL_PATH_INVALID')
+        self.prior = json.loads(self.state.read_text()) if self.state.exists() else None
+        if self.prior and any(self.prior.get(key) != value for key, value in self.record.items()):
+            raise error(code + '_JOURNAL_IDENTITY_MISMATCH')
+
+    def status(self, value):
+        self.write(self.state, {**self.record, 'status': value})
+
+    @contextmanager
+    def change(self, read_backup, previous_attempt):
+        if self.prior:
+            # An interrupted ALTER may still be running server-side. Never replay
+            # while the observed column is absent; operator reconciliation needed.
+            raise self.error(previous_attempt)
+        folder = self.state.parent
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.write(folder / 'schema-before.json', read_backup())
+        self.status('STARTED')
+        try:
+            yield
+        except BaseException:
+            self.status('UNKNOWN')
+            raise self.error(self.code + '_OUTCOME_UNKNOWN_RETRY_CHECK_FIRST') from None
+        self.status('VERIFIED')
 
 
 def inspect_database(connection):
@@ -197,9 +252,8 @@ def inspect_database(connection):
 def plan_fresh(before, *, quote_enabled=False):
     if type(quote_enabled) is not bool:
         raise UpgradeError("QUOTE_SOURCE_INVALID")
-    if set(before) != {"database_exists", "objects", "external_references", "routines", "events"}:
-        raise UpgradeError("INVALID_DATABASE_SNAPSHOT")
-    if type(before["database_exists"]) is not bool or not isinstance(before["objects"], list):
+    if (set(before) != {"database_exists", "objects", "external_references", "routines", "events"}
+            or type(before["database_exists"]) is not bool or not isinstance(before["objects"], list)):
         raise UpgradeError("INVALID_DATABASE_SNAPSHOT")
     if before["external_references"]:
         raise UpgradeError("OTHER_DATABASE_REFERENCES_TARGET")

@@ -13,9 +13,9 @@ CONNECT_NOTIFICATION 的 data 为 zlib 压缩;GROUP_MESSAGE_* 的 data 内层 me
 from __future__ import annotations
 
 import hashlib
-import struct
 import time
 import zlib
+from urllib.parse import quote
 
 
 # ---------------- protobuf 最小编解码 ----------------
@@ -60,27 +60,34 @@ def _read_varint(b: bytes, i: int) -> tuple[int, int]:
         s += 7
 
 
-def decode_packet(b: bytes) -> dict:
-    o = {"type": 0, "eventType": 0, "data": b"", "ackId": 0}
+def _wire_fields(data, byte_fields):
+    """网关只读取 varint 与指定的字节字段。其他 wire type 终止当前消息。"""
     i = 0
-    while i < len(b):
-        key, i = _read_varint(b, i)
-        f, wt = key >> 3, key & 7
-        if wt == 0:
-            v, i = _read_varint(b, i)
-            o["type" if f == 1 else "eventType" if f == 2 else "ackId"] = v
-        elif wt == 2:
-            n, i = _read_varint(b, i)
-            if f == 3:
-                o["data"] = b[i:i + n]
-            i += n
+    while i < len(data):
+        key, i = _read_varint(data, i)
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            value, i = _read_varint(data, i)
+            yield field, wire, value
+        elif wire == 2:
+            size, i = _read_varint(data, i)
+            if field in byte_fields:
+                yield field, wire, data[i:i + size]
+            i += size
         else:
             break
-    return o
+
+
+def decode_packet(b: bytes) -> dict:
+    result = {"type": 0, "eventType": 0, "data": b"", "ackId": 0}
+    for field, wire, value in _wire_fields(b, (3,)):
+        name = {1: "type", 2: "eventType"}.get(field, "ackId") if wire == 0 else "data"
+        result[name] = value
+    return result
 
 
 def maybe_inflate(data: bytes) -> bytes:
-    if data[:2] == b"\x78\x9c" or data[:1] == b"\x78":
+    if data[:1] == b"\x78":
         try:
             return zlib.decompress(data)
         except zlib.error:
@@ -89,6 +96,30 @@ def maybe_inflate(data: bytes) -> bytes:
 
 
 # ---------------- 握手 ----------------
+ORIGIN = "https://web.innodealing.com"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36")
+
+
+def ws_connect_options(cookie, token, timeout, *, user_agent=UA):
+    return dict(subprotocols=[quote(token, safe="")], open_timeout=timeout, ping_interval=None,
+                max_size=None, additional_headers={"Origin": ORIGIN, "User-Agent": user_agent,
+                                                  "Cookie": cookie, "Accept-Language": "zh-CN,zh;q=0.9"})
+
+
+def market_connect(url: str, cookie: str, token: str, open_timeout: float):
+    """按采集器同一套请求头去连。调用方负责退出上下文，测试连接不会常驻。"""
+    import os
+
+    import websockets
+    from relay.site_egress import websocket_options
+
+    options = ws_connect_options(cookie, token, open_timeout)
+    proxy = os.environ.get("QB_WS_PROXY")
+    options.update(websocket_options(url, proxy))
+    return websockets.connect(url, **options)
+
+
 PING, EVENT = 1, 4
 
 
@@ -104,27 +135,60 @@ EV_JOIN_GROUP = 8
 EV_LEAVE_GROUP = 9
 EV_GROUP_MESSAGE_NOTIFICATION = 16
 # packet type(e8)
-PT_PONG, PT_PING, PT_EVENT = 0, 1, 4
+PT_PONG, PT_PING, PT_DISCONNECT, PT_EVENT, PT_ACK, PT_ERROR = 0, 1, 3, 4, 5, 6
 
 
 def decode_group_message(data: bytes) -> dict:
     """GroupMessageNotification: f3(tag26) groupName, f4(tag32) messageType, f5(tag42) messageContent bytes。"""
-    o = {"groupName": "", "messageType": 0, "messageContent": b""}
-    i = 0
-    while i < len(data):
-        key, i = _read_varint(data, i)
-        f, wt = key >> 3, key & 7
-        if wt == 0:
-            v, i = _read_varint(data, i)
-            if f == 4:
-                o["messageType"] = v
-        elif wt == 2:
-            n, i = _read_varint(data, i)
-            seg = data[i:i + n]; i += n
-            if f == 3:
-                o["groupName"] = seg.decode("utf-8", "replace")
-            elif f == 5:
-                o["messageContent"] = seg
-        else:
-            break
-    return o
+    result = {"groupName": "", "messageType": 0, "messageContent": b""}
+    for field, wire, value in _wire_fields(data, (3, 5)):
+        if wire == 0 and field == 4:
+            result["messageType"] = value
+        elif wire == 2 and field == 3:
+            result["groupName"] = value.decode("utf-8", "replace")
+        elif wire == 2:
+            result["messageContent"] = value
+    return result
+
+
+DEFAULT_BROKERS = (1, 2, 3, 6, 7, 8, 9)
+
+
+def quote_groups(brokers=DEFAULT_BROKERS) -> list[str]:
+    return [f'{kind}_{broker}' for kind in (1, 5) for broker in brokers]
+
+
+def join_packet(groups: list[str]) -> bytes:
+    return encode_packet(PT_EVENT, EV_JOIN_GROUP, encode_join_group(groups), ack_id=1)
+
+
+def subscription_packet() -> bytes:
+    return join_packet(quote_groups())
+
+
+class QuoteProtocolError(ConnectionError):
+    """Sanitized protocol stage, never the remote packet body."""
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
+def checked_packet(raw: bytes) -> dict:
+    packet = decode_packet(raw)
+    if packet['type'] == PT_ERROR:
+        raise QuoteProtocolError('QUOTE_PROTOCOL_ERROR')
+    if packet['type'] == PT_DISCONNECT:
+        raise QuoteProtocolError('QUOTE_PROTOCOL_DISCONNECT')
+    return packet
+
+
+def quote_message(packet: dict) -> tuple[int, dict] | None:
+    if packet['type'] != PT_EVENT or packet['eventType'] != EV_GROUP_MESSAGE_NOTIFICATION:
+        return None
+    group = decode_group_message(packet['data'])
+    payload, kind = group['messageContent'], group['messageType']
+    if not payload:
+        return None
+    from collector.qb_apollo import parse_group_payload
+    row = parse_group_payload(kind, payload)
+    return (kind, row) if row else None

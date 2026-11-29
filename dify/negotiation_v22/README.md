@@ -18,7 +18,7 @@ A 对单成员、单条入站的“完整直接收益率报价＋两个显式收
 
 ## 生成及导入
 
-仓库内导出件以 `build()` 为准，模型为明确占位符，不是客户已配置的应用。修改 `node_code.py` 或 `prompts.py` 后在仓库根目录重新生成四个文件：
+仓库内导出件以 `build()` 为准，模型为明确占位符，不是客户已配置的应用。修改节点投影、校验、解码或 `prompts.py` 后在仓库根目录重新生成四个文件：
 
 ```bash
 .venv/bin/python - <<'PY'
@@ -61,7 +61,7 @@ XUNJIA_AGGREGATION_PROFILE=<成功测量后生成的JSON文件>
 XUNJIA_BOND_CONTEXT_MESSAGES=20
 ```
 
-`XUNJIA_AGENT_TOOL_TOKEN`、Dify 管理员 key 和内部 `SERVICE_AUTH` 均不是此 V2.2 流程的必需配置。`tool_requests` 仅允许 `bond_info`、`similar_bonds`、`issuer_info`、`bond_calc`，由后端真实调用并回传 `tool_results`；每阶段总数有上限，字段仍由真实工具校验。公开 HTTP Tool 合同继续使用 [public-tools.openapi.yml](../chatflow_1171/public-tools.openapi.yml)。
+`XUNJIA_AGENT_TOOL_TOKEN`、Dify 管理员 key 和内部 `SERVICE_AUTH` 均不是此 V2.2 流程的必需配置。`tool_requests` 仅允许 `bond_info`、`similar_bonds`、`issuer_info`、`bond_calc`，由后端真实调用并回传 `tool_results`；每阶段总数有上限，字段仍由真实工具校验。公开 HTTP Tool 合同继续使用 [public-tools.openapi.yml](public-tools.openapi.yml)。
 
 当前默认策略为 `latest_quote_confirmation_v1`：只使用已给的20条同券同对手双向上下文；未找到被指代报价时，A输出 `confirmation_requests`，该成员不能同时写观察事实。B用系统最新本人记录询问确认，已撤记录不复活，过日记录明确标为上次记录。全员均存在明确超窗引用时，A切换为单独的待确认输出提示；有其他有效成员时继续逐成员分析。运行时不上翻历史，不增加历史检索模型轮。
 

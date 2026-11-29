@@ -752,7 +752,70 @@ workflow:
           \ for part in parts if part['role'] in ('OWN_QUOTE','OWN_REQUESTED_QUANTITY_OFFER','FREE_TEXT'))\n\
           \    language_error=public_language_error(text)\n    if language_error:raise\
           \ ValueError(language_error)\n    return {'proposal':proposal,'economic_text':economic,'parts':parts}\n\
-          \n\nimport json\ndef analysis_reference_maps(context):\n    \"\"\"Snapshot-local\
+          \n\"\"\"服务端和独立 Dify 节点共同校验被拒绝的回复草稿。\"\"\"\nimport json\nimport re\n\n\n\
+          OUTPUT_CONTRACT_MARKER = 'XUNJIA_OUTPUT_CONTRACT_V1:'\nANALYSIS_ASSOCIATION_CODE\
+          \ = 'DIFY_MODEL_CONTRACT_ANALYSIS_ASSOCIATION'\nMODEL_CONTRACT_ERRORS =\
+          \ {\n    'Own quote slot repeats or conflicts with an adjacent direction':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Economic numbers and facts must use verified slots':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Settlement clarification must actually ask for settlement':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Cash quote basis prefix conflicts with verified field':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Ambiguous adjacent quote direction word':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Quote percent suffix conflicts with verified price kind':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Quote direction suffix conflicts with verified field':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Ambiguous adjacent quote percent component':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Ambiguous adjacent quantity unit word':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Quantity unit suffix conflicts with verified whole lot':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Equivalent fact-macro text exceeds 1500 characters':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Public reference is attributed to the wrong speaker':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Current quotation cannot be described as historical':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Selected quote is outside the authorized final boundary':'DIFY_MODEL_CONTRACT_BOUNDARY',\n\
+          \    'A quote reply must bind its own structured quotation':'DIFY_MODEL_CONTRACT_OWN_QUOTE',\n\
+          \    'Nonquote plan cannot insert an own price':'DIFY_MODEL_CONTRACT_OWN_QUOTE',\n\
+          \    'Public reply exposes private policy or internal context':'DIFY_MODEL_CONTRACT_PUBLIC_SCOPE',\n\
+          \    'Quantity confirmation must explicitly refer to a quotation, not execution':'DIFY_MODEL_CONTRACT_PUBLIC_SCOPE',\n\
+          \    'Reply promises execution or reserves a counterparty lot':'DIFY_MODEL_CONTRACT_PUBLIC_SCOPE',\n\
+          \    'Counterparty reference is not an actual quotation':'DIFY_MODEL_CONTRACT_UNAVAILABLE_FACT_SLOT',\n\
+          \    'Unknown or unavailable public fact slot':'DIFY_MODEL_CONTRACT_UNAVAILABLE_FACT_SLOT',\n\
+          }\n\n\ndef single_repair_attempt(feedback, mode):\n    return (isinstance(feedback,\
+          \ dict) and feedback.get('mode') == mode\n            and type(feedback.get('attempt'))\
+          \ is int and feedback['attempt'] == 1\n            and type(feedback.get('max_attempts'))\
+          \ is int and feedback['max_attempts'] == 1)\n\n\ndef validate_analysis_association_feedback(feedback):\n\
+          \    if (not single_repair_attempt(feedback, 'OUTPUT_CONTRACT')\n      \
+          \      or set(feedback) != {'mode','attempt','max_attempts','reason_code'}\n\
+          \            or feedback.get('reason_code') != ANALYSIS_ASSOCIATION_CODE):\n\
+          \        raise ValueError('Invalid analysis-association correction feedback')\n\
+          \n\ndef validate_output_contract_feedback(feedback):\n    \"\"\"Validate\
+          \ private rejected-model syntax only, never facts or permission.\"\"\"\n\
+          \    if (not single_repair_attempt(feedback, 'OUTPUT_CONTRACT')\n      \
+          \      or set(feedback) != {'mode','attempt','max_attempts','reason_code','previous_output'}\n\
+          \            or feedback.get('reason_code') not in MODEL_CONTRACT_ERRORS.values()):\n\
+          \        raise ValueError('Invalid output-contract correction feedback')\n\
+          \    previous=feedback['previous_output']\n    if not isinstance(previous,dict)\
+          \ or set(previous)!={'schema_version','reply_plan'} or previous.get('schema_version')!='2.2':\n\
+          \        raise ValueError('Invalid previous model output')\n    plan=previous['reply_plan']\n\
+          \    if (not isinstance(plan,dict) or not {'kind','text'}<=set(plan)\n \
+          \           or set(plan)-{'kind','text','quote_value','question','context_ref','acceptance'}\n\
+          \            or plan.get('kind') not in ('REPLY','RECONFIRM','ASK_VOLUME','CLARIFY','SOCIAL','HANDOFF_NOTICE')\n\
+          \            or not isinstance(plan.get('text'),str) or not 1<=len(plan['text'].strip())<=1500):\n\
+          \        raise ValueError('Invalid previous model output')\n    if plan['kind']=='REPLY'\
+          \ and 'quote_value' not in plan:raise ValueError('Invalid previous model\
+          \ output')\n    if plan['kind']=='HANDOFF_NOTICE':\n        if plan.get('acceptance')!={'meaning':'ACCEPTED_CURRENT_QUOTE','source':'LATEST_INBOUND'}\
+          \ or 'quote_value' in plan:raise ValueError('Invalid previous model output')\n\
+          \    elif 'acceptance' in plan:raise ValueError('Invalid previous model\
+          \ output')\n    if 'quote_value' in plan and (not isinstance(plan['quote_value'],str)\n\
+          \            or not re.fullmatch(r'-?\\d{1,12}(?:\\.\\d{1,8})?',plan['quote_value'])):\n\
+          \        raise ValueError('Invalid previous model output')\n    if ('question'\
+          \ in plan and plan['question'] not in ('NONE','NEGOTIATE','ASK_SETTLEMENT','ASK_CURRENT_QUOTE','ASK_MORE_VOLUME')\n\
+          \            or 'context_ref' in plan and (not isinstance(plan['context_ref'],str)\
+          \ or not re.fullmatch(r'[a-f0-9]{64}',plan['context_ref']))):\n        raise\
+          \ ValueError('Invalid previous model output')\n    try:size=len(json.dumps(previous,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode('utf8'))\n\
+          \    except (TypeError,ValueError,UnicodeError):raise ValueError('Invalid\
+          \ previous model output') from None\n    if size>6144:raise ValueError('Previous\
+          \ model output exceeds correction limit')\n\n\ndef reply_correction_feedback(reason,\
+          \ previous):\n    feedback = {'mode': 'OUTPUT_CONTRACT', 'attempt': 1, 'max_attempts':\
+          \ 1,\n                'reason_code': reason, 'previous_output': previous}\n\
+          \    validate_output_contract_feedback(feedback)\n    return feedback\n\n\
+          \nimport json\ndef analysis_reference_maps(context):\n    \"\"\"Snapshot-local\
           \ metadata only; never infer ownership or load a fact.\"\"\"\n    members=context.get('members',[]);member_ids=[row['member_id']\
           \ for row in members]\n    if len(set(member_ids))!=len(member_ids):raise\
           \ ValueError('Duplicate canonical member identity')\n    rows=list(context.get('messages',[]))+list(context.get('correction_context',[]))\n\
@@ -806,10 +869,12 @@ workflow:
           \ association dictionary')\n        mapped={}\n        for key,ids in items.items():\n\
           \            target=one(key,key_domain)\n            if target in mapped:raise\
           \ ValueError('Duplicate canonical analysis association')\n            mapped[target]=many(ids,value_domain)\n\
-          \        return mapped\n    if kind=='message_ids':return many(result,'m')\n\
-          \    if kind=='gaps':\n        mapped={}\n        for identity,row in result.items():\n\
-          \            lists(row,'source_ids','m');lists(row,'missing_ids','m');mapped[one(identity,'p')]=row\n\
-          \        return mapped\n    if kind=='view':\n        original_texts=[row.get('text','')\
+          \        return mapped\n    def reference_gaps(items):\n        mapped =\
+          \ {}\n        for identity, row in items.items():\n            lists(row,\
+          \ 'source_ids', 'm')\n            lists(row, 'missing_ids', 'm')\n     \
+          \       mapped[one(identity, 'p')] = row\n        return mapped\n    if\
+          \ kind=='message_ids':return many(result,'m')\n    if kind=='gaps':return\
+          \ reference_gaps(result)\n    if kind=='view':\n        original_texts=[row.get('text','')\
           \ for row in context.get('messages',[])+context.get('correction_context',[])]\n\
           \        for member in context.get('members',[]):original_texts.extend(row.get('text','')\
           \ for row in member.get('context',[]))\n        mentioned={identity for\
@@ -826,7 +891,7 @@ workflow:
           \        for row in result.get('current_member_candidates',[]):refs(row,'member_id','p')\n\
           \        for row in result.get('slot_candidates',[]):\n            refs(row,'message_id','m');lists(row,'explicit_bond_members','p')\n\
           \        if 'known_outbound_scopes' in result:result['known_outbound_scopes']=associations(result['known_outbound_scopes'],'m','p')\n\
-          \        if 'reference_gaps' in result:result['reference_gaps']=analysis_reference_metadata(result['reference_gaps'],context,encode=encode,kind='gaps')\n\
+          \        if 'reference_gaps' in result:result['reference_gaps']=reference_gaps(result['reference_gaps'])\n\
           \        for row in result.get('history_results',[]):\n            refs(row,'member_id','p');lists(row,'message_ids','m')\n\
           \            for msg in row.get('messages',[]):message(msg)\n        return\
           \ result\n    for key in ('scopes','unresolved'):\n        if key in result:result[key]=associations(result[key],'m','p')\n\
@@ -950,8 +1015,9 @@ workflow:
           \ == 'analysis' and (not context.get('validation_feedback') or ordinary_analysis_recovery):\n\
           \        if context.get('context_policy_revision')=='latest_quote_confirmation_v1':\n\
           \            result['reference_gaps']=window_reference_gaps(context)\n \
-          \       current_ids={row['message_id'] for row in context.get('messages',[])}\n\
-          \        numeric_roles={'YIELD','YIELD_SUFFIX','CHINABOND_BP','NET_PRICE','DIRTY_PRICE','QUANTITY'}\n\
+          \       messages = context.get('messages', [])\n        current_ids = {row['message_id']\
+          \ for row in messages}\n        inbound_ids = {row['message_id'] for row\
+          \ in messages if row.get('direction') == 'in'}\n        numeric_roles={'YIELD','YIELD_SUFFIX','CHINABOND_BP','NET_PRICE','DIRTY_PRICE','QUANTITY'}\n\
           \        # All spans are extracted and typed. Historical nonnumeric annotations\n\
           \        # duplicate the intact raw history; only their numeric selections\
           \ need\n        # IDs in the model projection. Current semantic spans remain\
@@ -959,9 +1025,8 @@ workflow:
           \ span:span['message_id'] not in current_ids)\n        hints=literal_member_hints(context,candidates)\n\
           \        result['current_member_candidates']=[{'member_id':member['member_id'],\
           \ 'bond_code':member.get('bond_code'),\n            'candidate_ids':[span['id']\
-          \ for span in candidates if span['message_id'] in {row['message_id'] for\
-          \ row in context.get('messages',[]) if row.get('direction')=='in'}\n   \
-          \                          and hints.get(span['id'])==[member['member_id']]]}\n\
+          \ for span in candidates if span['message_id'] in inbound_ids\n        \
+          \                     and hints.get(span['id'])==[member['member_id']]]}\n\
           \            for member in context.get('members',[])]\n        result['slot_candidates']\
           \ = [{**{key:value for key,value in span.items() if key not in ('lexical','value')},\n\
           \                                      'source_region':'CURRENT' if span['message_id']\
@@ -974,44 +1039,7 @@ workflow:
           \        result['public_information_candidates']=public_information(context)\n\
           \    if context.get('stage')=='analysis' and ('validation_feedback' not\
           \ in context or ordinary_analysis_recovery):\n        result=analysis_reference_metadata(result,context,encode=True,kind='view')\n\
-          \    return result\n\ndef validate_output_contract_feedback(feedback):\n\
-          \    \"\"\"Validate private rejected-model syntax only, never facts or permission.\"\
-          \"\"\n    if (not isinstance(feedback,dict) or set(feedback)!={'mode','attempt','max_attempts','reason_code','previous_output'}\n\
-          \            or feedback.get('mode')!='OUTPUT_CONTRACT'\n            or\
-          \ type(feedback.get('attempt')) is not int or feedback['attempt']!=1\n \
-          \           or type(feedback.get('max_attempts')) is not int or feedback['max_attempts']!=1\n\
-          \            or feedback.get('reason_code') not in (\n                'DIFY_MODEL_CONTRACT_SLOTS','DIFY_MODEL_CONTRACT_BOUNDARY','DIFY_MODEL_CONTRACT_OWN_QUOTE',\n\
-          \                'DIFY_MODEL_CONTRACT_PUBLIC_SCOPE','DIFY_MODEL_CONTRACT_UNAVAILABLE_FACT_SLOT')):\n\
-          \        raise ValueError('Invalid output-contract correction feedback')\n\
-          \    previous=feedback['previous_output']\n    if not isinstance(previous,dict)\
-          \ or set(previous)!={'schema_version','reply_plan'} or previous.get('schema_version')!='2.2':\n\
-          \        raise ValueError('Invalid previous model output')\n    plan=previous['reply_plan']\n\
-          \    if (not isinstance(plan,dict) or not {'kind','text'}<=set(plan)\n \
-          \           or set(plan)-{'kind','text','quote_value','question','context_ref','acceptance'}\n\
-          \            or plan.get('kind') not in ('REPLY','RECONFIRM','ASK_VOLUME','CLARIFY','SOCIAL','HANDOFF_NOTICE')\n\
-          \            or not isinstance(plan.get('text'),str) or not 1<=len(plan['text'].strip())<=1500):\n\
-          \        raise ValueError('Invalid previous model output')\n    if plan['kind']=='REPLY'\
-          \ and 'quote_value' not in plan:raise ValueError('Invalid previous model\
-          \ output')\n    if plan['kind']=='HANDOFF_NOTICE':\n        if plan.get('acceptance')!={'meaning':'ACCEPTED_CURRENT_QUOTE','source':'LATEST_INBOUND'}\
-          \ or 'quote_value' in plan:raise ValueError('Invalid previous model output')\n\
-          \    elif 'acceptance' in plan:raise ValueError('Invalid previous model\
-          \ output')\n    if 'quote_value' in plan and (not isinstance(plan['quote_value'],str)\n\
-          \            or not re.fullmatch(r'-?\\d{1,12}(?:\\.\\d{1,8})?',plan['quote_value'])):\n\
-          \        raise ValueError('Invalid previous model output')\n    if ('question'\
-          \ in plan and plan['question'] not in ('NONE','NEGOTIATE','ASK_SETTLEMENT','ASK_CURRENT_QUOTE','ASK_MORE_VOLUME')\n\
-          \            or 'context_ref' in plan and (not isinstance(plan['context_ref'],str)\
-          \ or not re.fullmatch(r'[a-f0-9]{64}',plan['context_ref']))):\n        raise\
-          \ ValueError('Invalid previous model output')\n    try:size=len(json.dumps(previous,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode('utf8'))\n\
-          \    except (TypeError,ValueError,UnicodeError):raise ValueError('Invalid\
-          \ previous model output') from None\n    if size>6144:raise ValueError('Previous\
-          \ model output exceeds correction limit')\n\ndef validate_analysis_association_feedback(feedback):\n\
-          \    if (not isinstance(feedback,dict) or set(feedback)!={'mode','attempt','max_attempts','reason_code'}\n\
-          \            or feedback.get('mode')!='OUTPUT_CONTRACT'\n            or\
-          \ type(feedback.get('attempt')) is not int or feedback['attempt']!=1\n \
-          \           or type(feedback.get('max_attempts')) is not int or feedback['max_attempts']!=1\n\
-          \            or feedback.get('reason_code')!='DIFY_MODEL_CONTRACT_ANALYSIS_ASSOCIATION'):\n\
-          \        raise ValueError('Invalid analysis-association correction feedback')\n\
-          \n_SYSTEMS = {'analysis': {'ordinary': '你负责A联合语义核对。原文槽位已抽取并批量判类型，见slot_candidates；它们不是事实。结合完整原文和20条上下文决定券、说话主体、方向、否定/指代、价量关联及谈判空间。只输出紧凑JSON，不输出思维链，不计算或重抄经济数字。\\\
+          \    return result\n\n_SYSTEMS = {'analysis': {'ordinary': '你负责A联合语义核对。原文槽位已抽取并批量判类型，见slot_candidates；它们不是事实。结合完整原文和20条上下文决定券、说话主体、方向、否定/指代、价量关联及谈判空间。只输出紧凑JSON，不输出思维链，不计算或重抄经济数字。\\\
           ncurrent_member_candidates是当前原文明确券码分句的候选索引；候选的explicit_bond_members指出字面所属券，不是报价主体或实报认定。先按该索引核对成员，不能把已标为甲券的候选复制给乙券。索引空不等于无事实：未标券、跨句指代、共同报价和无数字状态变更仍结合完整原文判断；没有实际变化则不生成观察。\\\
           nslots只放实际选中的候选字段，未选中的字段完全省略，不能用null占位。数量未知时省略volume_wan，仍可单独记录明确价格；省略表示本轮未改变该字段，不能把plan中的本方目标量当成对手报量。\\\
           n先判意图再填报价字段：“能3.10出500万吗？”、“可以3.10出500万吗？”、“能否3.10出500万？”是QUESTION，即使价量完整也不是QUOTE；不得确认当天可执行。对照“我可以3.10出500万。”是陈述；“3.10出500万。你还能收吗？”保前句实报，不能因后句问号抹掉它。\\\
@@ -1297,10 +1325,7 @@ workflow:
           \            return tool_first+peer_hint+ordinary_system\n        return\
           \ _SYSTEMS[stage]['ordinary']\n    feedback = context['validation_feedback']\n\
           \    mode = 'EVIDENCE_ONLY' if stage == 'analysis' else 'TEXT_ONLY'\n  \
-          \  if (not isinstance(feedback, dict) or feedback.get('mode') != mode\n\
-          \            or type(feedback.get('attempt')) is not int or feedback['attempt']\
-          \ != 1\n            or type(feedback.get('max_attempts')) is not int or\
-          \ feedback['max_attempts'] != 1\n            or not isinstance(feedback.get('original_response'),\
+          \  if (not single_repair_attempt(feedback, mode)\n            or not isinstance(feedback.get('original_response'),\
           \ dict)\n            or feedback['original_response'].get('schema_version')\
           \ != '2.2'):\n        raise ValueError('System selection requires the matching\
           \ first repair feedback')\n    return _SYSTEMS[stage][mode]\n\n\ndef main(context_json:\
@@ -2055,12 +2080,76 @@ workflow:
           \ for part in parts if part['role'] in ('OWN_QUOTE','OWN_REQUESTED_QUANTITY_OFFER','FREE_TEXT'))\n\
           \    language_error=public_language_error(text)\n    if language_error:raise\
           \ ValueError(language_error)\n    return {'proposal':proposal,'economic_text':economic,'parts':parts}\n\
-          \n\"\"\"Assemble selected, source-bound candidates; never accept model numeric\
-          \ copies.\"\"\"\nimport re\n\n\ndef decode_slot_observation(observation,\
-          \ context):\n    supplement=isinstance(observation.get('meaning'),dict)\
-          \ and observation['meaning'].get('intent')=='SETTLEMENT'\n    if 'meaning'\
-          \ in observation:\n        required={'side','slots','meaning'}\n       \
-          \ if not required<=set(observation) or set(observation)-required-{'member_id','source_ids'}:\n\
+          \n\"\"\"服务端和独立 Dify 节点共同校验被拒绝的回复草稿。\"\"\"\nimport json\nimport re\n\n\n\
+          OUTPUT_CONTRACT_MARKER = 'XUNJIA_OUTPUT_CONTRACT_V1:'\nANALYSIS_ASSOCIATION_CODE\
+          \ = 'DIFY_MODEL_CONTRACT_ANALYSIS_ASSOCIATION'\nMODEL_CONTRACT_ERRORS =\
+          \ {\n    'Own quote slot repeats or conflicts with an adjacent direction':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Economic numbers and facts must use verified slots':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Settlement clarification must actually ask for settlement':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Cash quote basis prefix conflicts with verified field':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Ambiguous adjacent quote direction word':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Quote percent suffix conflicts with verified price kind':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Quote direction suffix conflicts with verified field':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Ambiguous adjacent quote percent component':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Ambiguous adjacent quantity unit word':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Quantity unit suffix conflicts with verified whole lot':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Equivalent fact-macro text exceeds 1500 characters':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Public reference is attributed to the wrong speaker':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Current quotation cannot be described as historical':'DIFY_MODEL_CONTRACT_SLOTS',\n\
+          \    'Selected quote is outside the authorized final boundary':'DIFY_MODEL_CONTRACT_BOUNDARY',\n\
+          \    'A quote reply must bind its own structured quotation':'DIFY_MODEL_CONTRACT_OWN_QUOTE',\n\
+          \    'Nonquote plan cannot insert an own price':'DIFY_MODEL_CONTRACT_OWN_QUOTE',\n\
+          \    'Public reply exposes private policy or internal context':'DIFY_MODEL_CONTRACT_PUBLIC_SCOPE',\n\
+          \    'Quantity confirmation must explicitly refer to a quotation, not execution':'DIFY_MODEL_CONTRACT_PUBLIC_SCOPE',\n\
+          \    'Reply promises execution or reserves a counterparty lot':'DIFY_MODEL_CONTRACT_PUBLIC_SCOPE',\n\
+          \    'Counterparty reference is not an actual quotation':'DIFY_MODEL_CONTRACT_UNAVAILABLE_FACT_SLOT',\n\
+          \    'Unknown or unavailable public fact slot':'DIFY_MODEL_CONTRACT_UNAVAILABLE_FACT_SLOT',\n\
+          }\n\n\ndef single_repair_attempt(feedback, mode):\n    return (isinstance(feedback,\
+          \ dict) and feedback.get('mode') == mode\n            and type(feedback.get('attempt'))\
+          \ is int and feedback['attempt'] == 1\n            and type(feedback.get('max_attempts'))\
+          \ is int and feedback['max_attempts'] == 1)\n\n\ndef validate_analysis_association_feedback(feedback):\n\
+          \    if (not single_repair_attempt(feedback, 'OUTPUT_CONTRACT')\n      \
+          \      or set(feedback) != {'mode','attempt','max_attempts','reason_code'}\n\
+          \            or feedback.get('reason_code') != ANALYSIS_ASSOCIATION_CODE):\n\
+          \        raise ValueError('Invalid analysis-association correction feedback')\n\
+          \n\ndef validate_output_contract_feedback(feedback):\n    \"\"\"Validate\
+          \ private rejected-model syntax only, never facts or permission.\"\"\"\n\
+          \    if (not single_repair_attempt(feedback, 'OUTPUT_CONTRACT')\n      \
+          \      or set(feedback) != {'mode','attempt','max_attempts','reason_code','previous_output'}\n\
+          \            or feedback.get('reason_code') not in MODEL_CONTRACT_ERRORS.values()):\n\
+          \        raise ValueError('Invalid output-contract correction feedback')\n\
+          \    previous=feedback['previous_output']\n    if not isinstance(previous,dict)\
+          \ or set(previous)!={'schema_version','reply_plan'} or previous.get('schema_version')!='2.2':\n\
+          \        raise ValueError('Invalid previous model output')\n    plan=previous['reply_plan']\n\
+          \    if (not isinstance(plan,dict) or not {'kind','text'}<=set(plan)\n \
+          \           or set(plan)-{'kind','text','quote_value','question','context_ref','acceptance'}\n\
+          \            or plan.get('kind') not in ('REPLY','RECONFIRM','ASK_VOLUME','CLARIFY','SOCIAL','HANDOFF_NOTICE')\n\
+          \            or not isinstance(plan.get('text'),str) or not 1<=len(plan['text'].strip())<=1500):\n\
+          \        raise ValueError('Invalid previous model output')\n    if plan['kind']=='REPLY'\
+          \ and 'quote_value' not in plan:raise ValueError('Invalid previous model\
+          \ output')\n    if plan['kind']=='HANDOFF_NOTICE':\n        if plan.get('acceptance')!={'meaning':'ACCEPTED_CURRENT_QUOTE','source':'LATEST_INBOUND'}\
+          \ or 'quote_value' in plan:raise ValueError('Invalid previous model output')\n\
+          \    elif 'acceptance' in plan:raise ValueError('Invalid previous model\
+          \ output')\n    if 'quote_value' in plan and (not isinstance(plan['quote_value'],str)\n\
+          \            or not re.fullmatch(r'-?\\d{1,12}(?:\\.\\d{1,8})?',plan['quote_value'])):\n\
+          \        raise ValueError('Invalid previous model output')\n    if ('question'\
+          \ in plan and plan['question'] not in ('NONE','NEGOTIATE','ASK_SETTLEMENT','ASK_CURRENT_QUOTE','ASK_MORE_VOLUME')\n\
+          \            or 'context_ref' in plan and (not isinstance(plan['context_ref'],str)\
+          \ or not re.fullmatch(r'[a-f0-9]{64}',plan['context_ref']))):\n        raise\
+          \ ValueError('Invalid previous model output')\n    try:size=len(json.dumps(previous,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode('utf8'))\n\
+          \    except (TypeError,ValueError,UnicodeError):raise ValueError('Invalid\
+          \ previous model output') from None\n    if size>6144:raise ValueError('Previous\
+          \ model output exceeds correction limit')\n\n\ndef reply_correction_feedback(reason,\
+          \ previous):\n    feedback = {'mode': 'OUTPUT_CONTRACT', 'attempt': 1, 'max_attempts':\
+          \ 1,\n                'reason_code': reason, 'previous_output': previous}\n\
+          \    validate_output_contract_feedback(feedback)\n    return feedback\n\n\
+          \"\"\"Assemble selected, source-bound candidates; never accept model numeric\
+          \ copies.\"\"\"\nimport re\n\n\ndef slot_candidate_index(context):\n   \
+          \ return {candidate['id']: candidate for candidate in collect_candidates(context)}\n\
+          \n\ndef decode_slot_observation(observation, context, *, candidate_index=None):\n\
+          \    supplement=isinstance(observation.get('meaning'),dict) and observation['meaning'].get('intent')=='SETTLEMENT'\n\
+          \    if 'meaning' in observation:\n        required={'side','slots','meaning'}\n\
+          \        if not required<=set(observation) or set(observation)-required-{'member_id','source_ids'}:\n\
           \            raise ValueError('Meaning wire cannot mix a second state or\
           \ interpretation copy')\n        meaning=observation['meaning']\n      \
           \  if (not isinstance(meaning,dict)\n                or set(meaning)!=({'intent','reason'}\
@@ -2109,12 +2198,12 @@ workflow:
           \        raise ValueError('Slot fields only select price, quantity and cash\
           \ settlement')\n    if not isinstance(status,dict) or set(status)-{'assertion','validity','finality'}:\n\
           \        raise ValueError('Unknown selected state field')\n    indexed =\
-          \ {s['id']:s for s in collect_candidates(context)}\n    changes = dict(status)\n\
-          \    evidence = {field:list(refs) for field in status}\n    settlement =\
-          \ None\n    for field, selection in slots.items():\n        if isinstance(selection,str):\n\
-          \            candidate=indexed.get(selection)\n            possible=({'QUANTITY'}\
-          \ if field=='volume_wan' else {'DATE','SETTLEMENT'} if field=='settlement'\n\
-          \                      else {'YIELD','YIELD_SUFFIX','CHINABOND_BP','NET_PRICE','DIRTY_PRICE'})\n\
+          \ candidate_index() if candidate_index is not None else slot_candidate_index(context)\n\
+          \    changes = dict(status)\n    evidence = {field:list(refs) for field\
+          \ in status}\n    settlement = None\n    for field, selection in slots.items():\n\
+          \        if isinstance(selection,str):\n            candidate=indexed.get(selection)\n\
+          \            possible=({'QUANTITY'} if field=='volume_wan' else {'DATE','SETTLEMENT'}\
+          \ if field=='settlement'\n                      else {'YIELD','YIELD_SUFFIX','CHINABOND_BP','NET_PRICE','DIRTY_PRICE'})\n\
           \            roles=possible.intersection(candidate['roles']) if candidate\
           \ else set()\n            if len(roles)!=1:raise ValueError('Candidate type\
           \ is missing or ambiguous for the selected field')\n            selection={'candidate_id':selection,'role':next(iter(roles))}\n\
@@ -2180,17 +2269,10 @@ workflow:
           \    if supplement:\n        result['settlement_binding']={key:member['settlement_question'][key]\
           \ for key in ('command_id','quote_revision')}\n    return result\n\n\"\"\
           \"Dependency-free Dify Code node: validate, never repair or erase model\
-          \ facts.\"\"\"\nimport json\nimport re\nimport hashlib\n\n\nOUTPUT_CONTRACT_MARKER='XUNJIA_OUTPUT_CONTRACT_V1:'\n\
-          \n\nclass AnalysisAssociationError(ValueError):\n    \"\"\"Only the strict\
-          \ top-level analysis membership gate emits this type.\"\"\"\n\n\ndef validate_analysis_association_feedback(feedback):\n\
-          \    if (not isinstance(feedback,dict) or set(feedback)!={'mode','attempt','max_attempts','reason_code'}\n\
-          \            or feedback.get('mode')!='OUTPUT_CONTRACT'\n            or\
-          \ type(feedback.get('attempt')) is not int or feedback['attempt']!=1\n \
-          \           or type(feedback.get('max_attempts')) is not int or feedback['max_attempts']!=1\n\
-          \            or feedback.get('reason_code')!='DIFY_MODEL_CONTRACT_ANALYSIS_ASSOCIATION'):\n\
-          \        raise ValueError('Invalid analysis-association correction feedback')\n\
-          \n\ndef analysis_reference_maps(context):\n    \"\"\"Snapshot-local metadata\
-          \ only; never infer ownership or load a fact.\"\"\"\n    members=context.get('members',[]);member_ids=[row['member_id']\
+          \ facts.\"\"\"\nimport json\nimport re\nimport hashlib\n\n\n\n\nclass AnalysisAssociationError(ValueError):\n\
+          \    \"\"\"Only the strict top-level analysis membership gate emits this\
+          \ type.\"\"\"\n\n\ndef analysis_reference_maps(context):\n    \"\"\"Snapshot-local\
+          \ metadata only; never infer ownership or load a fact.\"\"\"\n    members=context.get('members',[]);member_ids=[row['member_id']\
           \ for row in members]\n    if len(set(member_ids))!=len(member_ids):raise\
           \ ValueError('Duplicate canonical member identity')\n    rows=list(context.get('messages',[]))+list(context.get('correction_context',[]))\n\
           \    for member in members:rows.extend(member.get('context',[]))\n    for\
@@ -2243,10 +2325,12 @@ workflow:
           \ association dictionary')\n        mapped={}\n        for key,ids in items.items():\n\
           \            target=one(key,key_domain)\n            if target in mapped:raise\
           \ ValueError('Duplicate canonical analysis association')\n            mapped[target]=many(ids,value_domain)\n\
-          \        return mapped\n    if kind=='message_ids':return many(result,'m')\n\
-          \    if kind=='gaps':\n        mapped={}\n        for identity,row in result.items():\n\
-          \            lists(row,'source_ids','m');lists(row,'missing_ids','m');mapped[one(identity,'p')]=row\n\
-          \        return mapped\n    if kind=='view':\n        original_texts=[row.get('text','')\
+          \        return mapped\n    def reference_gaps(items):\n        mapped =\
+          \ {}\n        for identity, row in items.items():\n            lists(row,\
+          \ 'source_ids', 'm')\n            lists(row, 'missing_ids', 'm')\n     \
+          \       mapped[one(identity, 'p')] = row\n        return mapped\n    if\
+          \ kind=='message_ids':return many(result,'m')\n    if kind=='gaps':return\
+          \ reference_gaps(result)\n    if kind=='view':\n        original_texts=[row.get('text','')\
           \ for row in context.get('messages',[])+context.get('correction_context',[])]\n\
           \        for member in context.get('members',[]):original_texts.extend(row.get('text','')\
           \ for row in member.get('context',[]))\n        mentioned={identity for\
@@ -2263,7 +2347,7 @@ workflow:
           \        for row in result.get('current_member_candidates',[]):refs(row,'member_id','p')\n\
           \        for row in result.get('slot_candidates',[]):\n            refs(row,'message_id','m');lists(row,'explicit_bond_members','p')\n\
           \        if 'known_outbound_scopes' in result:result['known_outbound_scopes']=associations(result['known_outbound_scopes'],'m','p')\n\
-          \        if 'reference_gaps' in result:result['reference_gaps']=analysis_reference_metadata(result['reference_gaps'],context,encode=encode,kind='gaps')\n\
+          \        if 'reference_gaps' in result:result['reference_gaps']=reference_gaps(result['reference_gaps'])\n\
           \        for row in result.get('history_results',[]):\n            refs(row,'member_id','p');lists(row,'message_ids','m')\n\
           \            for msg in row.get('messages',[]):message(msg)\n        return\
           \ result\n    for key in ('scopes','unresolved'):\n        if key in result:result[key]=associations(result[key],'m','p')\n\
@@ -2273,41 +2357,10 @@ workflow:
           \    for row in result.get('confirmation_requests',[]):\n        refs(row,'member_id','p');lists(row,'source_ids','m')\n\
           \    for row in result.get('corrections',[]):\n        refs(row,'message_id','m');lists(row,'member_ids','p');lists(row,'evidence','m')\n\
           \    for row in result.get('history_requests',[]):\n        refs(row,'member_id','p');lists(row,'message_ids','m')\n\
-          \    return result\n\n\ndef validate_output_contract_feedback(feedback):\n\
-          \    \"\"\"Validate private rejected-model syntax only, never facts or permission.\"\
-          \"\"\n    if (not isinstance(feedback,dict) or set(feedback)!={'mode','attempt','max_attempts','reason_code','previous_output'}\n\
-          \            or feedback.get('mode')!='OUTPUT_CONTRACT'\n            or\
-          \ type(feedback.get('attempt')) is not int or feedback['attempt']!=1\n \
-          \           or type(feedback.get('max_attempts')) is not int or feedback['max_attempts']!=1\n\
-          \            or feedback.get('reason_code') not in (\n                'DIFY_MODEL_CONTRACT_SLOTS','DIFY_MODEL_CONTRACT_BOUNDARY','DIFY_MODEL_CONTRACT_OWN_QUOTE',\n\
-          \                'DIFY_MODEL_CONTRACT_PUBLIC_SCOPE','DIFY_MODEL_CONTRACT_UNAVAILABLE_FACT_SLOT')):\n\
-          \        raise ValueError('Invalid output-contract correction feedback')\n\
-          \    previous=feedback['previous_output']\n    if not isinstance(previous,dict)\
-          \ or set(previous)!={'schema_version','reply_plan'} or previous.get('schema_version')!='2.2':\n\
-          \        raise ValueError('Invalid previous model output')\n    plan=previous['reply_plan']\n\
-          \    if (not isinstance(plan,dict) or not {'kind','text'}<=set(plan)\n \
-          \           or set(plan)-{'kind','text','quote_value','question','context_ref','acceptance'}\n\
-          \            or plan.get('kind') not in ('REPLY','RECONFIRM','ASK_VOLUME','CLARIFY','SOCIAL','HANDOFF_NOTICE')\n\
-          \            or not isinstance(plan.get('text'),str) or not 1<=len(plan['text'].strip())<=1500):\n\
-          \        raise ValueError('Invalid previous model output')\n    if plan['kind']=='REPLY'\
-          \ and 'quote_value' not in plan:raise ValueError('Invalid previous model\
-          \ output')\n    if plan['kind']=='HANDOFF_NOTICE':\n        if plan.get('acceptance')!={'meaning':'ACCEPTED_CURRENT_QUOTE','source':'LATEST_INBOUND'}\
-          \ or 'quote_value' in plan:raise ValueError('Invalid previous model output')\n\
-          \    elif 'acceptance' in plan:raise ValueError('Invalid previous model\
-          \ output')\n    if 'quote_value' in plan and (not isinstance(plan['quote_value'],str)\n\
-          \            or not re.fullmatch(r'-?\\d{1,12}(?:\\.\\d{1,8})?',plan['quote_value'])):\n\
-          \        raise ValueError('Invalid previous model output')\n    if ('question'\
-          \ in plan and plan['question'] not in ('NONE','NEGOTIATE','ASK_SETTLEMENT','ASK_CURRENT_QUOTE','ASK_MORE_VOLUME')\n\
-          \            or 'context_ref' in plan and (not isinstance(plan['context_ref'],str)\
-          \ or not re.fullmatch(r'[a-f0-9]{64}',plan['context_ref']))):\n        raise\
-          \ ValueError('Invalid previous model output')\n    try:size=len(json.dumps(previous,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode('utf8'))\n\
-          \    except (TypeError,ValueError,UnicodeError):raise ValueError('Invalid\
-          \ previous model output') from None\n    if size>6144:raise ValueError('Previous\
-          \ model output exceeds correction limit')\n\n\ndef compact_context(context):\n\
-          \    \"\"\"Project model metadata; retain all business text, context rows\
-          \ and facts.\"\"\"\n    feedback=context.get('validation_feedback')\n  \
-          \  ordinary_analysis_recovery=(context.get('stage')=='analysis' and isinstance(feedback,dict)\n\
-          \                                and feedback.get('mode')=='OUTPUT_CONTRACT')\n\
+          \    return result\n\n\ndef compact_context(context):\n    \"\"\"Project\
+          \ model metadata; retain all business text, context rows and facts.\"\"\"\
+          \n    feedback=context.get('validation_feedback')\n    ordinary_analysis_recovery=(context.get('stage')=='analysis'\
+          \ and isinstance(feedback,dict)\n                                and feedback.get('mode')=='OUTPUT_CONTRACT')\n\
           \    if ordinary_analysis_recovery:validate_analysis_association_feedback(feedback)\n\
           \    text_only=isinstance(feedback,dict) and feedback.get('mode')=='TEXT_ONLY'\n\
           \    production_reply=(context.get('stage')=='reply'\n                 \
@@ -2418,8 +2471,9 @@ workflow:
           \ == 'analysis' and (not context.get('validation_feedback') or ordinary_analysis_recovery):\n\
           \        if context.get('context_policy_revision')=='latest_quote_confirmation_v1':\n\
           \            result['reference_gaps']=window_reference_gaps(context)\n \
-          \       current_ids={row['message_id'] for row in context.get('messages',[])}\n\
-          \        numeric_roles={'YIELD','YIELD_SUFFIX','CHINABOND_BP','NET_PRICE','DIRTY_PRICE','QUANTITY'}\n\
+          \       messages = context.get('messages', [])\n        current_ids = {row['message_id']\
+          \ for row in messages}\n        inbound_ids = {row['message_id'] for row\
+          \ in messages if row.get('direction') == 'in'}\n        numeric_roles={'YIELD','YIELD_SUFFIX','CHINABOND_BP','NET_PRICE','DIRTY_PRICE','QUANTITY'}\n\
           \        # All spans are extracted and typed. Historical nonnumeric annotations\n\
           \        # duplicate the intact raw history; only their numeric selections\
           \ need\n        # IDs in the model projection. Current semantic spans remain\
@@ -2427,9 +2481,8 @@ workflow:
           \ span:span['message_id'] not in current_ids)\n        hints=literal_member_hints(context,candidates)\n\
           \        result['current_member_candidates']=[{'member_id':member['member_id'],\
           \ 'bond_code':member.get('bond_code'),\n            'candidate_ids':[span['id']\
-          \ for span in candidates if span['message_id'] in {row['message_id'] for\
-          \ row in context.get('messages',[]) if row.get('direction')=='in'}\n   \
-          \                          and hints.get(span['id'])==[member['member_id']]]}\n\
+          \ for span in candidates if span['message_id'] in inbound_ids\n        \
+          \                     and hints.get(span['id'])==[member['member_id']]]}\n\
           \            for member in context.get('members',[])]\n        result['slot_candidates']\
           \ = [{**{key:value for key,value in span.items() if key not in ('lexical','value')},\n\
           \                                      'source_region':'CURRENT' if span['message_id']\
@@ -2442,16 +2495,16 @@ workflow:
           \        result['public_information_candidates']=public_information(context)\n\
           \    if context.get('stage')=='analysis' and ('validation_feedback' not\
           \ in context or ordinary_analysis_recovery):\n        result=analysis_reference_metadata(result,context,encode=True,kind='view')\n\
-          \    return result\n\n\ndef _validate_result_strict(result, context, stage):\n\
-          \    if not isinstance(result, dict) or result.get('schema_version') !=\
-          \ '2.2':\n        raise ValueError('Expected V2.2 result')\n    if not isinstance(context,\
-          \ dict) or context.get('schema_version') != '2.2' or context.get('stage')\
-          \ != stage:\n        raise ValueError('Wrong stage context')\n    history\
-          \ = result.get('history_requests', [])\n    previous_history = context.get('history_results',\
-          \ [])\n    previous_tools = context.get('tool_results', [])\n    if not\
-          \ isinstance(history, list) or len(history) > 6:\n        raise ValueError('Invalid\
-          \ bounded history requests')\n    if not isinstance(previous_history, list)\
-          \ or not isinstance(previous_tools, list):\n        raise ValueError('Invalid\
+          \    return result\n\n\ndef _validate_result_strict(result, context, stage,\
+          \ *, observation_batch=None):\n    if not isinstance(result, dict) or result.get('schema_version')\
+          \ != '2.2':\n        raise ValueError('Expected V2.2 result')\n    if not\
+          \ isinstance(context, dict) or context.get('schema_version') != '2.2' or\
+          \ context.get('stage') != stage:\n        raise ValueError('Wrong stage\
+          \ context')\n    history = result.get('history_requests', [])\n    previous_history\
+          \ = context.get('history_results', [])\n    previous_tools = context.get('tool_results',\
+          \ [])\n    if not isinstance(history, list) or len(history) > 6:\n     \
+          \   raise ValueError('Invalid bounded history requests')\n    if not isinstance(previous_history,\
+          \ list) or not isinstance(previous_tools, list):\n        raise ValueError('Invalid\
           \ completed request context')\n    requests = result.get('tool_requests',\
           \ [])\n    if not isinstance(requests, list) or len(requests) > 6:\n   \
           \     raise ValueError('Invalid bounded tool requests')\n    for request\
@@ -2518,7 +2571,7 @@ workflow:
           \ isinstance(observations, list) or len(observations) > 100:\n         \
           \   raise ValueError('Invalid observations')\n        fields = {'price',\
           \ 'volume_wan', 'assertion', 'validity', 'finality', 'confirmed_day'}\n\
-          \        for observation in observations:\n            required = {'member_id',\
+          \        def check_observation(observation):\n            required = {'member_id',\
           \ 'side', 'changes', 'evidence', 'segments', 'interpretation'}\n       \
           \     if isinstance(observation,dict) and 'settlement_binding' in observation:\n\
           \                required.add('settlement_binding')\n            if not\
@@ -2569,49 +2622,57 @@ workflow:
           \ contextual negotiation-space reason')\n            if changes.get('finality')\
           \ == 'FINAL' and interpretation['negotiation_space'] != 'FINAL':\n     \
           \           raise ValueError('Finality cannot bypass contextual interpretation')\n\
-          \    elif stage == 'reply':\n        action, proposal = result.get('action'),\
-          \ result.get('proposal')\n        if action not in ('SEND', 'WAIT', 'HANDOFF'):\n\
-          \            raise ValueError('Invalid reply action')\n        if action\
-          \ != 'SEND':\n            if proposal is not None:\n                raise\
-          \ ValueError('WAIT/HANDOFF cannot contain public text')\n        else:\n\
-          \            if not isinstance(proposal, dict) or set(proposal) - {'kind',\
-          \ 'text', 'our_price', 'render_plan'}:\n                raise ValueError('Invalid\
-          \ proposal')\n            if proposal.get('kind') not in ('REPLY', 'RECONFIRM',\
-          \ 'ASK_VOLUME', 'CLARIFY', 'SOCIAL', 'HANDOFF_NOTICE'):\n              \
-          \  raise ValueError('Invalid proposal kind')\n            if not isinstance(proposal.get('text'),\
-          \ str) or not 1 <= len(proposal['text']) <= 1500:\n                raise\
-          \ ValueError('Missing bounded public text')\n            if (proposal['kind']\
-          \ == 'REPLY') != isinstance(proposal.get('our_price'), dict):\n        \
-          \        raise ValueError('Only REPLY requires structured price')\n    else:\n\
-          \        raise ValueError('Unknown stage')\n    return result\n\n\ndef validate_result(result,\
-          \ context, stage):\n    if (stage != 'analysis' or not isinstance(result,\
-          \ dict)\n            or result.get('tool_requests') or result.get('history_requests')\
-          \ or not isinstance(result.get('observations'), list)):\n        return\
-          \ _validate_result_strict(result, context, stage)\n    # Validate the envelope\
-          \ once before isolating observation slots. Preserve\n    # every index so\
-          \ Store.accepted/rejected refers to the model's actual item.\n    _validate_result_strict({**result,\
-          \ 'observations': []}, context, stage)\n    if len(result['observations'])\
-          \ > 100:\n        raise ValueError('Invalid observations')\n    checked\
-          \ = []\n    for observation in result['observations']:\n        try:\n \
-          \           _validate_result_strict({**result, 'observations': [observation]},\
-          \ context, stage)\n            checked.append(observation)\n        except\
-          \ (ValueError, TypeError, KeyError) as exc:\n            # Fixed reasons\
-          \ expose no raw peer text. Preserve the rejection;\n            # never\
-          \ silently drop a bad item or claim an empty successful A.\n           \
-          \ reason = str(exc) if isinstance(exc, ValueError) else 'Malformed observation\
-          \ structure'\n            checked.append({'validation_error': reason})\n\
-          \    return {**result, 'observations': checked}\n\n\ndef parse_object(raw):\n\
-          \    def pairs(items):\n        result = {}\n        for key, value in items:\n\
-          \            if key in result:\n                raise ValueError('Duplicate\
-          \ field')\n            result[key] = value\n        return result\n    def\
-          \ invalid(value):\n        raise ValueError('Nonfinite JSON value')\n  \
-          \  if not isinstance(raw, str) or len(raw) > 1024 * 1024:\n        raise\
-          \ ValueError('Invalid JSON length')\n    raw = raw.strip()\n    # Dify 0.15.3's\
-          \ OpenAI-compatible provider serializes reasoning_content\n    # into this\
-          \ exact HTML prefix. Consume only that known transport wrapper;\n    # arbitrary\
-          \ prose, multiple JSON objects and trailing text still fail.\n    reasoning_prefix\
-          \ = '<details style=\"color:gray;background-color: #f8f8f8;padding: 8px;border-radius:\
-          \ 4px;\" open> <summary> Thinking... </summary>'\n    if raw.startswith(reasoning_prefix):\n\
+          \            return observation\n\n        if observation_batch is not None:\n\
+          \            return {**result, 'observations': observation_batch(observations,\
+          \ check_observation)}\n        for observation in observations:\n      \
+          \      check_observation(observation)\n    elif stage == 'reply':\n    \
+          \    action, proposal = result.get('action'), result.get('proposal')\n \
+          \       if action not in ('SEND', 'WAIT', 'HANDOFF'):\n            raise\
+          \ ValueError('Invalid reply action')\n        if action != 'SEND':\n   \
+          \         if proposal is not None:\n                raise ValueError('WAIT/HANDOFF\
+          \ cannot contain public text')\n        else:\n            if not isinstance(proposal,\
+          \ dict) or set(proposal) - {'kind', 'text', 'our_price', 'render_plan'}:\n\
+          \                raise ValueError('Invalid proposal')\n            if proposal.get('kind')\
+          \ not in ('REPLY', 'RECONFIRM', 'ASK_VOLUME', 'CLARIFY', 'SOCIAL', 'HANDOFF_NOTICE'):\n\
+          \                raise ValueError('Invalid proposal kind')\n           \
+          \ if not isinstance(proposal.get('text'), str) or not 1 <= len(proposal['text'])\
+          \ <= 1500:\n                raise ValueError('Missing bounded public text')\n\
+          \            if (proposal['kind'] == 'REPLY') != isinstance(proposal.get('our_price'),\
+          \ dict):\n                raise ValueError('Only REPLY requires structured\
+          \ price')\n    else:\n        raise ValueError('Unknown stage')\n    return\
+          \ result\n\n\ndef validate_result(result, context, stage):\n    if (stage\
+          \ != 'analysis' or not isinstance(result, dict)\n            or result.get('tool_requests')\
+          \ or result.get('history_requests') or not isinstance(result.get('observations'),\
+          \ list)):\n        return _validate_result_strict(result, context, stage)\n\
+          \    return _validate_observation_batch(result, context, stage)\n\n\ndef\
+          \ _validate_observation_batch(result, context, stage, *, decode=None, error_details=None):\n\
+          \    # Validate the envelope once before isolating observation slots. Preserve\n\
+          \    # every index so Store.accepted/rejected refers to the model's actual\
+          \ item.\n    def observe_all(observations, check):\n        checked = []\n\
+          \        for index, observation in enumerate(observations):\n          \
+          \  try:\n                value = decode(observation) if decode is not None\
+          \ else observation\n                checked.append(check(value))\n     \
+          \       except (ValueError, TypeError, KeyError) as exc:\n             \
+          \   # Fixed reasons expose no raw peer text. Preserve the rejection;\n \
+          \               # never silently drop a bad item or claim an empty successful\
+          \ A.\n                reason = str(exc) if isinstance(exc, ValueError) else\
+          \ 'Malformed observation structure'\n                rejection = {'validation_error':\
+          \ reason}\n                if error_details is not None:\n             \
+          \       rejection.update(error_details(index, observation, exc))\n     \
+          \           checked.append(rejection)\n        return checked\n\n    return\
+          \ _validate_result_strict(result, context, stage, observation_batch=observe_all)\n\
+          \n\ndef parse_object(raw):\n    def pairs(items):\n        result = {}\n\
+          \        for key, value in items:\n            if key in result:\n     \
+          \           raise ValueError('Duplicate field')\n            result[key]\
+          \ = value\n        return result\n    def invalid(value):\n        raise\
+          \ ValueError('Nonfinite JSON value')\n    if not isinstance(raw, str) or\
+          \ len(raw) > 1024 * 1024:\n        raise ValueError('Invalid JSON length')\n\
+          \    raw = raw.strip()\n    # Dify 0.15.3's OpenAI-compatible provider serializes\
+          \ reasoning_content\n    # into this exact HTML prefix. Consume only that\
+          \ known transport wrapper;\n    # arbitrary prose, multiple JSON objects\
+          \ and trailing text still fail.\n    reasoning_prefix = '<details style=\"\
+          color:gray;background-color: #f8f8f8;padding: 8px;border-radius: 4px;\"\
+          \ open> <summary> Thinking... </summary>'\n    if raw.startswith(reasoning_prefix):\n\
           \        end = raw.find('</details>', len(reasoning_prefix))\n        if\
           \ end < 0:\n            raise ValueError('Incomplete provider reasoning\
           \ wrapper')\n        raw = raw[end + len('</details>'):].strip()\n    if\
@@ -2621,14 +2682,12 @@ workflow:
           \ object_pairs_hook=pairs, parse_constant=invalid)\n\n\ndef _repair_original(context,\
           \ stage, mode):\n    feedback = context.get('validation_feedback')\n   \
           \ if (context.get('schema_version') != '2.2' or context.get('stage') !=\
-          \ stage\n            or not isinstance(feedback, dict) or feedback.get('mode')\
-          \ != mode\n            or type(feedback.get('attempt')) is not int or feedback['attempt']\
-          \ != 1\n            or type(feedback.get('max_attempts')) is not int or\
-          \ feedback['max_attempts'] != 1):\n        raise ValueError('Patch requires\
-          \ the matching single trusted repair attempt')\n    original = feedback.get('original_response')\n\
-          \    if not isinstance(original, dict) or original.get('schema_version')\
-          \ != '2.2':\n        raise ValueError('Patch requires a trusted original\
-          \ response')\n    if original.get('history_requests') or original.get('tool_requests'):\n\
+          \ stage\n            or not single_repair_attempt(feedback, mode)):\n  \
+          \      raise ValueError('Patch requires the matching single trusted repair\
+          \ attempt')\n    original = feedback.get('original_response')\n    if not\
+          \ isinstance(original, dict) or original.get('schema_version') != '2.2':\n\
+          \        raise ValueError('Patch requires a trusted original response')\n\
+          \    if original.get('history_requests') or original.get('tool_requests'):\n\
           \        raise ValueError('Repair cannot retain an intermediate request')\n\
           \    return feedback, json.loads(json.dumps(original, ensure_ascii=False))\n\
           \n\ndef _decode_evidence_repairs(result, context, stage):\n    if stage\
@@ -2709,10 +2768,10 @@ workflow:
           \ value\n    if (nontext(rebuilt)!=nontext(proposal)\n            or requested_volume_signature(rebuilt)!=requested_volume_signature(proposal)):\n\
           \        raise ValueError('Text patch changed frozen economic fields')\n\
           \    original['proposal']=rebuilt\n    return validate_result(original,\
-          \ context, 'reply')\n\n\ndef _price_expression(value):\n    \"\"\"Map an\
-          \ explicit model-selected spelling; never infer from raw evidence.\"\"\"\
-          \n    if not isinstance(value, dict) or not {'basis', 'operation', 'bp'}\
-          \ & set(value):\n        return value\n    basis = value.get('basis')\n\
+          \ context, 'reply')\n\n\nfrom functools import cache\n\n\ndef _price_expression(value):\n\
+          \    \"\"\"Map an explicit model-selected spelling; never infer from raw\
+          \ evidence.\"\"\"\n    if not isinstance(value, dict) or not {'basis', 'operation',\
+          \ 'bp'} & set(value):\n        return value\n    basis = value.get('basis')\n\
           \    if basis == '中债估值':\n        if (set(value) != {'basis', 'operation',\
           \ 'bp'} or value['operation'] not in ('加', '减')\n                or not\
           \ isinstance(value['bp'], str) or not re.fullmatch(r'[0-9]+(?:\\.[0-9]+)?',\
@@ -2861,30 +2920,24 @@ workflow:
           \ Never extract a benign patch from an overreaching reply.\n    if (context.get('validation_feedback')\
           \ and not ordinary_analysis_recovery or stage != 'analysis' or result.get('tool_requests')\n\
           \            or result.get('history_requests') or not isinstance(result.get('observations'),\
-          \ list)):\n        return validate_result(result, context, stage)\n    _validate_result_strict({**result,\
-          \ 'observations': []}, context, 'analysis')\n    if len(result['observations'])\
-          \ > 100:\n        raise ValueError('Invalid observations')\n    checked\
-          \ = []\n    for index, observation in enumerate(result['observations']):\n\
-          \        try:\n            slot_wire = isinstance(observation,dict) and\
-          \ 'slots' in observation\n            if ordinary_analysis_recovery and\
-          \ slot_wire and not {'member_id','source_ids'}<=set(observation):\n    \
-          \            raise ValueError('Association correction needs explicit member\
-          \ and source IDs')\n            decoded = decode_slot_observation(observation,context)\
-          \ if slot_wire else _paired_observation(observation)\n            if slot_wire:\n\
-          \                _validate_result_strict({**result, 'observations':[decoded]},\
-          \ context, stage)\n                checked.append(decoded)\n           \
-          \ else:\n                checked.append(validate_result({**result, 'observations':\
-          \ [decoded]}, context, stage)['observations'][0])\n        except (ValueError,\
-          \ TypeError, KeyError) as exc:\n            rejection = {'validation_error':\
-          \ str(exc) if isinstance(exc, ValueError) else 'Malformed observation structure'}\n\
-          \            if isinstance(observation, dict) and (isinstance(exc, WireFieldError)\
-          \ or 'slots' in observation):\n                mid=observation.get('member_id')\n\
-          \                if 'member_id' not in observation and 'meaning' in observation\
-          \ and len(context.get('members',[]))==1:\n                    mid=context['members'][0]['member_id']\n\
-          \                rejection.update(member_id=mid, side=observation.get('side'),\n\
-          \                    validation_path='observations['+str(index)+'].'+(exc.path\
-          \ if isinstance(exc,WireFieldError) else 'slots'))\n            checked.append(rejection)\n\
-          \    return {**result, 'observations': checked}\n\n\ndef decode_model_output(result,context,stage):\n\
+          \ list)):\n        return validate_result(result, context, stage)\n    @cache\n\
+          \    def candidates():\n        # Every slot in this result refers to the\
+          \ same fixed stage context.\n        return slot_candidate_index(context)\n\
+          \n    def decode(observation):\n        if not isinstance(observation, dict)\
+          \ or 'slots' not in observation:\n            return _paired_observation(observation)\n\
+          \        if ordinary_analysis_recovery and not {'member_id','source_ids'}\
+          \ <= set(observation):\n            raise ValueError('Association correction\
+          \ needs explicit member and source IDs')\n        return decode_slot_observation(observation,\
+          \ context, candidate_index=candidates)\n\n    def error_details(index, observation,\
+          \ exc):\n        if not isinstance(observation, dict) or not (isinstance(exc,\
+          \ WireFieldError) or 'slots' in observation):\n            return {}\n \
+          \       mid = observation.get('member_id')\n        if 'member_id' not in\
+          \ observation and 'meaning' in observation and len(context.get('members',\
+          \ [])) == 1:\n            mid = context['members'][0]['member_id']\n   \
+          \     path = exc.path if isinstance(exc, WireFieldError) else 'slots'\n\
+          \        return {'member_id': mid, 'side': observation.get('side'), 'validation_path':\
+          \ f'observations[{index}].{path}'}\n\n    return _validate_observation_batch(result,\
+          \ context, stage, decode=decode, error_details=error_details)\n\n\ndef decode_model_output(result,context,stage):\n\
           \    \"\"\"Carry authentic bounded Code rejections to the matching stage\
           \ client.\"\"\"\n    feedback=context.get('validation_feedback') if isinstance(context,dict)\
           \ else None\n    ordinary_analysis_recovery=(stage=='analysis' and isinstance(feedback,dict)\n\
@@ -2901,39 +2954,14 @@ workflow:
           \ decode_stage_result(result,context,stage)\n    except AnalysisAssociationError\
           \ as exc:\n        if stage!='analysis' or feedback is not None and not\
           \ ordinary_analysis_recovery:raise\n        payload={'version':1,'origin':'analysis_associations',\n\
-          \                 'reason_code':'DIFY_MODEL_CONTRACT_ANALYSIS_ASSOCIATION'}\n\
-          \        raise ValueError(OUTPUT_CONTRACT_MARKER+json.dumps(payload,separators=(',',':')))\
-          \ from exc\n    except ValueError as exc:\n        reasons={\n         \
-          \   'Economic numbers and facts must use verified slots':'DIFY_MODEL_CONTRACT_SLOTS',\n\
-          \            'Settlement clarification must actually ask for settlement':'DIFY_MODEL_CONTRACT_SLOTS',\n\
-          \            'Cash quote basis prefix conflicts with verified field':'DIFY_MODEL_CONTRACT_SLOTS',\n\
-          \            'Ambiguous adjacent quote direction word':'DIFY_MODEL_CONTRACT_SLOTS',\n\
-          \            'Quote percent suffix conflicts with verified price kind':'DIFY_MODEL_CONTRACT_SLOTS',\n\
-          \            'Own quote slot repeats or conflicts with an adjacent direction':'DIFY_MODEL_CONTRACT_SLOTS',\n\
-          \            'Quote direction suffix conflicts with verified field':'DIFY_MODEL_CONTRACT_SLOTS',\n\
-          \            'Ambiguous adjacent quote percent component':'DIFY_MODEL_CONTRACT_SLOTS',\n\
-          \            'Ambiguous adjacent quantity unit word':'DIFY_MODEL_CONTRACT_SLOTS',\n\
-          \            'Quantity unit suffix conflicts with verified whole lot':'DIFY_MODEL_CONTRACT_SLOTS',\n\
-          \            'Equivalent fact-macro text exceeds 1500 characters':'DIFY_MODEL_CONTRACT_SLOTS',\n\
-          \            'Public reference is attributed to the wrong speaker':'DIFY_MODEL_CONTRACT_SLOTS',\n\
-          \            'Current quotation cannot be described as historical':'DIFY_MODEL_CONTRACT_SLOTS',\n\
-          \            'Selected quote is outside the authorized final boundary':'DIFY_MODEL_CONTRACT_BOUNDARY',\n\
-          \            'A quote reply must bind its own structured quotation':'DIFY_MODEL_CONTRACT_OWN_QUOTE',\n\
-          \            'Nonquote plan cannot insert an own price':'DIFY_MODEL_CONTRACT_OWN_QUOTE',\n\
-          \            'Public reply exposes private policy or internal context':'DIFY_MODEL_CONTRACT_PUBLIC_SCOPE',\n\
-          \            'Quantity confirmation must explicitly refer to a quotation,\
-          \ not execution':'DIFY_MODEL_CONTRACT_PUBLIC_SCOPE',\n            'Reply\
-          \ promises execution or reserves a counterparty lot':'DIFY_MODEL_CONTRACT_PUBLIC_SCOPE',\n\
-          \            'Counterparty reference is not an actual quotation':'DIFY_MODEL_CONTRACT_UNAVAILABLE_FACT_SLOT',\n\
-          \            'Unknown or unavailable public fact slot':'DIFY_MODEL_CONTRACT_UNAVAILABLE_FACT_SLOT',\n\
-          \        }\n        feedback=context.get('validation_feedback') if isinstance(context,dict)\
-          \ else None\n        if (stage!='reply' or str(exc) not in reasons or previous\
-          \ is None\n                or feedback is not None and (not isinstance(feedback,dict)\
-          \ or feedback.get('mode')!='OUTPUT_CONTRACT')):\n            raise\n   \
-          \     correction={'mode':'OUTPUT_CONTRACT','attempt':1,'max_attempts':1,\n\
-          \                    'reason_code':reasons[str(exc)],'previous_output':previous}\n\
-          \        try:validate_output_contract_feedback(correction)\n        except\
-          \ ValueError:raise exc\n        payload={'version':1,'origin':'render_reply_plan','reason_code':correction['reason_code'],\n\
+          \                 'reason_code':ANALYSIS_ASSOCIATION_CODE}\n        raise\
+          \ ValueError(OUTPUT_CONTRACT_MARKER+json.dumps(payload,separators=(',',':')))\
+          \ from exc\n    except ValueError as exc:\n        feedback=context.get('validation_feedback')\
+          \ if isinstance(context,dict) else None\n        if (stage!='reply' or str(exc)\
+          \ not in MODEL_CONTRACT_ERRORS or previous is None\n                or feedback\
+          \ is not None and (not isinstance(feedback,dict) or feedback.get('mode')!='OUTPUT_CONTRACT')):\n\
+          \            raise\n        try:correction=reply_correction_feedback(MODEL_CONTRACT_ERRORS[str(exc)],\
+          \ previous)\n        except ValueError:raise exc\n        payload={'version':1,'origin':'render_reply_plan','reason_code':correction['reason_code'],\n\
           \                 'previous_output':previous}\n        encoded=json.dumps(payload,ensure_ascii=False,allow_nan=False,separators=(',',':'))\n\
           \        if len(encoded.encode('utf8'))>8192:raise exc\n        raise ValueError(OUTPUT_CONTRACT_MARKER+encoded)\
           \ from exc\n\n\ndef main(text: str, context_json: str) -> dict:\n    result\

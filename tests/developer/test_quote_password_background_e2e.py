@@ -95,10 +95,11 @@ def test_password_collector_keeps_running_after_portal_logout_and_process_restar
 
 
 def test_innodealing_cookie_rejection_relogs_without_portal_user(tmp_path, monkeypatch):
-    import asyncio
+    from threading import Event
     import server.quote_control as control_module
     monotonic = [1000.0]
     monkeypatch.setattr(control_module, 'time', SimpleNamespace(time=time.time, monotonic=lambda: monotonic[0]))
+    streaming = Event()
     rounds = {'n': 0}
     logins = []
 
@@ -114,6 +115,7 @@ def test_innodealing_cookie_rejection_relogs_without_portal_user(tmp_path, monke
                                         response=httpx.Response(401, request=request))
         assert values['sid'] == 'refresh-2'
         update(state='streaming')
+        streaming.set()
         await asyncio.Event().wait()
 
     app, control = _app(tmp_path, session=session, login=login, clock=lambda: 1_800_000_000)
@@ -125,9 +127,7 @@ def test_innodealing_cookie_rejection_relogs_without_portal_user(tmp_path, monke
         monotonic[0] += 61  # Preserve the real password rate gate without a wall-clock sleep.
         assert client.post('/api/im/quote/start', json={'expected_revision': control.status('alice')['revision']},
                            headers=headers).status_code == 200
-        deadline = time.monotonic() + 4
-        while time.monotonic() < deadline and control.status('system')['collector_state'] != 'streaming':
-            time.sleep(0.01)
+        assert streaming.wait(timeout=4), 'Refreshed session did not enter streaming'
         assert control.status('system')['collector_state'] == 'streaming'
         assert control.status('system')['collector_active'] is True
     assert logins == ['anlin9', 'anlin9']

@@ -31,8 +31,8 @@ def migrate_schedule_defaults(store):
 
 
 def save_schedule(control,owner,body):
-    config=control.configured()
-    if '*' not in config['operators'] and owner not in config['operators']:raise PermissionError('没有升级配置权限')
+    from .upgrade_control import require_operator
+    require_operator(control.configured(), owner, '没有升级配置权限')
     if not isinstance(body,dict) or set(body)!={'enabled'} or type(body['enabled']) is not bool:
         raise ValueError('自动升级配置仅接受enabled布尔值')
     store=control.store()
@@ -41,7 +41,7 @@ def save_schedule(control,owner,body):
 
 
 def upload_log(prefix,job_id):
-    from .upgrade_control import UpgradeStore
+    from .upgrade_control import UpgradeStore, set_setting
     from .upgrade_diagnostics import log_text
     from relay.file_gateway import GatewayAuth,FileGatewayError
     from relay.file_gateway_connection import connection_client,resolve_tls_files,protected_auth_path
@@ -70,7 +70,7 @@ def upload_log(prefix,job_id):
         if time.time()-previous.get('at',0)<300:return previous
         record={'state':'sending','sha256':digest,'at':time.time(),'queue':LOG_QUEUE,
                 'executor':owner_identity()}
-        db.execute('INSERT INTO setting VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,json.dumps(record)))
+        set_setting(db, key, record)
     attempted=False
     try:
         env=effective_env(read_env(prefix/'config/xunjia.env'),prefix,prefix/'app')
@@ -101,7 +101,8 @@ def tick(control,now=None):
         if settings['last_day']!=day:
             config=control.configured()
             owner=store.get('schedule',{}).get('owner','system')
-            if '*' in config['operators'] or owner in config['operators']:
+            from .upgrade_control import is_operator
+            if is_operator(config, owner):
                 try:control.start(owner,scheduled_day=day)
                 except (ValueError,BlockingIOError):pass  # Retry during the midnight window after a manual job.
     with store.db() as db:

@@ -18,26 +18,64 @@ afterEach(()=>{for(const scope of scopes.splice(0))scope.stop();for(const id of 
 
 for(const initialPrivate of [false,true])test('DPR06 current historical page handles mode switch '+initialPrivate+' -> '+!initialPrivate,async()=>{
   const page=setup();
-  page.takePage({ok:true,data:[{...base,obs:initialPrivate?'QT':'public'}],total:100,hasMore:true,nextBefore:8,nextUni:77,privateCombined:initialPrivate,quoteConfigRevision:'initial'},'replace');
-  page.pageIndex.value=2;
-  const calls:string[]=[];
+  const sibling={...base,code:'OLDER.IB',bondUniCode:'older',flowId:9};
+  let mode=initialPrivate, revision='initial';
+  const revoked={...base,code:'OLD.IB',bondUniCode:'old-uni',flowId:8};
+  let resolveStarted!:()=>void, finishReview!:()=>void;
+  const reviewing=new Promise<void>(done=>{resolveStarted=done});
+  const calls:URL[]=[];
   globalThis.fetch=async(u)=>{
-    calls.push(String(u));
-    return String(u).includes('/resolve')?response({ok:true,data:[{...base,ob:initialPrivate?2.2:1.8,obs:initialPrivate?'public':'QT'}],privateCombined:!initialPrivate,quoteConfigRevision:'new-mode'}):response({ok:true,data:{items:[]}});
+    const url=new URL(String(u),'http://localhost');
+    calls.push(url);
+    const row={...base,ob:mode?1.8:2.2,obs:mode?'QT':'public'};
+    const cursor=url.searchParams.get('before');
+    if(url.pathname==='/api/bonds'){
+      assert.ok(cursor==='0' || (cursor==='10' && url.searchParams.get('beforeUni')===base.bondUniCode));
+      const history=cursor==='10';
+      const data=history?[sibling,revoked]:[row];
+      return response({ok:true,data,total:mode===initialPrivate?3:2,hasMore:!history,nextBefore:history?8:10,
+        nextUni:data[data.length-1].bondUniCode,privateCombined:mode,quoteConfigRevision:revision});
+    }
+    if(url.pathname==='/api/bonds/resolve'){
+      resolveStarted();await new Promise<void>(done=>{finishReview=done});
+      return response({ok:true,data:[row,sibling],privateCombined:mode,quoteConfigRevision:revision});
+    }
+    return response({ok:true,data:{items:[]}});
   };
-  await page.headSync();
-  assert.equal(page.privateCombined.value,!initialPrivate);
-  assert.equal(page.pageIndex.value,2);
-  assert.equal(page.beforeUni.value,77);
-  assert.deepEqual(page.bonds.value.map((r:any)=>r.code),[base.code]);
-  assert(!calls.some(u=>u.includes('/api/bonds?')), 'Mode refresh must not reset historical pagination');
+  await page.loadFirst();
+  await page.loadMore();
+  const scroller={scrollTop:42,clientHeight:200};
+  page.scroller.value=scroller;
+  page.syncViewport();
+  assert.equal(page.pageIndex.value,1);
+  assert.equal(page.beforeUni.value,revoked.bondUniCode);
+  assert.deepEqual(page.bonds.value.map((r:any)=>r.code),[base.code,sibling.code,revoked.code]);
+  mode=!mode;revision='new-mode';calls.length=0;
+  const refresh=page.headSync();await reviewing;
+  assert.deepEqual(page.bonds.value,[],'Old private rows must not remain visible during permission review');
+  finishReview();await refresh;
+  assert.equal(page.privateCombined.value,mode);
+  assert.equal(page.pageIndex.value,1);
+  assert.equal(page.beforeUni.value,'old-uni');
+  assert.deepEqual(page.bonds.value.map((r:any)=>r.code),[base.code,sibling.code]);
+  assert.equal(Number(page.bonds.value[0].ob),mode?1.8:2.2);
+  assert.equal(page.scrollTop.value,42);
+  assert.equal(scroller.scrollTop,42);
+  assert(calls.some(u=>u.pathname==='/api/bonds' && u.searchParams.get('before')==='0'));
   page.onBatch(new Map([['bond-all',[{u:base.bondUniCode,f:101,t:1000,bb:2.5,bbs:'public-stream'}]]]));
   assert.equal(Number(page.bonds.value[0].ob),initialPrivate?2.5:1.8);
 });
 
 test('DPR06 equal public flow version still applies a newly enabled private projection',async()=>{
-  const page=setup();page.takePage({ok:true,data:[base],total:1,hasMore:false,nextBefore:0,privateCombined:false,quoteConfigRevision:'initial'},'replace');
-  globalThis.fetch=async(u)=>String(u).includes('/resolve')?response({ok:true,data:[{...base,ob:1.8,obs:'QT'}],privateCombined:true,quoteConfigRevision:'enabled'}):response({ok:true,data:{items:[]}});
+  let enabled=false;
+  globalThis.fetch=async(u)=>{
+    const path=new URL(String(u),'http://localhost').pathname;
+    if(path==='/api/bonds' || path==='/api/bonds/resolve')return response({
+      ok:true,data:[enabled?{...base,ob:1.8,obs:'QT'}:base],total:1,hasMore:false,
+      nextBefore:10,nextUni:base.bondUniCode,privateCombined:enabled,quoteConfigRevision:enabled?'enabled':'initial'});
+    return response({ok:true,data:{items:[]}});
+  };
+  const page=setup();await page.loadFirst();enabled=true;
   await page.headSync();
   assert.equal(Number(page.bonds.value[0].ob),1.8);
   page.onBatch(new Map([['bond-all',[{u:base.bondUniCode,f:11,t:1000,bb:2.5}]]]));

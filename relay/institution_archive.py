@@ -1,7 +1,7 @@
 ﻿"""Seven-day account archive and bounded binary chunks, not negotiation input."""
 from __future__ import annotations
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import math
@@ -171,8 +171,9 @@ class InstitutionArchive:
         token(wb);token(uid)
         if not isinstance(h,str) or re.fullmatch(r"[a-f0-9]{64}",h) is None:raise ValueError("附件标识无效")
         with self.db() as db:
-            rows=db.execute("SELECT body FROM ip_archive WHERE workbench=? AND account=? AND stamp>=?",(wb,uid,self.clock()-HISTORY_SECONDS))
-            referenced=any(any(v.get("sha256")==h for v in json.loads(row[0]).get("media",[])) for row in rows)
+            # 匹配到较早的历史行时就结束读取；调用方可能立即用另一个连接恢复文件缓存。
+            with closing(db.execute("SELECT body FROM ip_archive WHERE workbench=? AND account=? AND stamp>=?",(wb,uid,self.clock()-HISTORY_SECONDS))) as rows:
+                referenced=any(any(v.get("sha256")==h for v in json.loads(row[0]).get("media",[])) for row in rows)
             reference=db.execute("SELECT size FROM ip_native_media_ref WHERE workbench=? AND account=? AND hash=? AND stamp>=? LIMIT 1",(wb,uid,h,self.clock()-HISTORY_SECONDS)).fetchone()
             state=db.execute("SELECT size,state FROM ip_media WHERE workbench=? AND account=? AND hash=?",(wb,uid,h)).fetchone()
         p=self._media_path(wb,uid,h)

@@ -280,7 +280,9 @@ def test_actual_reader_midnight_book_clear_preserves_side_isolation_and_original
     class SourceTimeOnly:
         date=NextWallDay
         def __getattr__(self,name):return getattr(real_datetime,name)
-    monkeypatch.setattr(qb_source,'dt',SourceTimeOnly())
+    
+    # Advance the Shanghai market clock with the fixture's simulated business day.
+    monkeypatch.setattr(qb_source, '_market_now', lambda: qb_source.dt.datetime.combine(SourceTimeOnly().date.today(), qb_source.dt.time(), tzinfo=qb_source._MARKET_ZONE))
     reader.poll()
     assert reader.source.book=={}
     cached=reader.db.conn().execute('SELECT best_bid,best_ofr FROM quote_latest').fetchall()

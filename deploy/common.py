@@ -144,7 +144,7 @@ def effective_env(values: dict, prefix: Path, app: Path) -> dict[str, str]:
             if not env.get(key):env[key]=value
         if not env.get('QB_CONFIG_DIR'):env['QB_CONFIG_DIR']=str(prefix/'config/innodealing')
     return env
-def validate_config(values: dict, *, ready=False) -> list[str]:
+def validate_config(values: dict, *, ready=False, config_dir=None) -> list[str]:
     missing = []
     dsn = values.get('XUNJIA_DATABASE_URL', '')
     try:
@@ -167,23 +167,22 @@ def validate_config(values: dict, *, ready=False) -> list[str]:
         raise DeployError('CONFIG_VALUATION_REFRESH_INVALID', 'XUNJIA_VALUATION_REFRESH_SECONDS must be 1..30') from None
     host = values.get('XUNJIA_HOST', '127.0.0.1')
     if not host or not re.fullmatch(r'[a-zA-Z0-9.:-]+', host): raise DeployError('CONFIG_HOST_INVALID')
-    dify = values.get('XUNJIA_DIFY_URL', '')
-    if dify:
-        try:
-            parsed = urlsplit(dify); _ = parsed.port
-            if (parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or
-                    parsed.password or parsed.query or parsed.fragment or parsed.path.rstrip('/') not in ('','/v1')):
-                raise ValueError
-        except ValueError: raise DeployError('CONFIG_DIFY_URL_INVALID', 'full existing Chatflow API URL required') from None
-    keys=('XUNJIA_DIFY_ANALYSIS_APP_KEY','XUNJIA_DIFY_REPLY_APP_KEY')
-    if any(values.get(k) for k in keys) and not dify: missing.append('XUNJIA_DIFY_URL')
-    if any(values.get(k) for k in keys):
-        missing.extend(k for k in keys if not values.get(k))
+    if __package__:
+        from .dify_config import STAGES, managed_dify_stages
+    else:
+        from dify_config import STAGES, managed_dify_stages
+    try:
+        stages = managed_dify_stages(values,config_dir)
+    except (ValueError,OSError) as exc:
+        raise DeployError('CONFIG_DIFY_URL_INVALID') from exc
+    if values.get('XUNJIA_RUN_BACKGROUND') == '1' or any(s['app_key'] for s in stages.values()):
+        if any(not s['base_url'] for s in stages.values()):
+            missing.append('XUNJIA_DIFY_URL')
+        missing.extend(STAGES[name] for name, stage in stages.items() if not stage['app_key'])
     if not values.get('XUNJIA_SSO_SECRET'): missing.append('XUNJIA_SSO_SECRET')
     if len(values.get('XUNJIA_AUTH_SECRET', '').encode('utf8')) < 32: missing.append('XUNJIA_AUTH_SECRET')
     if values.get('XUNJIA_RUN_BACKGROUND') == '1':
-        for key in (*keys,'XUNJIA_DIFY_URL','XUNJIA_AGGREGATION_PROFILE'):
-            if not values.get(key): missing.append(key)
+        if not values.get('XUNJIA_AGGREGATION_PROFILE'): missing.append('XUNJIA_AGGREGATION_PROFILE')
     if ready and missing:
         raise DeployError('CONFIG_INCOMPLETE', ', '.join(sorted(set(missing))))
     return sorted(set(missing))

@@ -10,6 +10,9 @@ const pair = computed(() => JSON.stringify([imBoundAccount.value?.workbench_id, 
 let generation = 0, disposed = false
 const requests = new Set<AbortController>()
 function cleanMedia() { for (const u of Object.values(previews.value)) URL.revokeObjectURL(u); previews.value = {}; for (const c of requests) c.abort(); requests.clear(); mediaBusy.value = '' }
+function clearHistory() {
+  generation++; cleanMedia(); page.value = null; error.value = ''; busy.value = false
+}
 function when(v: number) { return new Date(v * 1000).toLocaleString() }
 async function load(more = false) {
   if (busy.value || !imBoundAccount.value || (more && !page.value?.next_cursor)) return
@@ -47,9 +50,11 @@ async function media(item: NativeHistoryMedia, preview: boolean) {
       const a = document.createElement('a'); a.href = url; a.download = item.name || item.sha256; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1500)
     }
   } catch (e) { if (!disposed && scope === pair.value && current === generation && !controller.signal.aborted) error.value = e instanceof Error ? e.message : '附件读取失败' }
-  finally { requests.delete(controller); if (scope === pair.value) mediaBusy.value = '' }
+  finally { if (requests.delete(controller)) mediaBusy.value = '' }
 }
-watch(pair, () => { generation++; cleanMedia(); page.value = null; error.value = ''; busy.value = false; peer.value = ''; void load() }, { immediate: true })
+// 对手改变时连同分页游标和附件预览一起失效，下一次读取从新对手的第一页开始。
+watch(() => peer.value.trim(), clearHistory, { flush: 'sync' })
+watch(pair, () => { peer.value = ''; clearHistory(); void load() }, { immediate: true })
 onBeforeUnmount(() => { disposed = true; generation++; cleanMedia() })
 </script>
 <template>
@@ -58,7 +63,7 @@ onBeforeUnmount(() => { disposed = true; generation++; cleanMedia() })
     <p>读取服务端已保存的企点历史消息与完整附件，按原消息ID去重。查看历史不会发起同步或触发机器人回复；群聊只读展示。</p>
     <p v-if="!props.online" class="warning" role="status">采集端当前离线，仍可读取服务端已保存的历史与附件；尚未同步的内容需等待采集端恢复。</p>
     <div class="actions">
-      <input v-model="peer" aria-label="历史对手账号" placeholder="对手账号；群聊使用 g_群号" :disabled="busy" />
+      <input v-model="peer" aria-label="历史对手账号" placeholder="对手账号；群聊使用 g_群号" />
     </div>
     <p v-if="error" role="alert" class="error">{{ error }}</p>
     <div v-if="page?.items.length" class="messages">

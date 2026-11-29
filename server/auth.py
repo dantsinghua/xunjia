@@ -84,28 +84,27 @@ class AuthService:
             raise AuthError("登录签名无效")
         return AuthUser(uid, name)
 
+    def _session_mac(self, encoded: str) -> str:
+        return hmac.new(self.config.session_secret.encode(), encoded.encode(), hashlib.sha256).hexdigest()
+
     def issue_token(self, user: AuthUser) -> str:
         if not self.configured:
             raise AuthError("登录服务尚未配置")
         payload = {"aud": "xunjia", "sub": user.user_id, "name": user.display_name,
                    "exp": int(self.config.clock()) + self.config.token_ttl_seconds, "v": 1}
         encoded = _b64(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
-        signature = hmac.new(self.config.session_secret.encode(), encoded.encode(), hashlib.sha256).hexdigest()
-        return encoded + "." + signature
+        return encoded + "." + self._session_mac(encoded)
 
     def verify_token(self, token: str) -> AuthUser | None:
         if not self.configured or not isinstance(token, str) or len(token) > 4096:
             return None
         try:
             payload, signature = token.split(".")
-            expected = hmac.new(self.config.session_secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(signature, expected):
+            if not hmac.compare_digest(signature, self._session_mac(payload)):
                 return None
             raw = base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True)
             data = json.loads(raw)
-            if not isinstance(data, dict):
-                return None
-            if data.get("aud") != "xunjia" or data.get("v") != 1:
+            if not isinstance(data, dict) or data.get("aud") != "xunjia" or data.get("v") != 1:
                 return None
             if type(data.get("exp")) is not int or data["exp"] <= self.config.clock():
                 return None

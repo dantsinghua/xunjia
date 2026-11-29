@@ -206,7 +206,7 @@ def test_intraday_samples_keep_each_native_settlement(monkeypatch):
         def __exit__(self,*_):pass
         def execute(self,sql,*_):self.sql=sql
         def fetchall(self):
-            if 'qb_live_best_quote' in self.sql:
+            if self.sql.startswith('SELECT update_time, bid_yield, ofr_yield'):
                 return [(when,2.,2.2,2.1,3,3,'+0','+1')]
             return []
     monkeypatch.setattr(src,'_c',lambda:History())

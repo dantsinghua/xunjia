@@ -1,7 +1,7 @@
 """Short transactions on OceanBase/MySQL; SQLite is explicit for local tests."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 import sqlite3
 import threading
@@ -63,7 +63,7 @@ class Database:
     @contextmanager
     def transaction(self, *, write: bool = True):
         # Only the explicit in-memory test database shares a connection.
-        lock = self._lock if self._memory else _NoLock()
+        lock = self._lock if self._memory else nullcontext()
         with lock:
             connection = self._connect()
             try:
@@ -86,12 +86,16 @@ class Database:
                 tx.execute(statement)
 
 
-class _NoLock:
-    def __enter__(self):
-        return self
+@contextmanager
+def sqlite_rows(path, *, timeout, uri=False, full_sync=False):
+    """本地业务日志的一次事务：返回具名列，提交或回滚后关闭专用连接。"""
+    with closing(sqlite3.connect(path, timeout=timeout, uri=uri)) as db:
+        db.row_factory = sqlite3.Row
+        if full_sync:
+            db.execute('PRAGMA synchronous=FULL')
+        with db:
+            yield db
 
-    def __exit__(self, *_):
-        return False
 
 # Export uses a server-side cursor for MySQL; a bounded fetchmany loop for SQLite.
 def stream_rows(database,sql,parameters=(),batch_size=500):
@@ -102,9 +106,6 @@ def stream_rows(database,sql,parameters=(),batch_size=500):
             cursor=tx.connection.cursor(pymysql.cursors.SSDictCursor)
             cursor.execute(sql.replace('?', '%s'),parameters)
         else:cursor=tx.execute(sql,parameters)
-        try:
-            while True:
-                rows=cursor.fetchmany(batch_size)
-                if not rows:break
-                for row in rows:yield dict(row)
-        finally:cursor.close()
+        with closing(cursor):
+            while rows := cursor.fetchmany(batch_size):
+                yield from map(dict, rows)

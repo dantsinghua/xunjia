@@ -3,7 +3,8 @@ from __future__ import annotations
 import argparse,json,re,sys,urllib.request,urllib.error
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from common import DeployError,read_env,effective_env,validate_config,load_json,verify_payload,health_url,safe_prefix
+from dify_config import managed_dify_stages
+from common import validate_config,DeployError,read_env,effective_env,load_json,verify_payload,health_url,safe_prefix
 
 def health_read(url):
     class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -32,7 +33,7 @@ def assess(prefix,*,probe_dify=False,reader=health_read):
         meta=load_json(release/"RELEASE.json");app=release/"app"
         verify_payload(app,meta["payload"])
         values=effective_env(read_env(prefix/"config/xunjia.env"),prefix,app)
-        missing=validate_config(values)
+        missing=validate_config({**values, "XUNJIA_PREFIX": str(prefix)})
         add("installed_files",True,"RELEASE_FILES_VERIFIED",build_id=meta["build_id"],release_id=meta["release_id"])
         add("configuration",not missing,"CONFIG_INCOMPLETE" if missing else "CONFIG_VALID",missing=missing)
         boot=None
@@ -48,13 +49,14 @@ def assess(prefix,*,probe_dify=False,reader=health_read):
                 add(name,ok,code,http_status=status,reasons=reasons)
             except DeployError as exc:add(name,False,exc.code)
         if probe_dify:
-            if not all(values.get(k) for k in ("XUNJIA_DIFY_URL","XUNJIA_DIFY_ANALYSIS_APP_KEY","XUNJIA_DIFY_REPLY_APP_KEY")):
+            stages=managed_dify_stages(values,prefix/'config')
+            if not all(v['base_url'] and v['app_key'] for v in stages.values()):
                 add("dify_probe",False,"DIFY_V22_CHATFLOWS_NOT_CONFIGURED")
             else:
                 sys.path.insert(0,str(app))
                 from scripts.measure_dify_v22 import run_case
                 from dify.negotiation_v22.cases import review_cases
-                cfg={"source":{"base_url":values["XUNJIA_DIFY_URL"]},"apps":{stage:{"key":values["XUNJIA_DIFY_"+stage.upper()+"_APP_KEY"]} for stage in ("analysis","reply")}}
+                cfg={"apps":{stage:{"base_url":v["base_url"],"key":v["app_key"]} for stage,v in stages.items()}}
                 for case in review_cases():
                     case["policy_revision"]="latest_quote_confirmation_v1"
                     record=run_case(case,cfg,int(values.get("XUNJIA_DIFY_TIMEOUT_SECONDS","90")),stage_budget_seconds=float(values.get("XUNJIA_DIFY_STAGE_BUDGET_SECONDS","150")))

@@ -65,52 +65,53 @@ def parse_push_trade(pb: bytes) -> dict | None:
     return _trade_item(_R(pb))
 
 
-def _quote_row(r: "_R") -> dict:
-    def quote_yield(kind, raw, converted):
-        if r.i(kind) not in (1, 3):
-            return None
-        value = r.d(converted)
-        if value is not None:
-            return value
-        return r.d(raw) if r.i(kind) == 3 else None
+def parse_group_payload(kind: int, payload: bytes) -> dict | None:
+    if kind == 1:
+        return parse_push_quote(payload)
+    if kind == 5:
+        return parse_push_trade(payload)
+    return None
 
-    if True:
+
+def _quote_row(r: "_R") -> dict:
+    def side_fields(side, kind_tag):
+        # 买卖两侧字段结构相同，以各自报价方式字段为基准读取。
+        kind = r.i(kind_tag)
+        value = r.d(kind_tag + 1) if kind in (1, 3) else None
+        if value is None and kind == 3:
+            value = r.d(kind_tag - 2)
         return {
-            "quote_key": r.s(2),                  # "<经纪商id>_<bondUniCode>"
-            "quote_uuid": r.s(3),
-            "bond_uni_code": r.i(4),
-            "broker_id": r.i(5),
-            "tenor": r.s(7),                      # 剩余期限,如 5.59Y / 57D
-            "remain_days": r.i(8),
-            "maturity_date": _ms(r.i(9)),
-            "coupon_rate": r.d(11),               # ? 票面利率
-            "issue_amount": r.d(12),              # ? 发行规模(亿)
-            # 16/30 = 报价方式(DM 枚举 Yield=3 / NetPrice=1 / 0=无价);14/28 = 原始报价值,
-            # 17/31 = DM 换算后的收益率 —— 净价报价时 14 是净价(如 99.85),必须取 17/31 才能与收益率比较
-            "bid_quote_type": r.i(16),
-            "bid_yield": quote_yield(16, 14, 17),
-            "bid_str": r.s(15),                   # 带 * = 请示盘
-            "bid_net_price": r.d(14) if r.i(16) == 1 else r.d(18),
-            "bid_pending": r.i(19),               # 1=请示(*)
-            "bid_vol_str": r.s(24),               # 买量原文,如 5000(明天+0 整量)+3000
-            "bid_vol": r.d(23),
-            "ofr_quote_type": r.i(30),
-            "ofr_yield": quote_yield(30, 28, 31),
-            "ofr_str": r.s(29),
-            "ofr_net_price": r.d(28) if r.i(30) == 1 else r.d(32),
-            "ofr_pending": r.i(33),
-            "ofr_vol_str": r.s(38),
-            "ofr_vol": r.d(37),
-            "cnbd_yield_ex": r.d(42),             # 中债估值 行权(?)
-            "cnbd_yield_mat": r.d(43),            # 中债估值 到期(?)
-            "cnbd_net_price": r.d(45),
-            "cnbd_duration": r.d(46),
-            "csi_yield_ex": r.d(50),              # ? 中证估值
-            "csi_yield_mat": r.d(51),
-            "update_time": _ms(r.i(56)),
-            "seq_ns": r.i(59),                    # 纳秒级版本戳,行变化即变
-            "raw": dump(r.b),
+            f"{side}_quote_type": kind, f"{side}_yield": value,
+            f"{side}_str": r.s(kind_tag - 1),  # 带 * = 请示盘
+            f"{side}_net_price": r.d(kind_tag - 2 if kind == 1 else kind_tag + 2),
+            f"{side}_pending": r.i(kind_tag + 3),  # 1=请示(*)
+            f"{side}_vol_str": r.s(kind_tag + 8),  # 买量原文,如 5000(明天+0 整量)+3000
+            f"{side}_vol": r.d(kind_tag + 7),
         }
+
+    return {
+        "quote_key": r.s(2),                  # "<经纪商id>_<bondUniCode>"
+        "quote_uuid": r.s(3),
+        "bond_uni_code": r.i(4),
+        "broker_id": r.i(5),
+        "tenor": r.s(7),                      # 剩余期限,如 5.59Y / 57D
+        "remain_days": r.i(8),
+        "maturity_date": _ms(r.i(9)),
+        "coupon_rate": r.d(11),               # ? 票面利率
+        "issue_amount": r.d(12),              # ? 发行规模(亿)
+        # 16/30 = 报价方式(DM 枚举 Yield=3 / NetPrice=1 / 0=无价);14/28 = 原始报价值,
+        # 17/31 = DM 换算后的收益率 —— 净价报价时 14 是净价(如 99.85),必须取 17/31 才能与收益率比较
+        **side_fields("bid", 16), **side_fields("ofr", 30),
+        "cnbd_yield_ex": r.d(42),             # 中债估值 行权(?)
+        "cnbd_yield_mat": r.d(43),            # 中债估值 到期(?)
+        "cnbd_net_price": r.d(45),
+        "cnbd_duration": r.d(46),
+        "csi_yield_ex": r.d(50),              # ? 中证估值
+        "csi_yield_mat": r.d(51),
+        "update_time": _ms(r.i(56)),
+        "seq_ns": r.i(59),                    # 纳秒级版本戳,行变化即变
+        "raw": dump(r.b),
+    }
 
 
 def parse_trades(pb: bytes) -> list[dict]:
@@ -125,30 +126,30 @@ def _trade_item(item: "_R") -> dict | None:
     if not ts:
         return None
     t = ts[0]
+    # 成交记录可以单独到达，缺少当日统计时仍返回成交并将统计字段保留为空。
     st = item.msgs(2)
     s = st[0] if st else None
-    if True:
-        return {
-            "trade_key": t.s(1),                  # "<经纪商id>_<成交id>_<bondUniCode>"
-            "broker_id": t.i(2),
-            "trade_uuid": t.s(3),
-            "seq_ns": t.i(4),
-            "bond_uni_code": t.i(5),
-            "tenor": t.s(7),
-            "remain_days": t.i(8),
-            "maturity_date": _ms(t.i(9)),
-            "deal_flag10": t.i(10),               # ? 0/1
-            "trade_yield": t.d(11),
-            "trade_net_price": t.d(17),
-            "chg_bp": t.d(18),                    # ? 较前笔变动 bp
-            "trade_time": _ms(t.i(19)),
-            "cnbd_yield": t.d(21),                # ? 中债估值
-            "vs_cnbd_bp": t.d(22),                # ? 偏离估值 bp
-            "deal_type": t.i(28),                 # ? TKN/GVN/TRD 编码
-            "settle_text": t.s(38),               # 清算速度原文,如 +1 / 明天+0
-            "day_last": s.d(4) if s else None,    # 该券当日统计(?):最新/最高/最低/笔数
-            "day_high": s.d(5) if s else None,
-            "day_low": s.d(6) if s else None,
-            "day_count": s.i(7) if s else None,
-            "raw": dump(item.b),
-        }
+    return {
+        "trade_key": t.s(1),                  # "<经纪商id>_<成交id>_<bondUniCode>"
+        "broker_id": t.i(2),
+        "trade_uuid": t.s(3),
+        "seq_ns": t.i(4),
+        "bond_uni_code": t.i(5),
+        "tenor": t.s(7),
+        "remain_days": t.i(8),
+        "maturity_date": _ms(t.i(9)),
+        "deal_flag10": t.i(10),               # ? 0/1
+        "trade_yield": t.d(11),
+        "trade_net_price": t.d(17),
+        "chg_bp": t.d(18),                    # ? 较前笔变动 bp
+        "trade_time": _ms(t.i(19)),
+        "cnbd_yield": t.d(21),                # ? 中债估值
+        "vs_cnbd_bp": t.d(22),                # ? 偏离估值 bp
+        "deal_type": t.i(28),                 # ? TKN/GVN/TRD 编码
+        "settle_text": t.s(38),               # 清算速度原文,如 +1 / 明天+0
+        "day_last": s.d(4) if s else None,    # 该券当日统计(?):最新/最高/最低/笔数
+        "day_high": s.d(5) if s else None,
+        "day_low": s.d(6) if s else None,
+        "day_count": s.i(7) if s else None,
+        "raw": dump(item.b),
+    }

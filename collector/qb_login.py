@@ -7,12 +7,10 @@ from __future__ import annotations
 
 import re
 
+from collector.qb_ws import ORIGIN, UA
 from relay.site_egress import httpx_request
 
 SIGNIN = "https://web.innodealing.com/auth-service/signin"
-ORIGIN = "https://web.innodealing.com"
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36")
 
 
 class QuoteLoginError(ValueError):
@@ -21,9 +19,7 @@ class QuoteLoginError(ValueError):
 
 def cookie_header(jar) -> str:
     """Last value per cookie name, the same string authenticate() sends."""
-    values = {}
-    for item in jar:
-        values[item.name] = item.value
+    values = {item.name: item.value for item in jar}
     return "; ".join(f"{name}={value}" for name, value in values.items())
 
 
@@ -50,16 +46,15 @@ def _request(client, method, url, headers, **kwargs):
     return response
 
 
+def _location(headers):
+    return str(headers.get("location") or "") if hasattr(headers, "get") else ""
+
+
 def _error_text(response) -> str:
-    location = ""
-    headers = getattr(response, "headers", None) or {}
-    if hasattr(headers, "get"):
-        location = str(headers.get("location") or "")
+    location = _location(getattr(response, "headers", None) or {})
     text = getattr(response, "text", "") or ""
     match = re.search(r'id="errorTip"[^>]*>([^<]*)', text)
-    if match and match.group(1).strip() == '账号或密码错误':
-        return '账号或密码错误'
-    if "error" in location:
+    if (match and match.group(1).strip() == '账号或密码错误') or "error" in location:
         return "账号或密码错误"
     return "登录未获得会话，请检查用户名和密码"
 
@@ -88,9 +83,7 @@ def signin(username: str, password: str, *, client_factory=None) -> dict:
         for item in client.cookies.jar:
             if item.name == "sid":
                 sid = item.value
-        location = ""
-        if hasattr(response.headers, "get"):
-            location = str(response.headers.get("location") or "")
+        location = _location(response.headers)
         landed = response.status_code in (301, 302, 303, 307, 308) and "/dashboard" in location
         if not (landed and sid):
             raise QuoteLoginError(_error_text(response))

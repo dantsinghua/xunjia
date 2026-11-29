@@ -106,7 +106,10 @@ def producer(tmp_path, monkeypatch, directory):
     # Import only the current producer and its local host class; never AgentApp,
     # native adapters, credentials, ADB, network clients, or a real account store.
     root = Path('/mnt/c/Users/anlin/Desktop/work/src/qtrade_agent/ossbox')
-    package = types.ModuleType('_independent_org_failure_producer')
+    parent = types.ModuleType('_independent_org_failure_producer')
+    parent.__path__ = [str(root.parent)]
+    monkeypatch.setitem(sys.modules, parent.__name__, parent)
+    package = types.ModuleType(parent.__name__ + '.ossbox')
     package.__path__ = [str(root)]
     monkeypatch.setitem(sys.modules, package.__name__, package)
     name = package.__name__ + '.institution'

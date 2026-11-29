@@ -77,19 +77,16 @@ def apply_patch(previous: Quote, changes: Mapping[str, Any], *,
             raise InvalidFact("Invalid source message reference")
         refs[key] = list(dict.fromkeys(values))
     old = previous.dump()
-    updated = previous.dump()
-    updated.update(changes)
+    updated = {**old, **changes}
     if "price" in changes and changes["price"] is not None:
         updated["price"] = Price.load(changes["price"]).dump()
     if "volume_wan" in changes and changes["volume_wan"] is not None:
         updated["volume_wan"] = format(number(changes["volume_wan"], "volume"), "f")
-    economics_changed = any(key in changes and updated[key] != old[key]
-                            for key in ("price", "volume_wan", "assertion"))
-    confirmation_changed = ("confirmed_day" in changes and
-                            updated["confirmed_day"] != old["confirmed_day"])
+    facts_changed = any(key in changes and updated[key] != old[key]
+                        for key in ("price", "volume_wan", "assertion", "confirmed_day"))
     reactivated = ("validity" in changes and updated["validity"] == "ACTIVE"
                    and old["validity"] != "ACTIVE")
-    if (economics_changed or confirmation_changed or reactivated) and "finality" not in changes:
+    if (facts_changed or reactivated) and "finality" not in changes:
         updated["finality"] = "UNKNOWN"
         updated["evidence"].pop("finality", None)
     updated["revision"] = previous.revision + 1

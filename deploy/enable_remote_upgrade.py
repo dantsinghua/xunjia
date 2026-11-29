@@ -24,17 +24,13 @@ def current_bundle(prefix, current):
                 matches.append(path)
         except (ValueError, OSError, TypeError, AttributeError):
             continue
-    base = None
     for path in sorted(matches):
         try:
             if verify_bundle(path)['build_id'] == current:
-                base = path
-                break
+                return path
         except (ValueError, OSError, RuntimeError):
             continue
-    if base is None:
-        raise ValueError('CURRENT_INTACT_BUNDLE_REQUIRED')
-    return base
+    raise ValueError('CURRENT_INTACT_BUNDLE_REQUIRED')
 
 
 def enable(prefix, channel_file):

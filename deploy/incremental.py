@@ -28,6 +28,21 @@ class IncrementalError(ValueError):
     pass
 
 
+# Kept inside the executable capsule: existing installations need no new import.
+RELEASE_CONFIG = frozenset({
+    'config/xunjia.env.example', 'config/README.md', 'config/institution-connection.example.json',
+    'config/institution-auth.example.yaml', 'config/bond-dictionary.mysql.example.json',
+    'config/bond-dictionary.file.example.json', 'config/qt-connection.example.json',
+    'config/qt-journal.example.json', 'config/aggregation-measurement.json',
+    'config/aggregation-profile.measured.json',
+})
+
+def verify_release_files(names):
+    for name in names:
+        relative(name)
+        if name.startswith('config/') and name not in RELEASE_CONFIG:
+            raise IncrementalError('SITE_CONFIG_IN_RELEASE')
+
 def config_changes(before, after):
     """Public difference metadata only: never values, digests or link targets."""
     entries=[];changed=[name for name in sorted(set(before)|set(after)) if before.get(name)!=after.get(name)]
@@ -154,6 +169,7 @@ def verify_tree(root, expected_build, expected_manifest):
 def checked_capsule():
     if not isinstance(CAPSULE, dict) or CAPSULE.get('schema') != 1:
         raise IncrementalError('BUILT_CAPSULE_REQUIRED')
+    verify_release_files(CAPSULE['files'])
     for name, sha in CAPSULE['files'].items():
         relative(name)
         if name == 'config/xunjia.env' or not re.fullmatch('[0-9a-f]{64}', sha):

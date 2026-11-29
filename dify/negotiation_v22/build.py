@@ -1,7 +1,54 @@
 """Render one common A/B contract using nodes supported by Dify 0.15.3 and 1.17.1."""
 from pathlib import Path
+import ast
 import inspect
 from dify.negotiation_v22 import prompts, node_code
+
+
+SERVER_SOURCES = ('text_roles.py', 'slots.py', 'reply_render.py', 'model_feedback.py')
+NODE_SOURCES = ('slot_wire.py', 'analysis_references.py', 'context_projection.py',
+                'result_validation.py', 'output_repair.py', 'node_code.py')
+
+
+def contract_sources(root):
+    """按独立节点的装载顺序枚举源码，支持仓库和离线包两种布局。"""
+    runtime = root / 'server/negotiation'
+    if not runtime.is_dir():
+        runtime = root / 'app/server/negotiation'  # Uninstalled offline bundle layout.
+    directory = root / 'dify/negotiation_v22'
+    return [*(runtime / name for name in SERVER_SOURCES), *(directory / name for name in NODE_SOURCES)]
+
+
+def _inline(path, available, imports, *, fragment=False):
+    """内联已经装载的项目依赖。新常量、装饰器和首次出现的标准库导入随源码保留。"""
+    source = path.read_text(encoding='utf8')
+    lines = source.splitlines(keepends=True)
+    statements = ast.parse(source).body
+    namespaces = ('server.negotiation.', 'dify.negotiation_v22.')
+    for i, node in enumerate(statements):
+        binding = ''
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            package = (node.module or '') if isinstance(node, ast.ImportFrom) else ''
+            if isinstance(node, ast.Import) and any(n.name.startswith(namespaces) for n in node.names):
+                raise ValueError(f'{path.name}: use from-imports for embedded project modules')
+            local = isinstance(node, ast.ImportFrom) and (node.level or package.startswith(namespaces))
+            if local:
+                if package.split('.')[-1] not in available:
+                    raise ValueError(f'{path.name}: dependency {package} must be inlined first')
+                if any(n.name == '*' for n in node.names):
+                    raise ValueError(f'{path.name}: explicit imports are required for embedding')
+                binding = ''.join(f'{n.asname} = {n.name}\n' for n in node.names if n.asname)
+            signature = ast.dump(node)
+            omit = local or (fragment and signature in imports)
+            imports.add(signature)
+        else:
+            omit = (fragment and i == 0 and isinstance(node, ast.Expr)
+                    and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str))
+        if omit:
+            lines[node.lineno - 1:node.end_lineno] = [binding] + [''] * (node.end_lineno - node.lineno)
+    available.add(path.stem)
+    output = ''.join(lines)
+    return output.lstrip('\n') if fragment else output
 
 
 def build(stage, *, version, provider, model):
@@ -10,25 +57,18 @@ def build(stage, *, version, provider, model):
     if not provider or not model:
         raise ValueError('Choose an existing configured model/provider')
     root = Path(__file__).resolve().parents[2]
-    runtime = root/'server/negotiation'
-    if not runtime.is_dir():
-        runtime = root/'app/server/negotiation'  # Uninstalled offline bundle layout.
-    shared = (runtime/'text_roles.py').read_text(encoding='utf8')+'\n'
-    shared += (runtime/'slots.py').read_text(encoding='utf8').replace('from .text_roles import non_trading_spans, numeric_spelling, valuation_offset_spans\n','')+'\n'
-    shared += (runtime/'reply_render.py').read_text(encoding='utf8').replace('from .slots import collect_candidates\n','').replace('from .text_roles import public_language_error, numeric_spelling\n','')+'\n'
-    wire = Path(__file__).with_name('slot_wire.py').read_text(encoding='utf8').replace('from server.negotiation.slots import collect_candidates\n','').replace('from server.negotiation.text_roles import settlement_literal\n','')
-    source = shared+wire+'\n'+Path(__file__).with_name('node_code.py').read_text(encoding='utf8').replace(
-        'from server.negotiation.slots import collect_candidates, literal_member_hints, window_reference_gaps\n','').replace(
-        'from dify.negotiation_v22.slot_wire import decode_slot_observation\n','').replace(
-        'from server.negotiation.reply_render import public_information, render_reply_plan, reply_requirements, requested_volume_signature\n','')
+    paths = contract_sources(root)
+    available, imports = set(), set()
+    shared = ''.join(_inline(path, available, imports) + '\n' for path in paths[:len(SERVER_SOURCES)])
+    wire, references, *fragments = paths[len(SERVER_SOURCES):]
+    source = shared + _inline(wire, available, imports) + '\n' + _inline(references, available, imports)
+    source += ''.join('\n\n' + _inline(path, available, imports, fragment=True) for path in fragments)
     source += '\n\ndef main(text: str, context_json: str) -> dict:\n'
     source += f"    result = decode_model_output(parse_object(text), parse_object(context_json), {stage!r})\n"
     source += "    return {'result': json.dumps(result, ensure_ascii=False, separators=(',', ':'))}\n"
-    projection = shared+'\nimport json\n'+inspect.getsource(node_code.analysis_reference_maps)
-    projection += '\n'+inspect.getsource(node_code.analysis_reference_metadata)
-    projection += '\n'+inspect.getsource(node_code.compact_context)
-    projection += '\n'+inspect.getsource(node_code.validate_output_contract_feedback)
-    projection += '\n'+inspect.getsource(node_code.validate_analysis_association_feedback)
+    projection_functions = (node_code.analysis_reference_maps, node_code.analysis_reference_metadata,
+                            node_code.compact_context)
+    projection = shared + '\nimport json\n' + '\n'.join(inspect.getsource(fn) for fn in projection_functions)
     projection += '\n_SYSTEMS = '+repr({stage: prompts._SYSTEMS[stage]})+'\n'
     projection += '\n'+inspect.getsource(prompts.select_system_prompt)
     projection += '\n\ndef main(context_json: str) -> dict:\n'

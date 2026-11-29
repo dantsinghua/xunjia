@@ -11,9 +11,9 @@
  *
  * 主线程、专用及共享Worker使用相同已认证连接与批量分发协议。
  */
-import { QuoteCore } from './quoteCore'
+import { openQuoteTransport, type Transport } from './quoteTransport'
 import type {
-  BondStatic, QuoteDelta, MainToWorkerMsg, WorkerToMainMsg, WorkerStat, QuoteStats, QuoteTransport,
+  BondStatic, ConnectionIdentifiers, QuoteDelta, MainToWorkerMsg, WorkerToMainMsg, WorkerStat, QuoteStats, QuoteTransport,
 } from './quoteTypes'
 
 export type { BondStatic, QuoteDelta, QuoteStats, QuoteTransport } from './quoteTypes'
@@ -63,12 +63,6 @@ const DEFAULT_ORDER: QuoteTransport[] = ['shared-worker', 'worker', 'main-thread
 
 /* ============================ 传输层抽象 ============================ */
 
-interface Transport {
-  kind: QuoteTransport
-  post(m: MainToWorkerMsg): void
-  dispose(): void
-}
-
 interface Subscriber {
   groups: Set<string>
   onBatch: (b: Map<string, QuoteDelta[]>) => void
@@ -85,14 +79,9 @@ class QuoteClientImpl implements QuoteClient {
   private readonly pullMs: number
   private readonly bootTimeoutMs: number
   private readonly order: QuoteTransport[]
-  private readonly wsUrl?: string
-  private readonly staticBase?: string
-  private readonly authToken: string
-  private readonly userScope: string
-  private readonly clientId = makeClientId()
+  private readonly identifiers: ConnectionIdentifiers
 
   private transport: Transport | null = null
-  private transportReady = false
   private booting = false
   private disposed = false
 
@@ -117,13 +106,11 @@ class QuoteClientImpl implements QuoteClient {
   private lastWarnAt: Record<string, number> = {}
 
   constructor(opts: QuoteClientOptions) {
-    this.authToken = opts.authToken || ''
-    this.userScope = opts.userScope || ''
+    const clientId = makeClientId(), authToken = opts.authToken || '', userScope = opts.userScope || ''
     this.pullMs = opts.pullIntervalMs ?? DEFAULT_PULL_MS
     this.bootTimeoutMs = opts.bootTimeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS
     this.order = opts.transports?.length ? [...opts.transports] : DEFAULT_ORDER
-    this.wsUrl = opts.wsUrl
-    this.staticBase = opts.staticBase
+    this.identifiers = { clientId, authToken, userScope, wsUrl: opts.wsUrl, staticBase: opts.staticBase }
     document.addEventListener('visibilitychange', this.onVisibility)
     window.addEventListener('pagehide', this.onPageHide)
     void this.boot(0)
@@ -135,26 +122,27 @@ class QuoteClientImpl implements QuoteClient {
     if (this.disposed) return () => {}
     const sub: Subscriber = { groups: new Set(groups), onBatch }
     this.subs.add(sub)
-    const fresh: string[] = []
-    for (const g of sub.groups) {
-      const n = (this.groupRefs.get(g) ?? 0) + 1
-      this.groupRefs.set(g, n)
-      if (n === 1) fresh.push(g)
-    }
+    const fresh = this.changeGroupRefs(sub.groups, 1)
     // 只发差集:worker 那边按端口去重,但少发一条是一条
-    if (fresh.length && this.transportReady) this.post({ type: 'JOIN_GROUP', groups: fresh })
+    if (fresh.length) this.post({ type: 'JOIN_GROUP', groups: fresh })
     this.schedule()
-    let done = false
-    return () => { if (!done) { done = true; this.unsubscribe(sub) } }
+    return () => this.unsubscribe(sub)
+  }
+
+  private changeGroupRefs(groups: Set<string>, change: 1 | -1): string[] {
+    const changed = []
+    for (const group of groups) {
+      const count = (this.groupRefs.get(group) ?? 0) + change
+      if (count > 0) this.groupRefs.set(group, count)
+      else this.groupRefs.delete(group)
+      if ((change === 1 && count === 1) || count <= 0) changed.push(group)
+    }
+    return changed
   }
 
   private unsubscribe(sub: Subscriber) {
     if (!this.subs.delete(sub)) return
-    const gone: string[] = []
-    for (const g of sub.groups) {
-      const n = (this.groupRefs.get(g) ?? 1) - 1
-      if (n <= 0) { this.groupRefs.delete(g); gone.push(g) } else this.groupRefs.set(g, n)
-    }
+    const gone = this.changeGroupRefs(sub.groups, -1)
     if (this.subs.size === 0) {
       // 最后一个订阅者走了:强制 flush 一次再停循环。
       // flush 的意义不是把数据交给谁(已经没人要了),而是让 worker 把本端口的窗口和 dropped 计数结清回报,
@@ -162,7 +150,7 @@ class QuoteClientImpl implements QuoteClient {
       this.pullNow(true)
       this.stop()
     }
-    if (gone.length && this.transportReady) this.post({ type: 'LEAVE_GROUP', groups: gone })
+    if (gone.length) this.post({ type: 'LEAVE_GROUP', groups: gone })
   }
 
   getStatic(codes?: string[]): Promise<Map<string, BondStatic>> {
@@ -171,7 +159,7 @@ class QuoteClientImpl implements QuoteClient {
       const reqId = ++this.cacheSeq
       this.cacheReqs.set(reqId, { codes, resolve })
       // 传输层还没就绪就先记着,ready 时统一补发
-      if (this.transportReady) this.post({ type: 'CACHE_REQUEST', reqId, codes })
+      this.post({ type: 'CACHE_REQUEST', reqId, codes })
     })
   }
 
@@ -188,7 +176,6 @@ class QuoteClientImpl implements QuoteClient {
     this.releasePortRefs()
     this.transport?.dispose()
     this.transport = null
-    this.transportReady = false
     this.subs.clear()
     this.groupRefs.clear()
     for (const r of this.cacheReqs.values()) r.resolve(new Map())
@@ -198,7 +185,7 @@ class QuoteClientImpl implements QuoteClient {
   /* ---------------------------- pull 循环(契约 §4.3) ---------------------------- */
 
   private active(): boolean {
-    return !this.disposed && this.transportReady && this.subs.size > 0 && !document.hidden
+    return !this.disposed && !!this.transport && this.subs.size > 0 && !document.hidden
   }
 
   /**
@@ -222,7 +209,7 @@ class QuoteClientImpl implements QuoteClient {
 
   /** @param force 忽略 hidden 判断(退订 flush 用);inflight 门闩仍然生效 */
   private pullNow(force = false) {
-    if (!this.transportReady || this.disposed) return
+    if (!this.transport || this.disposed) return
     if (!force && document.hidden) return
     const now = Date.now()
     if (this.inflightAt != null) {
@@ -254,7 +241,7 @@ class QuoteClientImpl implements QuoteClient {
   }
 
   private releasePortRefs() {
-    if (!this.transportReady) return
+    if (!this.transport) return
     const groups = [...this.groupRefs.keys()]
     if (groups.length) this.post({ type: 'LEAVE_GROUP', groups })
     this.post({ type: 'CLOSE' })
@@ -352,10 +339,10 @@ class QuoteClientImpl implements QuoteClient {
       for (let i = from; i < this.order.length; i++) {
         const kind = this.order[i]
         try {
-          const t = await this.open(kind, i)
+          const t = await openQuoteTransport(kind, this.identifiers, this.bootTimeoutMs,
+            message => this.onMessage(message), error => this.onFatal(kind, i, error))
           if (this.disposed) { t.dispose(); return }
           this.transport = t
-          this.transportReady = true
           this.stat.transport = kind
           console.info(`[quote] 传输层: ${kind}`)
           this.afterReady()
@@ -385,125 +372,9 @@ class QuoteClientImpl implements QuoteClient {
     console.warn(`[quote] 传输层 ${kind} 运行中出错,降级: ${String(err)}`)
     this.transport.dispose()
     this.transport = null
-    this.transportReady = false
     this.stat.connected = false
     this.stop()
     void this.boot(index + 1)
-  }
-
-  private open(kind: QuoteTransport, index: number): Promise<Transport> {
-    switch (kind) {
-      case 'shared-worker': return this.openSharedWorker(index)
-      case 'worker': return this.openWorker(index)
-      case 'main-thread': return this.openMainThread()
-    }
-  }
-
-  /**
-   * 等第一条消息的通用握手。构造成功后发 INIT,worker 立即回 STAT。
-   * settle 之前 onerror / 超时 → reject;settle 之后 onerror → onFatal 降级。
-   */
-  private handshake(kind: QuoteTransport, index: number, attach: (onMsg: (m: WorkerToMainMsg) => void, onErr: (e: unknown) => void) => Transport): Promise<Transport> {
-    return new Promise<Transport>((resolve, reject) => {
-      let settled = false
-      let t: Transport | null = null
-      const timer = setTimeout(() => {
-        if (settled) return
-        settled = true
-        t?.dispose()
-        reject(new Error(`${this.bootTimeoutMs}ms 内未收到 worker 握手`))
-      }, this.bootTimeoutMs)
-      const onMsg = (m: WorkerToMainMsg) => {
-        if (!settled) {
-          settled = true
-          clearTimeout(timer)
-          resolve(t!)
-        }
-        this.onMessage(m)
-      }
-      const onErr = (e: unknown) => {
-        if (!settled) {
-          settled = true
-          clearTimeout(timer)
-          t?.dispose()
-          reject(e instanceof Error ? e : new Error(errorText(e)))
-        } else {
-          this.onFatal(kind, index, errorText(e))
-        }
-      }
-      try {
-        t = attach(onMsg, onErr)
-      } catch (e) {
-        settled = true
-        clearTimeout(timer)
-        reject(e)
-        return
-      }
-      t.post({ type: 'INIT_CONNECTIONS', identifiers: { clientId: this.clientId, authToken:this.authToken, userScope:this.userScope, wsUrl: this.wsUrl, staticBase: this.staticBase } })
-    })
-  }
-
-  /**
-   * 第 1 级:SharedWorker,跨标签共享一条 WS。
-   *
-   * Vite 6 的坑,必须写成这个字面量形状:
-   *   new SharedWorker(new URL('./quoteWorker.ts', import.meta.url), { type: 'module', ... })
-   * Vite 靠静态分析识别 `new (Shared)Worker(new URL(字面量, import.meta.url), {字面量对象})`,
-   * URL 提到变量里、或 options 不是对象字面量,worker 就不会被单独打包,运行时只会拿到一个普通资源地址。
-   *
-   * `type: 'module'` 在 dev 下是必需的(Vite dev 直接以 ESM 形式提供 worker 源码,里面有 import),
-   * 但 module 型 SharedWorker 的浏览器支持比 module 型 Worker 更窄(Firefox 直到 2024 年底才支持,
-   * Safari 16 才重新有 SharedWorker),不支持的浏览器要么构造即抛、要么静默 onerror ——
-   * 两种都被 handshake 兜住并降到下一级。生产构建时 Vite 默认把 worker 打成自包含的 iife 单文件,
-   * 以 module 方式加载一个没有 import 的脚本没有任何问题,所以 type:'module' 在生产也保留。
-   */
-  private openSharedWorker(index: number): Promise<Transport> {
-    if (typeof SharedWorker !== 'function') return Promise.reject(new Error('浏览器没有 SharedWorker'))
-    return this.handshake('shared-worker', index, (onMsg, onErr) => {
-      const w = new SharedWorker(new URL('./quoteWorker.ts', import.meta.url), { type: 'module', name: `xunjia-quote:${this.userScope}` })
-      w.onerror = (e) => onErr(e)
-      w.port.onmessage = (ev: MessageEvent<WorkerToMainMsg>) => onMsg(ev.data)
-      w.port.start()
-      return {
-        kind: 'shared-worker',
-        post: (m) => w.port.postMessage(m),
-        // 只能关自己这一端的端口;SharedWorker 本体由浏览器在最后一个端口消失后回收,别的标签还在用
-        dispose: () => { w.port.onmessage = null; w.onerror = null; w.port.close() },
-      }
-    })
-  }
-
-  /** 第 2 级:专用 Worker,每标签一条 WS,但收包/解析/累积仍不占主线程 */
-  private openWorker(index: number): Promise<Transport> {
-    if (typeof Worker !== 'function') return Promise.reject(new Error('浏览器没有 Worker'))
-    return this.handshake('worker', index, (onMsg, onErr) => {
-      const w = new Worker(new URL('./quoteWorker.ts', import.meta.url), { type: 'module', name: `xunjia-quote:${this.userScope}` })
-      w.onerror = (e) => onErr(e)
-      w.onmessage = (ev: MessageEvent<WorkerToMainMsg>) => onMsg(ev.data)
-      return {
-        kind: 'worker',
-        post: (m) => w.postMessage(m),
-        dispose: () => { w.onmessage = null; w.onerror = null; w.terminate() },
-      }
-    })
-  }
-
-  /**
-   * 第 3 级:主线程直连 WS。
-   * 和 quoteStream 的本质区别:WS 消息不再直达业务回调,而是进同一个 QuoteCore 的累积窗口,
-   * 主线程仍按 500ms pull —— 渲染频率上限、去重、背压、隐藏暂停全都保留,只是解析 JSON 这点开销回到了主线程。
-   * "端口"是进程内的假端口:postMessage 用 queueMicrotask 异步派发,模拟真 worker 的消息语义(不会在调用栈内重入)。
-   */
-  private openMainThread(): Promise<Transport> {
-    return this.handshake('main-thread', this.order.length, (onMsg) => {
-      const core = new QuoteCore()
-      const handle = core.connectPort({ postMessage: (m) => queueMicrotask(() => onMsg(m)) })
-      return {
-        kind: 'main-thread',
-        post: (m) => queueMicrotask(() => handle.onMessage(m)),
-        dispose: () => { handle.close(); core.dispose() },
-      }
-    })
   }
 
   private post(m: MainToWorkerMsg) {
@@ -523,15 +394,4 @@ function makeClientId(): string {
   const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto
   if (c?.randomUUID) return c.randomUUID()
   return `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-}
-
-function errorText(e: unknown): string {
-  if (e instanceof Error) return e.message
-  if (e && typeof e === 'object') {
-    const ev = e as { message?: unknown; filename?: unknown; lineno?: unknown }
-    if (typeof ev.message === 'string' && ev.message) return `${ev.message}${ev.filename ? ` @ ${String(ev.filename)}:${String(ev.lineno)}` : ''}`
-    // SharedWorker 加载失败时 ErrorEvent 往往是空的(浏览器出于安全不给细节)
-    return '(worker error,浏览器未给出细节)'
-  }
-  return String(e)
 }

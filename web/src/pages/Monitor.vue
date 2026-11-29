@@ -1,5 +1,10 @@
 <script setup lang="ts">
+import ModalShell from '../components/ModalShell.vue'
+import ModalClose from '../components/ModalClose.vue'
+import MonitorMessage from '../components/MonitorMessage.vue'
+import MonitorCounterpartyCard from '../components/MonitorCounterpartyCard.vue'
 import { newRequestId } from '../lib/requestId'
+import { authUserId } from '../lib/http'
 /** 屏2 · 机器人监控:开关+统计条 / 左对手×券卡片(同对手多券标「同一线程⚠」) /
  *  中聊天流(bot·对方·人工·系统气泡,券锚高亮,意图标签,点消息看链路追踪) /
  *  同页人工发送框 / 右侧在聊债券(三步进度+价格+操作) / 询价明细·导出弹窗。
@@ -8,8 +13,8 @@ import { computed, nextTick, onMounted, onScopeDispose, reactive, ref, watch } f
 import { App } from 'ant-design-vue'
 import { useRoute } from 'vue-router'
 import { api } from '../api'
-import { STATUS_COLOR } from '../theme'
-import type { BondRow, ChatMsg, Counterparty, DetailRow, NegotiationQuote, CpBond } from '../lib/types'
+import { statusColors as st } from '../theme'
+import type { ChatMsg, Counterparty, DetailRow, NegotiationQuote, CpBond } from '../lib/types'
 import BondModal from '../components/BondModal.vue'
 import TraceModal from '../components/TraceModal.vue'
 import ImLinkBar from '../components/ImLinkBar.vue'
@@ -27,14 +32,15 @@ const serverBotStatus = ref('未知')
 const botStarting = ref(false)
 const stats = ref<{ k: string; v: string; d: string }[]>([])
 const cps = ref<Counterparty[]>([])
-const bonds = ref<BondRow[]>([])
 const selCpId = ref('gl')
 const activeBond = ref('')
 const messageBondFocus = ref('')
 const tradingDay = ref(monitorTradeDay())
 const openBonds = reactive<Record<string, boolean>>({})
-const chatInput = ref('')
-const sendBusy = ref(false)
+function expandBond(code?: string) {
+  for (const current of Object.keys(openBonds)) delete openBonds[current]
+  if (code !== undefined) openBonds[code] = true
+}
 const sendPhase = ref<'' | 'submitted' | 'unknown' | 'delivered' | 'failed'>('')
 const sendFail = ref('')
 const traceMsg = ref<(ChatMsg & { idx: number; cp: string }) | null>(null)
@@ -42,7 +48,9 @@ const detailOpen = ref(false)
 const exportOpen = ref(false)
 useBodyScrollLock(() => detailOpen.value || exportOpen.value)
 const detailRows = ref<DetailRow[]>([])
-const modalBond = ref<BondRow | null>(null)
+const detailPeer = ref<Pick<Counterparty, 'id' | 'name' | 'org'> | null>(null)
+let detailRequest = 0
+const modalBond = ref<string | null>(null)
 function localDate(d:Date){return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`}
 const expFrom = ref(localDate(new Date(Date.now()-6*86400000)))
 const expTo = ref(localDate(new Date()))
@@ -52,9 +60,6 @@ const expQuick = ref<number | string | null>(7)
 onMounted(async () => {
   void connectUpdates()
   await reloadDesk()
-  if (disposed) return
-  const b = await api.bonds()
-  if (b.ok) bonds.value = b.data
   if (disposed) return
   deskTimer = setInterval(() => void reloadDesk(), 3000)
   rawTimer = setInterval(() => void loadChat(), 1000)
@@ -70,8 +75,7 @@ function syncActiveBond() {
   if (currentBonds.value.some(bond => bond.code === activeBond.value)) return
   const requested = route.query.bond as string | undefined
   activeBond.value = currentBonds.value.find(bond => bond.code === requested)?.code || currentBonds.value[0]?.code || ''
-  Object.keys(openBonds).forEach(key => delete openBonds[key])
-  if (activeBond.value) openBonds[activeBond.value] = true
+  expandBond(activeBond.value || undefined)
 }
 watch(currentBonds, syncActiveBond, { flush: 'sync' })
 const botStatus = computed(() => botStarting.value ? '启动中' : serverBotStatus.value)
@@ -90,15 +94,12 @@ async function toggleBot() {
   } finally { botStarting.value = false }
 }
 
-function st(status: string) { return STATUS_COLOR[status] || STATUS_COLOR['待询价'] }
-
 /* ---- 左:对手卡 ---- */
 function selectCp(cp: Counterparty) {
   selCpId.value = cp.id
   messageBondFocus.value = ''
   activeBond.value = visibleBonds(cp)[0]?.code ?? ''
-  Object.keys(openBonds).forEach(k => delete openBonds[k])
-  if (activeBond.value) openBonds[activeBond.value] = true
+  expandBond(activeBond.value || undefined)
 }
 
 /* ---- 中:聊天流 ---- */
@@ -165,14 +166,11 @@ const chatMsgs = computed(() => {
 
   const cp = selCp.value
   if (!cp) return []
-  const raw = rawChatCache[cp.id] || []
-  const list = raw
-  return list.map((m, idx) => {
-    const contexts = Array.isArray((m as any).contexts) ? (m as any).contexts : []
-    const hasBond = contexts.length > 0 || !!m.bond
-    const focus = messageBondFocus.value || activeBond.value
-    const hit = contexts.some((c: { code?: string }) => c.code === focus) || m.bond === focus
-    const dim = !!focus && (!hasBond || !hit)
+  const focus = messageBondFocus.value || activeBond.value
+  return (rawChatCache[cp.id] || []).map((m, idx) => {
+    const contexts = Array.isArray(m.contexts) ? m.contexts : []
+    const hit = contexts.some(c => c.code === focus) || m.bond === focus
+    const dim = !!focus && !hit
     const isBot = m.role === 'bot'
     const isHuman = m.role === 'human'
     return {
@@ -232,7 +230,26 @@ async function connectUpdates(){
     }
   }
 }
-const accountScope = () => `${imBoundAccount.value?.id || ''}:${imBoundAccount.value?.account_uid||''}:${imBoundAccount.value?.workbench_id||''}:${imBoundAccount.value?.version||0}:${imBoundAccount.value?.context_id||''}`
+function accountScope() {
+  const binding = imBoundAccount.value
+  return JSON.stringify([authUserId(), binding?.account_uid, binding?.workbench_id, binding?.version, binding?.context_id])
+}
+interface PeerDraft { text: string; revision: number; busy: boolean; attempt: { fingerprint: string; id: string } | null }
+// 草稿和幂等请求归属当前账号的对手；切换卡片只切换编辑对象。
+const drafts = reactive(new Map<string, PeerDraft>())
+const currentDraft = computed(() => drafts.get(selCp.value?.id || ''))
+const chatInput = computed({
+  get: () => currentDraft.value?.text || '',
+  set(text: string) {
+    const cp = selCp.value?.id
+    if (!cp) return
+    const draft = currentDraft.value
+    if (draft) { draft.text = text; draft.revision++ }
+    else if (text) drafts.set(cp, { text, revision: 1, busy: false, attempt: null })
+  },
+})
+const sendBusy = computed(() => !!currentDraft.value?.busy)
+watch(accountScope, () => drafts.clear(), {flush: 'sync'})
 const chatPageCursor=reactive<Record<string,string>>({})
 const chatNextCursor=reactive<Record<string,string>>({})
 async function olderChat(){const cp=selCp.value?.id;if(cp&&chatNextCursor[cp]){chatPageCursor[cp]=chatNextCursor[cp];await loadChat()}}
@@ -279,11 +296,15 @@ async function reloadDesk() {
     if (disposed || generation !== deskGeneration || account !== accountScope()) return
     if (s.ok && (s.revision==null||s.revision>=summaryRevision)) { stats.value = s.data.stats; serverBotStatus.value = s.data.botStatus; botOn.value = s.data.botEnabled ?? s.data.botStatus === '正常';summaryRevision=s.revision??summaryRevision }
     if (c.ok && (c.revision==null||c.revision>=counterpartiesRevision)) {
+      if (detailOpen.value && !c.data.some(cp => cp.id === detailPeer.value?.id)) message.info('当前对手已变化，已关闭询价明细')
       cps.value = c.data
       counterpartiesRevision=c.revision??counterpartiesRevision
-      for (const [memberId, allowed] of pendingBondControls) {
-        const current = c.data.flatMap(cp => cp.bonds).find(b => b.sessionId === memberId)
-        if (current?.memberSendAllowed === allowed) pendingBondControls.delete(memberId)
+      if (pendingBondControls.size) {
+        const first = new Map<string, boolean | undefined>()
+        for (const cp of c.data) for (const b of cp.bonds)
+          if (b.sessionId && !first.has(b.sessionId)) first.set(b.sessionId, b.memberSendAllowed)
+        for (const [id, allowed] of pendingBondControls)
+          if (first.get(id) === allowed) pendingBondControls.delete(id)
       }
       if (!cps.value.some(x => x.id === selCpId.value)) {
         const requested=route.query.cp as string|undefined
@@ -297,16 +318,22 @@ async function reloadDesk() {
   } catch (e) { imFeedError.value = e instanceof Error ? e.message : '刷新失败' }
   finally { deskBusy = false;if(deskQueued&&!disposed){deskQueued=false;void reloadDesk()} }
 }
-watch(() => selCp.value?.id, () => { sendPhase.value = ''; sendFail.value = ''; void loadChat() })
+watch([accountScope, () => selCp.value?.id], () => {
+  detailRequest++
+  detailOpen.value = false; detailPeer.value = null; detailRows.value = []
+  modalBond.value = null; exportOpen.value = false; exportAllPeers.value = false
+  sendPhase.value = ''; sendFail.value = ''
+}, {flush: 'sync'})
+watch(() => selCp.value?.id, () => { void loadChat() })
 watch(accountScope, () => {
   accountGeneration++; bondRequests.clear(); pendingBondControls.clear()
   deskGeneration++; chatGeneration++
   counterpartiesRevision=0;summaryRevision=0
   lastEventRevision=0;stopUpdates()
-  for(const key of Object.keys(chatRevisions))delete chatRevisions[key]
-  Object.keys(chatPageCursor).forEach(k=>delete chatPageCursor[k]);Object.keys(chatNextCursor).forEach(k=>delete chatNextCursor[k])
+  for (const key of Object.keys(chatRevisions)) delete chatRevisions[key]
+  for (const pages of [chatPageCursor, chatNextCursor, rawChatCache])
+    for (const key of Object.keys(pages)) delete pages[key]
   cps.value = []; selCpId.value = ''; activeBond.value = ''; messageBondFocus.value = ''
-  for (const key of Object.keys(rawChatCache)) delete rawChatCache[key]
   pendingReceipts.clear()
   sendPhase.value = ''; sendFail.value = ''
   void reloadDesk()
@@ -319,8 +346,6 @@ watch(chatMsgs, async () => {
   if (box) box.scrollTop = box.scrollHeight
 })
 
-let draftRevision = 0
-watch(chatInput, () => { draftRevision++ }, {flush:'sync'})
 watch(chatInput, (val) => {
   if (!val) return
   if (sendPhase.value === 'delivered' || sendPhase.value === 'failed') {
@@ -329,7 +354,6 @@ watch(chatInput, (val) => {
   }
 })
 
-let sendAttempt: { fingerprint:string; id:string } | null = null
 interface SendOrigin { cp:string; bond:string; account:string; draft:string; revision:number; requestId:string; status?:string }
 const pendingReceipts = reactive(new Map<string, SendOrigin>())
 const unknownPending=computed(()=>selCp.value?.bonds.some(b=>b.commandState==='UNKNOWN')||[...pendingReceipts.values()].some(origin=>origin.account===accountScope()&&origin.cp===selCp.value?.id&&origin.status==='unknown'))
@@ -340,7 +364,9 @@ async function pollReceipts() {
   try {
     for (const [cmdId, origin] of pendingReceipts) {
       if (origin.account !== accountScope()) { pendingReceipts.delete(cmdId); continue }
-      const current = () => !disposed && origin.account === accountScope() && origin.cp === selCp.value?.id && origin.requestId===sendAttempt?.id
+      const draft = drafts.get(origin.cp)
+      const ownsAttempt = () => origin.account === accountScope() && draft?.attempt?.id === origin.requestId
+      const current = () => !disposed && ownsAttempt() && origin.cp === selCp.value?.id
       try {
         const rec = await api.imReceipt(cmdId)
         if (disposed || origin.account !== accountScope()) return
@@ -351,14 +377,16 @@ async function pollReceipts() {
         origin.status=rec.data.status
         if (rec.data.status === 'delivered' || rec.data.status === 'sent') {
           pendingReceipts.delete(cmdId)
-          if (current()) {
-            sendAttempt = null; sendPhase.value = 'delivered'; sendFail.value = ''
-            if (draftRevision === origin.revision && chatInput.value === origin.draft) chatInput.value = ''
-            await loadChat()
+          const visible = current()
+          if (draft && ownsAttempt()) {
+            draft.attempt = null
+            if (draft.revision === origin.revision && draft.text === origin.draft) draft.text = ''
           }
+          if (visible) { sendPhase.value = 'delivered'; sendFail.value = ''; await loadChat() }
         } else if (['failed','cancelled','expired'].includes(rec.data.status)) {
           pendingReceipts.delete(cmdId)
-          if (current()) { sendPhase.value = 'failed'; sendFail.value = rec.data.reason || '发送被拒绝、取消或过期';sendAttempt=null }
+          if (current()) { sendPhase.value = 'failed'; sendFail.value = rec.data.reason || '发送被拒绝、取消或过期' }
+          if (draft && ownsAttempt()) draft.attempt = null
         } else if(rec.data.status==='unknown') {
           if(current()){sendPhase.value='unknown';sendFail.value='结果未知，请核对未决指令；不会自动重发'}
         } else if (current()) { sendPhase.value = 'submitted'; sendFail.value = '已提交，还没有采集端回执' }
@@ -369,19 +397,20 @@ async function pollReceipts() {
   } finally { receiptBusy = false }
 }
 async function sendChat() {
-  const t = chatInput.value.trim()
-  if (!t || !selCp.value || sendBusy.value || unknownPending.value || imCurrent.value?.catalog_stale) return
-  const origin = { cp:selCp.value.id, bond:activeBond.value, account:accountScope(), draft:chatInput.value, revision:draftRevision, requestId:'' }
-  const stillCurrent = () => origin.cp === selCp.value?.id && origin.account === accountScope()
+  const draft = currentDraft.value, cp = selCp.value?.id
+  const t = draft?.text.trim()
+  if (!draft || !cp || !t || draft.busy || unknownPending.value || imCurrent.value?.catalog_stale) return
+  const origin = { cp, bond:activeBond.value, account:accountScope(), draft:draft.text, revision:draft.revision, requestId:'' }
+  const stillCurrent = () => !disposed && origin.account === accountScope() && draft === currentDraft.value
   const fingerprint = JSON.stringify([origin.cp, origin.bond, origin.account, t])
-  sendBusy.value = true
+  draft.busy = true
   sendFail.value = ''
   try {
-    if (sendAttempt?.fingerprint !== fingerprint) sendAttempt = { fingerprint, id:newRequestId() }
-    const requestId = sendAttempt.id
+    if (draft.attempt?.fingerprint !== fingerprint) draft.attempt = { fingerprint, id:newRequestId() }
+    const requestId = draft.attempt.id
     origin.requestId=requestId
     const r = await api.monitorSend(origin.cp, origin.bond, t, requestId)
-    if (r.ok && r.data?.cmd_id) pendingReceipts.set(r.data.cmd_id, origin)
+    if (!disposed && origin.account === accountScope() && drafts.get(cp) === draft && r.ok && r.data?.cmd_id) pendingReceipts.set(r.data.cmd_id, origin)
     if (!stillCurrent()) return
     const blocked = !!r.blocked || !!r.data?.blocked
     const localHit = /成交|按这个价做|我们要了|\bdone\b/i.test(t)
@@ -407,24 +436,19 @@ async function sendChat() {
     sendPhase.value = 'failed'
     sendFail.value = e instanceof Error ? e.message : '失败'
   } finally {
-    sendBusy.value = false
+    draft.busy = false
   }
 }
 
-async function pauseSession(memberId?:string) {
-  const mid=memberId||selCp.value?.bonds.find(b=>b.code===activeBond.value)?.sessionId
-  if (!mid) {message.warning('请先选择需要接管的单券子会话');return}
-  const r = await api.pauseSession(mid)
-  if (!r.ok) { message.error(r.hint || '没有暂停'); return }
-  message.success('已接管该券子会话；接收与分析继续')
-  await reloadDesk()
-}
-async function resumeSession(memberId?:string) {
-  const mid=memberId||selCp.value?.bonds.find(b=>b.code===activeBond.value)?.sessionId
-  if (!mid) {message.warning('请先选择需要恢复的单券子会话');return}
-  const r = await api.resumeSession(mid)
-  if (!r.ok) { message.error(r.hint || '没有交回'); return }
-  message.success('已恢复本券对手发送；旧候选不补发，由最新事实重新判断')
+function pauseSession(memberId?: string) { return changeHandoff('pause', memberId) }
+function resumeSession(memberId?: string) { return changeHandoff('resume', memberId) }
+async function changeHandoff(action: 'pause' | 'resume', memberId?: string) {
+  const mid = memberId || selCp.value?.bonds.find(b => b.code === activeBond.value)?.sessionId
+  const pause = action === 'pause'
+  if (!mid) { message.warning(pause ? '请先选择需要接管的单券子会话' : '请先选择需要恢复的单券子会话'); return }
+  const r = pause ? await api.pauseSession(mid) : await api.resumeSession(mid)
+  if (!r.ok) { message.error(r.hint || (pause ? '没有暂停' : '没有交回')); return }
+  message.success(pause ? '已接管该券子会话；接收与分析继续' : '已恢复本券对手发送；旧候选不补发，由最新事实重新判断')
   await reloadDesk()
 }
 async function widenFloor(code: string) {
@@ -446,8 +470,7 @@ function focusBond(bond: string) {
   // A historical message may be focused without reviving an expired bond card.
   if (!currentBonds.value.some(item => item.code === bond)) return
   activeBond.value = bond
-  Object.keys(openBonds).forEach(k => delete openBonds[k])
-  openBonds[bond] = true
+  expandBond(bond)
 }
 function openTrace(m: ChatMsg & { idx: number; cp: string }) { traceMsg.value = m }
 
@@ -455,23 +478,23 @@ function openTrace(m: ChatMsg & { idx: number; cp: string }) { traceMsg.value = 
 const STEPS = ['待询价', '询价中', '转人工']
 function toggleBond(name: string) {
   messageBondFocus.value = ''
-  if (activeBond.value === name && openBonds[name]) { Object.keys(openBonds).forEach(k => delete openBonds[k]) }
-  else { activeBond.value = name; Object.keys(openBonds).forEach(k => delete openBonds[k]); openBonds[name] = true }
+  expandBond(activeBond.value === name && openBonds[name] ? undefined : name)
+  activeBond.value = name
 }
 function openBondModal(code: string) {
-  const b = bonds.value.find(x => x.code === code)
-  if (b) modalBond.value = b
+  if (code) modalBond.value = code
 }
 
 /* ---- 明细 / 导出 ---- */
 async function openDetail() {
-  if (selCp.value) {
-    const cp = selCp.value.id
-    const r = await api.detail(selCp.value)
-    if (!r.ok) { message.error(r.hint || '读取明细失败'); return }
-    if (selCp.value?.id !== cp) return
-    detailRows.value = r.data
-  }
+  const peer = selCp.value
+  if (!peer) return
+  const request = ++detailRequest
+  const r = await api.detail(peer)
+  if (disposed || request !== detailRequest) return
+  if (!r.ok) { message.error(r.hint || '读取明细失败'); return }
+  detailPeer.value = { id: peer.id, name: peer.name, org: peer.org }
+  detailRows.value = r.data
   detailOpen.value = true
 }
 const DETAIL_COLS = ['剩余期限', '我方交易方向', '中债估值', '对方最终报价', '对方报量(万)', '我方底价', '我方报量(万)', '距底价价差', '我方交易员', '投资经理']
@@ -481,12 +504,15 @@ function setExpRange(k: number | string) {
   if (k === 'month') from.setDate(1)
   else if (k === 'all') from.setFullYear(from.getFullYear() - 1)
   else from.setDate(from.getDate() - (k as number) + 1)
-  const f = (d: Date) => { const p = (n: number) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}` }
-  expQuick.value = k; expFrom.value = f(from); expTo.value = f(to)
+  expQuick.value = k; expFrom.value = localDate(from); expTo.value = localDate(to)
 }
 async function doExport() {
   try {
-    const file=await api.exportMonitor(expFrom.value,expTo.value,exportAllPeers.value ? undefined : selCp.value?.id)
+    const peer = selCp.value?.id, scope = accountScope()
+    const target = exportAllPeers.value ? {scope: 'all'} as const : peer ? {scope: 'single', peer} as const : null
+    if (!target) { message.warning('请选择对手或明确勾选全部对手'); return }
+    const file=await api.exportMonitor(expFrom.value, expTo.value, target)
+    if (disposed || !exportOpen.value || scope !== accountScope() || (target.scope === 'single' && target.peer !== selCp.value?.id)) return
     const url=URL.createObjectURL(file.blob);const link=document.createElement('a')
     link.href=url;link.download=file.filename;document.body.appendChild(link);link.click();link.remove();URL.revokeObjectURL(url)
     message.success('已导出本人记录')
@@ -536,21 +562,8 @@ function onJump(cpId: string, bondName: string) {
         <div class="panel-hd"><b>在谈对手</b><span class="cnt">{{ cps.length }} 个</span></div>
         <div class="panel-body">
           <p v-if="!cps.length" class="empty-real">这个企点号还没有上来的对话。</p>
-          <div v-for="cp in cps" :key="cp.id" class="cp-card" :class="{ on: cp.id === selCpId }" @click="selectCp(cp)">
-            <div class="cp-top">
-              <span class="qd">企点</span><b>{{ cp.name }}</b>
-              <span v-if="cp.username" class="mono cp-user">{{ cp.username }}</span>
-              <span v-if="visibleBonds(cp).length > 1" class="thread-warn" title="同一对手多券共用一个线程/thread">同一线程 ⚠</span>
-              <span v-if="visibleBonds(cp)[0]" class="dot" :style="{ background: st(visibleBonds(cp)[0].stage)[1], boxShadow: '0 0 8px ' + st(visibleBonds(cp)[0].stage)[1] }" />
-            </div>
-            <div class="cp-bonds">
-              <span v-if="!visibleBonds(cp).length" class="history-only">今日暂无询价中债券，可查看历史对话</span>
-              <div v-for="b in visibleBonds(cp)" :key="b.sessionId || b.code" class="cp-bond">
-                <span class="cb-name mono">{{ b.name }}</span>
-                <span class="stage" :style="{ background: st(b.stage)[0], color: st(b.stage)[1] }">{{ b.stage }}</span>
-              </div>
-            </div>
-          </div>
+          <MonitorCounterpartyCard v-for="cp in cps" :key="cp.id" :cp="cp" :bonds="visibleBonds(cp)"
+            :selected="cp.id === selCpId" @select="selectCp(cp)" />
         </div>
       </aside>
 
@@ -560,29 +573,14 @@ function onJump(cpId: string, bondName: string) {
           <span class="qd">企点</span>
           <div class="chat-hd-mid"><div class="ch-name">{{ selCp?.name }}</div><div class="ch-org">{{ selCp?.username || selCp?.org }} · 在聊 {{ currentBonds.length }} 只</div></div>
           <button class="hd-btn primary" @click="openDetail">询价明细</button>
-          <button class="hd-btn" @click="exportOpen = true">导出记录</button>
+          <button class="hd-btn" @click="exportAllPeers = false; exportOpen = true">导出记录</button>
           <button class="hd-btn" @click="reconcileOpen = true">核对未决指令</button>
         </div>
         <div class="chat-tip">原文收到后立即显示，识券与价量随后更新。切换右侧债券可聚焦对应消息；尚未识别或涉及其他券的原文仍保留。</div>
         <div ref="chatFlow" class="chat-flow">
           <div class="chat-pages"><button class="hd-btn" :disabled="!chatNextCursor[selCpId]" @click="olderChat">更早50条</button><button v-if="chatPageCursor[selCpId]" class="hd-btn" @click="latestChat">回到最新消息</button></div>
-          <template v-for="m in chatMsgs" :key="m.id || m.idx">
-            <div v-if="m.isSys" class="sys-pill" :style="{ opacity: m.dim ? 0.4 : 1 }">{{ shownText(m.text) }} · <span class="mono">{{ m.time }}</span></div>
-            <div v-else class="msg" :class="{ right: m.alignRight }" :data-message-id="m.id" :data-revision="m.revision" :style="{ opacity: m.dim ? 0.4 : 1 }">
-              <div class="bubble" :class="{ bot: m.isBot, human: m.isHuman, peer: !m.alignRight }" title="点击查看数据链路追踪" @click="openTrace(m)">{{ shownText(m.text) }}</div>
-              <div class="msg-meta" :class="{ right: m.alignRight }">
-                <span class="tag">{{ m.tag }}</span>
-                <span class="mtime mono">{{ m.time }}</span>
-                <span v-if="m.analysisState === 'QUEUED' || ['识别中','解析中'].includes(m.bond_state || '')" class="ctx">原文已接收 · 解析中</span>
-                <span v-else-if="m.analysisState === 'ANALYZED'" class="ctx">已分析</span>
-                <span v-if="m.kind === 'retract'" class="ctx">撤回消息 · {{ m.targetId }}</span>
-                <span v-else-if="m.kind === 'edit'" class="ctx">修订消息 · {{ m.targetId }}</span>
-                <template v-if="m.contexts && m.contexts.length">
-                  <span v-for="c in m.contexts" :key="c.memberId || c.code" class="ctx" :class="{ active: c.code === (messageBondFocus || activeBond) }" @click.stop="focusBond(c.code)">{{ c.name || c.code }}</span>
-                </template>
-              </div>
-            </div>
-          </template>
+          <MonitorMessage v-for="m in chatMsgs" :key="m.id || m.idx" :m="m" :text="shownText(m.text)"
+            :focused-bond="messageBondFocus || activeBond" @trace="openTrace(m)" @focus="focusBond" />
         </div>
       </section>
 
@@ -647,13 +645,11 @@ function onJump(cpId: string, bondName: string) {
     </section>
 
     <!-- 询价明细弹窗 -->
-    <Teleport to="body">
-    <div v-if="detailOpen" class="ov" @click="detailOpen = false">
-      <div class="mdl pop-in detail-mdl" @click.stop>
+    <ModalShell :open="detailOpen" kind="detail" @close="detailOpen = false">
         <div class="mdl-hd">
           <div class="dm-hd">
-            <div><h2 class="serif">询价明细 · {{ selCp?.name }}</h2><span class="dm-sub">{{ selCp?.org }} · 共 {{ detailRows.length }} 条</span></div>
-            <button class="x" @click="detailOpen = false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg></button>
+            <div><h2 class="serif">询价明细 · {{ detailPeer?.name }}</h2><span class="dm-sub">{{ detailPeer?.org }} · 共 {{ detailRows.length }} 条</span></div>
+            <ModalClose round :size="15" @click="detailOpen = false" />
           </div>
           <p class="dm-tip">已到期债券的中债估值显示「已到期」;点击债券简称可查看报价详情。</p>
         </div>
@@ -685,16 +681,12 @@ function onJump(cpId: string, bondName: string) {
           </table>
         </div>
         </div>
-      </div>
-    </div>
-    </Teleport>
+    </ModalShell>
 
     <!-- 导出弹窗 -->
-    <Teleport to="body">
-    <div v-if="exportOpen" class="ov" @click="exportOpen = false">
-      <div class="mdl pop-in export-mdl" @click.stop>
+    <ModalShell :open="exportOpen" kind="export" @close="exportOpen = false">
         <div class="mdl-hd">
-          <div class="dm-hd"><h2 class="serif">导出聊天记录</h2><button class="x" @click="exportOpen = false"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg></button></div>
+          <div class="dm-hd"><h2 class="serif">导出聊天记录</h2><ModalClose round @click="exportOpen = false" /></div>
           <p class="dm-sub2">对手 <b>{{ selCp?.name }}</b> · {{ selCp?.org }}</p>
         </div>
         <div class="mdl-bd">
@@ -710,10 +702,8 @@ function onJump(cpId: string, bondName: string) {
         <label><input v-model="exportAllPeers" type="checkbox">导出本人全部对手（未选则只导出当前对手）</label>
         <p class="e-note">导出本人所选日期范围内已入库的消息时间、方向和正文，以 Excel 形式下载；不包含策略、底价等内部配置。</p>
         </div>
-        <div class="mdl-ft"><button class="btn-ghost" @click="exportOpen = false">取消</button><button class="btn-primary e-do" @click="doExport">导出</button></div>
-      </div>
-    </div>
-    </Teleport>
+        <div class="mdl-ft"><button class="btn-ghost" @click="exportOpen = false">取消</button><button class="btn-primary e-do" :disabled="!exportAllPeers && !selCp?.id" @click="doExport">导出</button></div>
+    </ModalShell>
 
     <TraceModal :msg="traceMsg" @close="traceMsg = null" />
     <BondModal :bond="modalBond" @close="modalBond = null" @jump="onJump" />
@@ -724,8 +714,8 @@ function onJump(cpId: string, bondName: string) {
        会给 position:fixed 造包含块,浮条就不再相对视口定位了。 -->
   <div class="manual-dock">
     <button type="button" class="manual-tag" @click="pauseSession()">人工介入</button>
-    <input v-model="chatInput" class="send-input" placeholder="人工回复将接管该对手线程所有券；本系统不支持成交" :disabled="!!imCurrent?.catalog_stale" @keydown.enter="sendChat" />
-    <button class="btn-primary send-btn" :disabled="sendBusy || unknownPending || !!imCurrent?.catalog_stale" @click="sendChat">{{ sendLabel }}</button>
+    <input v-model="chatInput" class="send-input" placeholder="人工回复将接管该对手线程所有券；本系统不支持成交" :disabled="!selCp || !!imCurrent?.catalog_stale" @keydown.enter="sendChat" />
+    <button class="btn-primary send-btn" :disabled="!chatInput.trim() || sendBusy || unknownPending || !!imCurrent?.catalog_stale" @click="sendChat">{{ sendLabel }}</button>
     <span v-if="sendFail" class="send-fail">{{ sendFail }}</span>
   </div>
 </template>
@@ -768,16 +758,6 @@ function onJump(cpId: string, bondName: string) {
 .panel-body { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; padding: 4px 12px 14px; display: flex; flex-direction: column; gap: 8px; }
 
 .qd { padding: 2px 7px; border-radius: 6px; font-size: 10.5px; font-weight: 700; background: rgba(46,125,79,.1); color: #1F6B3E; }
-.cp-card { cursor: pointer; flex-shrink: 0; border-radius: 13px; padding: 12px 13px; background: rgba(255,255,255,.75); border: 1px solid rgba(176, 28, 36,.12); transition: all .22s; }
-.cp-card:hover { transform: translateY(-1px); }
-.cp-card.on { background: rgba(176, 28, 36,.06); border-color: rgba(176, 28, 36,.55); box-shadow: 0 0 18px rgba(176, 28, 36,.25); }
-.cp-top { display: flex; align-items: center; gap: 8px; }
-.cp-top b { font-size: 14px; }
-.thread-warn { font-size: 10px; font-weight: 700; color: #8F6412; background: rgba(249,239,217,.9); border: 1px solid rgba(180,140,50,.35); padding: 1px 6px; border-radius: 5px; }
-.cp-top .dot { margin-left: auto; width: 9px; height: 9px; border-radius: 50%; }
-.cp-bonds { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
-.cp-bond { display: flex; align-items: center; gap: 8px; flex-shrink: 0; min-height: 28px; font-size: 12.5px; color: #5C5148; }
-.cb-name { font-size: 12.5px; line-height: 1.45; white-space: normal; word-break: break-all; }
 .stage { padding: 1px 7px; border-radius: 5px; font-size: 10.5px; font-weight: 600; white-space: nowrap; }
 
 /* 聊天 */
@@ -791,21 +771,6 @@ function onJump(cpId: string, bondName: string) {
 .hd-btn.primary { font-weight: 600; color: #B01C24; background: rgba(176, 28, 36,.07); border-color: rgba(176, 28, 36,.3); }
 .chat-tip { flex: none; padding: 8px 18px 0; font-size: 11.5px; color: #A89C90; }
 .chat-flow { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 18px 96px; display: flex; flex-direction: column; gap: 26px; }
-.sys-pill { align-self: center; padding: 5px 14px; border-radius: 999px; font-size: 11.5px; color: #8A6B1F; background: rgba(249,239,217,.8); border: 1px solid rgba(180,140,50,.3); transition: opacity .25s; text-align: center; }
-.msg { display: flex; flex-direction: column; align-items: flex-start; transition: opacity .25s; }
-.msg.right { align-items: flex-end; }
-.bubble { cursor: pointer; max-width: 78%; padding: 11px 16px; border-radius: 14px; font-size: 14px; line-height: 1.7; transition: all .2s; }
-.bubble.peer { background: rgba(255,255,255,.85); color: #2B2320; border: 1px solid rgba(176, 28, 36,.14); box-shadow: 0 4px 14px rgba(43,35,32,.06); }
-.bubble.bot { background: linear-gradient(135deg, #C2333B, #8E1620); color: #fff; box-shadow: 0 0 16px rgba(176, 28, 36,.3); }
-.bubble.human { background: linear-gradient(135deg, #C08A2E, #8A6B1F); color: #fff; box-shadow: 0 0 16px rgba(180,140,50,.3); }
-.bubble:hover { transform: translateY(-1px); box-shadow: 0 0 18px rgba(176, 28, 36,.35); }
-.msg-meta { display: flex; align-items: center; gap: 6px; margin-top: 5px; font-size: 11.5px; flex-wrap: wrap; }
-.msg-meta.right { justify-content: flex-end; }
-.tag { padding: 1px 7px; border-radius: 5px; font-weight: 600; background: rgba(30,95,180,.1); color: #1E5FB4; }
-.mtime { color: #A89C90; }
-.ctx { cursor: pointer; white-space: nowrap; padding: 1px 8px; border-radius: 5px; font-size: 11px; font-family: var(--font-ui); background: rgba(255,255,255,.7); color: #8A7F76; border: 1px solid rgba(176, 28, 36,.14); transition: all .2s; }
-.ctx:hover { border-color: rgba(176, 28, 36,.5); }
-.ctx.active { background: rgba(176, 28, 36,.1); color: #B01C24; border-color: rgba(176, 28, 36,.4); }
 
 .manual-dock {
   position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 85;
@@ -855,11 +820,9 @@ function onJump(cpId: string, bondName: string) {
 
 /* 弹窗共用 */
 /* 遮罩/骨架/滚动区用 styles.css 的 .ov / .mdl / .mdl-hd / .mdl-bd / .mdl-ft */
-.x { cursor: pointer; width: 32px; height: 32px; border-radius: 50%; border: 1px solid rgba(176, 28, 36,.25); background: rgba(255,255,255,.7); color: #B01C24; display: grid; place-items: center; }
 .status { padding: 3px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }
 
 /* 明细弹窗 */
-.detail-mdl { max-width: 1600px; }
 /* 明细表自己是滚动容器(表头/首末列 sticky),所以这层不再重复出纵向滚动条 */
 .dm-bd { display: flex; flex-direction: column; overflow: hidden; }
 .dm-bd::after { content: none; }
@@ -886,7 +849,6 @@ th.dm-sr { z-index: 4; }
 .mono { font-family: var(--font-ui); }
 
 /* 导出弹窗 */
-.export-mdl { max-width: 460px; }
 .dm-sub2 { margin: 6px 0 0; font-size: 12.5px; color: #8A7F76; }
 .dm-sub2 b { color: #2B2320; }
 .e-label { margin-top: 18px; font-size: 12px; font-weight: 600; letter-spacing: 1px; color: #8A7F76; }
@@ -900,7 +862,6 @@ th.dm-sr { z-index: 4; }
 .mdl-ft .btn-ghost { padding: 9px 20px; border-radius: 10px; font-size: 13px; }
 .e-do { padding: 9px 24px; border-radius: 10px; font-size: 13px; font-weight: 600; letter-spacing: 2px; }
 .empty-real { margin: 8px 4px; font-size: 12.5px; color: #8A7F76; }
-.history-only { font-size: 12px; color: var(--muted); line-height: 1.6; }
 .resume-menu { flex: none; margin: 0 16px 8px; font-size: 12px; color: var(--muted); }
 .resume-menu summary { cursor: pointer; }
 .resume-menu button { display: block; margin-top: 6px; width: 100%; text-align: left; }

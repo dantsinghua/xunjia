@@ -2,6 +2,7 @@
 import json
 import re
 from decimal import Decimal
+from server.negotiation.model_feedback import single_repair_attempt
 from server.negotiation.reply_render import reply_requirements, public_information, render_reply_plan, requested_quantity_source
 from dify.negotiation_v22.node_code import validate_output_contract_feedback, validate_analysis_association_feedback, analysis_reference_metadata
 from server.negotiation.slots import direct_price_question, direct_priced_calculation, no_change_acknowledgement, window_reference_gaps
@@ -357,9 +358,7 @@ def select_system_prompt(context, stage):
         return _SYSTEMS[stage]['ordinary']
     feedback = context['validation_feedback']
     mode = 'EVIDENCE_ONLY' if stage == 'analysis' else 'TEXT_ONLY'
-    if (not isinstance(feedback, dict) or feedback.get('mode') != mode
-            or type(feedback.get('attempt')) is not int or feedback['attempt'] != 1
-            or type(feedback.get('max_attempts')) is not int or feedback['max_attempts'] != 1
+    if (not single_repair_attempt(feedback, mode)
             or not isinstance(feedback.get('original_response'), dict)
             or feedback['original_response'].get('schema_version') != '2.2'):
         raise ValueError('System selection requires the matching first repair feedback')

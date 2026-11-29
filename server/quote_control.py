@@ -4,15 +4,17 @@ import asyncio
 import json
 import os
 from pathlib import Path
-import tempfile
 import time
 from contextlib import suppress, asynccontextmanager, ExitStack
 from functools import partial
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse
 import uuid
+from server.quote_credentials import QuoteFileLease as _Lease
 from server.quote_credentials import config_dir, public_view, merged, save_quote, revision, session_revision, stop_intent, resolve_device_id, resolve_runtime_directory, recover_for_deployment, QuoteCredentialsBusy
 from server.quote_deployment import deployment_guard, QuoteDeploymentBusy, safe_path
+from server.quote_io import run_quote_io, settle_quote_task
+from server.upgrade_config_io import atomic_stream
 _REQUIRED=('QB_MYSQL_HOST','QB_MYSQL_USER','QB_MYSQL_PASSWORD','QB_MYSQL_DB')
 class QuoteConfigurationError(ValueError):
     def __init__(self,code,note='行情配置保存或初始化失败，请检查配置后重试'):
@@ -60,29 +62,6 @@ def check_database(options=None):
         if code in (1044,1045):
             return {'ok':False,'code':'QUOTE_DATABASE_AUTH_FAILED','note':'行情数据库鉴权或访问权限不足'}
         return {'ok':False,'code':'QUOTE_DATABASE_UNAVAILABLE','note':'行情数据库连接失败，请核对数据库服务、地址和网络'}
-class _Lease:
-    def __init__(self,path):self.path=path;self.file=None
-    def acquire(self):
-        safe_path(self.path)
-        self.path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-        if self.path.parent.stat().st_mode & 0o077:raise ValueError('QUOTE_CREDENTIAL_PERMISSIONS_INVALID')
-        fd=os.open(self.path,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
-        self.file=os.fdopen(fd,'r+b')
-        try:
-            if os.fstat(fd).st_mode & 0o077:raise OSError('QUOTE_CREDENTIAL_PERMISSIONS_INVALID')
-            if os.name=='nt':
-                import msvcrt
-                if self.path.stat().st_size==0:self.file.write(b'0');self.file.flush()
-                self.file.seek(0);msvcrt.locking(self.file.fileno(),msvcrt.LK_NBLCK,1)
-            else:
-                import fcntl
-                fcntl.flock(self.file.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:
-            self.release();raise QuoteCredentialsBusy() from None
-        except BaseException:
-            self.release();raise
-    def release(self):
-        if self.file is not None:self.file.close();self.file=None
 class QuoteControl:
     def __init__(self,*,directory=None,runtime_directory=None,reader=None,probe=None,session=None,db_check=None,login=None):
         self.directory=safe_path(directory) if directory else config_dir()
@@ -129,8 +108,7 @@ class QuoteControl:
             lease=_Lease(self.runtime_directory/'operation.lock');lease.acquire()
             stack.callback(lease.release)
             if idle:
-                collector=_Lease(self.runtime_directory/'collector.lock');collector.acquire()
-                stack.callback(collector.release)
+                stack.enter_context(_Lease(self.runtime_directory/'collector.lock'))
         try:
             await self._io(acquire)
             yield
@@ -142,16 +120,8 @@ class QuoteControl:
             raise ValueError('QUOTE_CONFIG_CHANGED_RELOAD：行情配置已变化或缺少版本，请刷新后重试')
         return {k:v for k,v in body.items() if k!='expected_revision'}
     async def _io(self,call,*args):
-        task=asyncio.create_task(asyncio.to_thread(call,*args))
-        try:return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            # A login/save owns the operation lease until its actual IO ends.
-            while not task.done():
-                try:await asyncio.shield(task)
-                except asyncio.CancelledError:continue
-                except Exception:break
-            with suppress(Exception,asyncio.CancelledError):task.result()
-            raise
+        # A login/save owns the operation lease until its actual IO ends.
+        return await run_quote_io(call, *args)
     def _login_values(self,values):
         from collector.qb_login import QuoteLoginError
         account,password=values.get('account','').strip(),values.get('password','').strip()
@@ -236,15 +206,17 @@ class QuoteControl:
                 await self._io(self._revision_check,body)
                 self._last_probe={**result,'at':time.time()}
                 return {**result,'database':self._database,'reader_configured':self.reader is not None,'saved':False}
-    async def _dependencies(self,values):
-        if self.reader is None:raise QuoteConfigurationError('QUOTE_READER_NOT_CONFIGURED','行情读取未配置：须启用 XUNJIA_QUOTE_SOURCE=qb、行情数据库和 XUNJIA_QUOTE_CACHE')
-        self._dictionary_resolver=None
+    async def _load_dictionary(self, values, failure_note):
         if os.environ.get('QB_DICTIONARY_SOURCE') or os.environ.get('QB_DICTIONARY_CONFIG'):
             try:
                 from collector.bond_dictionary import resolver_from_env
                 from collector.qb_gateway import merge_sid
                 self._dictionary_resolver=await self._io(resolver_from_env,merge_sid(values['cookie'],values['sid']),values['device_id'])
-            except Exception as exc:raise QuoteConfigurationError('QUOTE_DICTIONARY_INIT_FAILED','行情字典配置初始化失败，请检查字典配置') from exc
+            except Exception as exc:raise QuoteConfigurationError('QUOTE_DICTIONARY_INIT_FAILED',failure_note) from exc
+    async def _dependencies(self,values):
+        if self.reader is None:raise QuoteConfigurationError('QUOTE_READER_NOT_CONFIGURED','行情读取未配置：须启用 XUNJIA_QUOTE_SOURCE=qb、行情数据库和 XUNJIA_QUOTE_CACHE')
+        self._dictionary_resolver=None
+        await self._load_dictionary(values, '行情字典配置初始化失败，请检查字典配置')
         self._database=await self._io(self._db_check)
         auto_dictionary=(os.environ.get('QB_DICTIONARY_SOURCE')=='innodealing'
                          and self._dictionary_resolver is not None
@@ -257,15 +229,9 @@ class QuoteControl:
         with deployment_guard(self.directory):
             self.directory.mkdir(parents=True,exist_ok=True,mode=0o700)
             self.runtime_directory.mkdir(parents=True,exist_ok=True,mode=0o700)
-            fd,p=tempfile.mkstemp(prefix='.collector-',dir=self.runtime_directory)
-            try:
-                with os.fdopen(fd,'w') as f:json.dump({'enabled':value},f);f.flush();os.fsync(f.fileno())
-                os.chmod(p,0o600);os.replace(p,self.directory/'collector-state.json')
-                parent=os.open(self.directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-                try:os.fsync(parent)
-                finally:os.close(parent)
-            finally:
-                if os.path.exists(p):os.unlink(p)
+            with atomic_stream(self.directory/'collector-state.json', directory=self.runtime_directory,
+                               prefix='.collector-', sync_parent=True, nofollow_parent=True, stream_mode='w') as stream:
+                json.dump({'enabled': value}, stream)
     async def start(self,user,body=None,*,persist=True):
         async with self._lock:
             async with self._operation():
@@ -290,10 +256,7 @@ class QuoteControl:
     async def _cancel_join(self,task,*,cancel=True):
         if cancel:task.cancel()
         parent=asyncio.current_task();before=parent.cancelling()
-        while not task.done():
-            try:await asyncio.shield(task)
-            except asyncio.CancelledError:continue
-            except Exception:break
+        await settle_quote_task(task)
         if cancel:
             with suppress(asyncio.CancelledError):task.result()
         else:task.result()
@@ -421,12 +384,7 @@ class QuoteControl:
                                 return
                             self._state='connecting';self._code='QUOTE_LOGIN_REFRESH';self._note='行情认证失效，正在重新登录'
                             values=await self._io(self._refresh_login,fresh,login_started)
-                            if os.environ.get('QB_DICTIONARY_SOURCE') or os.environ.get('QB_DICTIONARY_CONFIG'):
-                                try:
-                                    from collector.bond_dictionary import resolver_from_env
-                                    from collector.qb_gateway import merge_sid
-                                    self._dictionary_resolver=await self._io(resolver_from_env,merge_sid(values['cookie'],values['sid']),values['device_id'])
-                                except Exception as exc:raise QuoteConfigurationError('QUOTE_DICTIONARY_INIT_FAILED','行情字典初始化失败，请检查字典配置') from exc
+                            await self._load_dictionary(values, '行情字典初始化失败，请检查字典配置')
                             refresh=False
                     self._state='connecting'
                     # Quote counters belong to one socket; the stable time

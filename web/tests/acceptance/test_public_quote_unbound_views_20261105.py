@@ -1,7 +1,7 @@
 """Real Vue + isolated real HTTP/SQLite; synthetic rows, never live services."""
 import importlib.util
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from playwright.sync_api import expect
@@ -53,8 +53,13 @@ def test_unbound_initial_and_periodic_market_reads_do_not_poll_private_state_or_
     expect(page.locator('.mkt-row')).to_have_count(1)
     # Observe completed public heartbeats, not a blind sleep. Each interval is 3 s.
     page.wait_for_function('window.__testIntervals.includes(3000)')
+    def public_head(response):
+        parsed = urlsplit(response.url)
+        return (response.request.method == 'GET' and parsed.path == '/api/bonds'
+                and parse_qs(parsed.query).get('before') == ['0'] and response.status == 200)
+
     for _ in range(3):
-        with page.expect_response(lambda r: urlsplit(r.url).path=='/api/bonds/resolve') as response:
+        with page.expect_response(public_head) as response:
             page.clock.run_for(3100)
         assert response.value.status==200
     assert page.evaluate('window.__privateErrors')==[]

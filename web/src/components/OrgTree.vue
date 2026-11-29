@@ -1,16 +1,19 @@
 <script setup lang="ts">
 /** 组织架构树。收起的那一支不渲染，避免一次把上万人画成按钮。 */
-import { ref } from 'vue'
-import { imTarget, selectImTarget, visibleOrgBranch, type OrgMember, type OrgTreeNode } from '../lib/imLink'
+import { computed, ref } from 'vue'
+import { imTarget, selectImTarget, type OrgMember, type OrgTreeNode } from '../lib/imLink'
 
 defineOptions({ name: 'OrgTree' })
 const props = defineProps<{ nodes: OrgTreeNode[]; nested?: boolean }>()
 
 const openIds = ref<string[]>([])
 
-function opened(id: string) {
-  return visibleOrgBranch(props.nodes, openIds.value).find(node => node.id === id)?.opened || false
-}
+// 渲染每个部门时只查索引；重载后已不存在的部门仍按收起处理。
+const expanded = computed(() => {
+  const ids = new Set(openIds.value)
+  return new Set(props.nodes.filter(node => ids.has(node.id)).map(node => node.id))
+})
+function opened(id: string) { return expanded.value.has(id) }
 function toggle(id: string) {
   openIds.value = opened(id) ? openIds.value.filter(item => item !== id) : [...openIds.value, id]
 }

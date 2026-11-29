@@ -63,6 +63,7 @@ def test_save_keeps_stable_device_id_across_logins(tmp_path):
 
 
 def test_auth_rejection_relogs_with_saved_password(tmp_path):
+    streaming = asyncio.Event()
     logins = []
     rounds = {'n': 0}
 
@@ -78,6 +79,7 @@ def test_auth_rejection_relogs_with_saved_password(tmp_path):
                                         response=httpx.Response(401, request=request))
         assert values['cookie'] == 'sid=after-1'
         update(state='streaming')
+        streaming.set()
         await asyncio.Event().wait()
 
     save_quote({'account': 'anlin9', 'password': 'synthetic-pass',
@@ -87,10 +89,7 @@ def test_auth_rejection_relogs_with_saved_password(tmp_path):
 
     async def run():
         await control.start('manager',{'expected_revision':control.status('manager')['revision']})
-        for _ in range(200):
-            await asyncio.sleep(0.01)
-            if control.status('manager')['collector_state'] == 'streaming':
-                break
+        await asyncio.wait_for(streaming.wait(), timeout=2)
         assert control.status('manager')['collector_state'] == 'streaming'
         assert logins == ['anlin9']
         assert snapshot(tmp_path)['cookie'] == 'sid=after-1'

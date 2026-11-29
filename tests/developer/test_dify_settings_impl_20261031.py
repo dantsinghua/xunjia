@@ -17,7 +17,7 @@ def settings(tmp_path):
 
 
 def test_save_preserves_blank_key_and_other_flow_and_never_returns_secret(settings):
-    value=settings.save('analysis',{'base_url':'https://new.example/v1','app_key':'','expected_revision':''})
+    value=settings.save('analysis',{'base_url':'https://dify.example/v1','app_key':'','expected_revision':''})
     assert value['configured'] and value['app_key_set']
     assert 'secret' not in json.dumps(value)
     assert settings.load()['analysis']['app_key']=='analysis-secret'
@@ -43,6 +43,12 @@ def test_new_calls_reload_config_without_changing_existing_call(settings,monkeyp
 @pytest.mark.parametrize('stage',['analysis','reply'])
 def test_download_is_current_060_contract_and_save_updates_readiness(settings,stage):
     app=FastAPI();events=[]
+    settings.env["XUNJIA_DIFY_MAINTAINERS"] = "dify-test-maintainer"
+    from server.auth import AuthUser
+    @app.middleware("http")
+    async def authenticated_fixture(request, call_next):
+        request.state.user = AuthUser("dify-test-maintainer", "QA")
+        return await call_next(request)
     app.include_router(dify_settings_router(settings,lambda:events.append('saved')))
     with TestClient(app) as client:
         response=client.get('/api/dify/'+stage+'/dsl')
@@ -54,7 +60,7 @@ def test_download_is_current_060_contract_and_save_updates_readiness(settings,st
         for node in doc['workflow']['graph']['nodes']:
             if node['data']['type']=='code':compile(node['data']['code'],'dsl','exec')
         saved=client.put('/api/dify/'+stage+'/config',json={
-            'base_url':'https://new.example/v1','app_key':'','expected_revision':''})
+            'base_url':'https://dify.example/v1','app_key':'','expected_revision':''})
         assert saved.status_code==200 and events==['saved']
         assert 'secret' not in saved.text
 

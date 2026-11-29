@@ -114,7 +114,7 @@ fieldset{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;border:0;padd
 label{min-width:0;display:flex;flex-direction:column;gap:8px;font-weight:600}
 input,textarea{box-sizing:border-box;width:100%;min-height:42px;border:1px solid #d9d0c8;border-radius:7px;padding:10px 12px;background:#fff;font:inherit;font-weight:400;color:#2B2320}input:focus,textarea:focus{outline:2px solid #b01c24;outline-offset:1px}
 textarea{min-height:160px;max-height:420px;resize:vertical;font-family:var(--font-code);line-height:1.6}
-.controls{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0}button{min-height:36px;padding:7px 14px;border-radius:8px;font:inherit;line-height:1.5;cursor:pointer}button:disabled{opacity:.5;cursor:not-allowed}
-.error{color:#a02e2e}.warning{color:#885600}.hint{font-size:13px}.probe{border:1px solid #ded7cf;border-radius:8px;padding:12px}li{line-height:1.8}
+.controls{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0}.hint{font-size:13px}.probe{border:1px solid #ded7cf;border-radius:8px;padding:12px}li{line-height:1.8}
 p,.summary span,li{overflow-wrap:anywhere}
 </style>
+<style scoped src="./settingsControls.css"></style>

@@ -71,16 +71,7 @@ export type GatewayInMsg =
 
 /* ============================ §2.1 主线程 ↔ worker ============================ */
 
-export type WorkerMsgType =
-  | 'INIT_CONNECTIONS'    // main→worker 首次建连,带 identifiers
-  | 'JOIN_GROUP'          // main→worker 订阅组(差集)
-  | 'LEAVE_GROUP'         // main→worker 退订(引用计数归零才发)
-  | 'PULL'                // main→worker 每 500ms 拉一次,带 requestTime
-  | 'BATCH'               // worker→main 窗口内聚合结果
-  | 'CACHE_REQUEST'       // main→worker 要静态信息
-  | 'CACHE_RESPONSE'
-  | 'STAT'                // worker→main 埋点
-  | 'OPEN' | 'CLOSE' | 'ERROR'
+export type WorkerMsgType = MainToWorkerMsg['type'] | WorkerToMainMsg['type']
 
 /** INIT_CONNECTIONS 携带的标识。SharedWorker 下第一个到达的 INIT 决定连接参数,后续标签只登记端口。 */
 export interface ConnectionIdentifiers {
@@ -95,11 +86,11 @@ export interface ConnectionIdentifiers {
 }
 
 export type MainToWorkerMsg =
-  | { type: 'INIT_CONNECTIONS'; identifiers: ConnectionIdentifiers }
-  | { type: 'JOIN_GROUP'; groups: string[] }
-  | { type: 'LEAVE_GROUP'; groups: string[] }
-  | { type: 'PULL'; requestTime: number }
-  | { type: 'CACHE_REQUEST'; reqId: number; codes?: string[] }
+  | { type: 'INIT_CONNECTIONS'; identifiers: ConnectionIdentifiers } // main→worker 首次建连,带 identifiers
+  | { type: 'JOIN_GROUP'; groups: string[] } // main→worker 订阅组(差集)
+  | { type: 'LEAVE_GROUP'; groups: string[] } // main→worker 退订(引用计数归零才发)
+  | { type: 'PULL'; requestTime: number } // main→worker 每 500ms 拉一次,带 requestTime
+  | { type: 'CACHE_REQUEST'; reqId: number; codes?: string[] } // main→worker 要静态信息
   /**
    * main→worker:本端口即将离开(pagehide / dispose)。
    * SharedWorker 没有可靠的"对端端口已关闭"事件(Chrome 122+ 才有 MessagePort close 事件),
@@ -127,14 +118,14 @@ export interface WorkerStat {
 export type WorkerToMainMsg =
   /** PULL 响应体 —— 照 DM,按组聚合成 Map */
   | {
-      type: 'BATCH'
+      type: 'BATCH' // worker→main 窗口内聚合结果
       requestTime: number          // 回传 main 发起时刻,用于算 worker→main 延迟
       workerSendTime: number
       notification: Map<string, QuoteDelta[]>   // groupName -> 该窗口内的增量
       dropped: number              // 本窗口因背压丢弃的条数
     }
   | { type: 'CACHE_RESPONSE'; reqId: number; data: Map<string, BondStatic>; complete: boolean }
-  | { type: 'STAT'; stat: WorkerStat }
+  | { type: 'STAT'; stat: WorkerStat } // worker→main 埋点
   | { type: 'OPEN'; at: number }
   | { type: 'CLOSE'; at: number; code?: number; reason?: string; retryInMs: number }
   | { type: 'ERROR'; at: number; message: string }

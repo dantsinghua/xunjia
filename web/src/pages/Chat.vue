@@ -6,10 +6,12 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { api, type QaCandidate, type QaWorkflowState, type QaSession, type QaSessionDetail, type QaStoredMessage, type QaRequestScope } from '../api'
 import type { BondRow, ChartSpec, Strategy } from '../lib/types'
+import QaSessionList from '../components/QaSessionList.vue'
 import Chart from '../components/Chart.vue'
 import RfqAssignModal from '../components/RfqAssignModal.vue'
 import { imBoundAccount } from '../lib/imLink'
 import { newRequestId } from '../lib/requestId'
+import { canStartRfqFromStatus } from '../lib/rfqAssign'
 
 interface Msg { id?: string; role: 'user' | 'ai'; text: string; html: string; chart?: ChartSpec;
   state?: 'pending' | 'complete' | 'failed'; requestId?: string;
@@ -73,19 +75,34 @@ function applySession(detail: QaSessionDetail) {
   }
   historyReady.value = true; clearInquiry(); scrollDown()
 }
-async function openSession(id: string): Promise<boolean> {
-  if (disposed || sessionBusy.value) return false
+function openSession(id: string): Promise<boolean> { return selectSession(id) }
+function newChat(): Promise<boolean> { return selectSession(null) }
+
+async function selectSession(target: string | null): Promise<boolean> {
+  const creating = target === null
+  if (disposed || sessionBusy.value || (creating && listBusy.value)) return false
   const request = generation, selection = ++selectionRevision
+  const current = () => !disposed && request === generation && selection === selectionRevision
   sessionBusy.value = true; historyError.value = ''
   try {
-    const response = await bounded(signal => api.qaSession(id, signal))
-    if (disposed || request !== generation || selection !== selectionRevision) return false
-    if (!response.ok || response.data?.session?.id !== id || !Array.isArray(response.data.messages))
-      throw Error(response.hint || '会话历史读取失败，已保留当前会话')
-    applySession(response.data)
+    let id = target
+    if (id === null) {
+      const response = await bounded(signal => api.createQaSession(signal))
+      if (!current()) return false
+      if (!response.ok || !response.data?.id) throw Error(response.hint || '新会话创建失败')
+      const session = response.data
+      sessions.value = [session, ...sessions.value.filter(item => item.id !== session.id)]
+      id = session.id
+    }
+    const history = await bounded(signal => api.qaSession(id, signal))
+    if (!current()) return false
+    if (!history.ok || history.data?.session?.id !== id || !Array.isArray(history.data.messages))
+      throw Error(history.hint || (creating ? '新会话已创建，但历史读取失败；当前会话已保留' : '会话历史读取失败，已保留当前会话'))
+    applySession(history.data)
     return true
   } catch (e) {
-    if (!disposed && request === generation) historyError.value = e instanceof Error ? e.message : '读取会话失败，当前内容已保留'
+    const fallback = creating ? '新会话创建失败，当前内容已保留' : '读取会话失败，当前内容已保留'
+    if (!disposed && request === generation) historyError.value = e instanceof Error ? e.message : fallback
     return false
   } finally { if (selection === selectionRevision) sessionBusy.value = false }
 }
@@ -107,27 +124,6 @@ async function loadSessions(restoreLatest = false,more = false) {
   } catch (e) {
     if (!disposed && request === generation) historyError.value = e instanceof Error ? e.message : '会话列表读取失败'
   } finally { if (revision === listRevision) listBusy.value = false }
-}
-async function newChat(): Promise<boolean> {
-  if (disposed || sessionBusy.value || listBusy.value) return false
-  const request = generation, selection = ++selectionRevision
-  sessionBusy.value = true; historyError.value = ''
-  try {
-    const response = await bounded(signal => api.createQaSession(signal))
-    if (disposed || request !== generation || selection !== selectionRevision) return false
-    if (!response.ok || !response.data?.id) throw Error(response.hint || '新会话创建失败')
-    const session = response.data
-    sessions.value = [session, ...sessions.value.filter(item => item.id !== session.id)]
-    const history = await bounded(signal => api.qaSession(session.id, signal))
-    if (disposed || request !== generation || selection !== selectionRevision) return false
-    if (!history.ok || history.data?.session?.id !== session.id || !Array.isArray(history.data.messages))
-      throw Error(history.hint || '新会话已创建，但历史读取失败；当前会话已保留')
-    applySession(history.data)
-    return true
-  } catch (e) {
-    if (!disposed && request === generation) historyError.value = e instanceof Error ? e.message : '新会话创建失败，当前内容已保留'
-    return false
-  } finally { if (selection === selectionRevision) sessionBusy.value = false }
 }
 async function submitQuestion(value: QaRequestScope & {question: string}) {
   if (busy.value || sessionBusy.value || disposed || activeSession.value?.id !== value.session_id) return
@@ -188,8 +184,7 @@ async function configureInquiry(message: Msg) {
     const resolved = new Set(bonds.data.map(row => row.code))
     if (!bonds.ok || bonds.data.length !== codes.length || resolved.size !== codes.length || codes.some(code => !resolved.has(code)))
       throw Error(bonds.hint || '所选债券资料已变化，请重新查券')
-    const terminal = new Set(['待询价', '已放弃', '已撤价', '未成交', '已成交'])
-    if (bonds.data.some(row => row.hasActiveIntent || !terminal.has(row.status)))
+    if (bonds.data.some(row => row.hasActiveIntent || !canStartRfqFromStatus(row.status)))
       throw Error('所选债券已有未结束询价，请处理当前会话，避免重复发起。')
     if (!floors.ok) throw Error(floors.hint || '请先绑定本人账号，再设置询价策略')
     const saved: typeof savedFloors.value = {}
@@ -224,25 +219,9 @@ function scrollDown() { nextTick(() => box.value?.scrollTo({ top: box.value.scro
 <template>
   <main class="chat fade-up">
     <!-- 左:新会话 + 历史 -->
-    <aside class="side glass">
-      <div class="side-top">
-        <button class="new-chat" type="button" :disabled="sessionBusy || listBusy" @click="newChat">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
-          新会话
-        </button>
-        <p class="hint">会话与问答结果保存在服务端，仅本人可读取。</p>
-        <button class="history-refresh" type="button" :disabled="listBusy || sessionBusy" @click="loadSessions(!activeSession)">{{ listBusy ? '正在读取…' : '刷新会话列表' }}</button>
-        <p v-if="historyError" class="inquiry-error" role="alert">{{ historyError }}</p>
-        <p v-if="sessionBusy" class="hint" role="status">正在读取会话，成功后切换…</p>
-      </div>
-      <div class="conv-list">
-        <button v-for="session in sessions" :key="session.id" class="conv" type="button"
-          :class="{ active: activeSession?.id === session.id }" :aria-current="activeSession?.id === session.id ? 'page' : undefined"
-          :disabled="sessionBusy" :title="session.title || '新会话'" @click="openSession(session.id)">{{ session.title || '新会话' }}</button>
-        <p v-if="historyReady && !sessions.length" class="hint">暂无已保存的会话。</p>
-        <button v-if="nextSessionCursor" type="button" class="history-refresh" :disabled="listBusy||sessionBusy" @click="loadSessions(false,true)">加载更早会话</button>
-      </div>
-    </aside>
+    <QaSessionList :sessions="sessions" :active-id="activeSession?.id" :session-busy="sessionBusy" :list-busy="listBusy"
+      :history-ready="historyReady" :history-error="historyError" :next-session-cursor="nextSessionCursor" @create="newChat"
+      @refresh="loadSessions(!activeSession)" @more="loadSessions(false,true)" @open="openSession" />
 
     <!-- 右:聊天 -->
     <section class="main glass">
@@ -311,16 +290,7 @@ function scrollDown() { nextTick(() => box.value?.scrollTo({ top: box.value.scro
 
 <style scoped>
 .chat { max-width: 1440px; margin: 0 auto; padding: 26px 32px 30px; display: grid; grid-template-columns: 290px 1fr; gap: 20px; height: calc(100vh - 66px); box-sizing: border-box; }
-.side { border-radius: 18px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 8px 30px rgba(43,35,32,.06); }
-.side-top { padding: 16px 16px 12px; }
-.new-chat { cursor: pointer; width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px; border: 1px dashed rgba(176, 28, 36,.4); background: rgba(176, 28, 36,.05); color: #B01C24; padding: 11px; border-radius: 12px; font-family: inherit; font-size: 13.5px; font-weight: 600; letter-spacing: 1px; transition: all .2s; }
-.new-chat:hover { background: rgba(176, 28, 36,.1); box-shadow: 0 0 14px rgba(176, 28, 36,.2); }
-.hint { margin: 10px 2px 0; font-size: 11.5px; color: #A89C90; line-height: 1.5; }
-.conv-list { flex: 1; overflow-y: auto; padding: 0 10px 14px; display: flex; flex-direction: column; gap: 3px; }
-.conv { cursor: pointer; text-align: left; border: none; background: transparent; padding: 9px 12px; border-radius: 10px; font-family: inherit; font-size: 12.8px; color: #5C5148; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: all .18s; }
-.conv:hover { background: rgba(176, 28, 36,.07); color: #B01C24; }
-.conv.active { background:rgba(176,28,36,.1);color:#B01C24;font-weight:600; }
-.history-refresh,.conversation-heading button,.retry-question{font:inherit;font-size:12px;padding:6px 10px;border:1px solid #dacfc6;border-radius:7px;background:#fff;color:#5c5148;cursor:pointer}.history-refresh{margin-top:10px}.new-chat:disabled,.conv:disabled,.chip:disabled,.history-refresh:disabled{opacity:.5;cursor:not-allowed}.conversation-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 22px;border-bottom:1px solid rgba(176,28,36,.1);color:#5c5148}.conversation-heading b{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.conversation-heading button{flex-shrink:0}.retry-question{margin-top:8px}
+.conversation-heading button,.retry-question{font:inherit;font-size:12px;padding:6px 10px;border:1px solid #dacfc6;border-radius:7px;background:#fff;color:#5c5148;cursor:pointer}.chip:disabled{opacity:.5;cursor:not-allowed}.conversation-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 22px;border-bottom:1px solid rgba(176,28,36,.1);color:#5c5148}.conversation-heading b{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.conversation-heading button{flex-shrink:0}.retry-question{margin-top:8px}
 
 .main { border-radius: 18px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 8px 30px rgba(43,35,32,.06); min-width: 0; }
 .msgs { flex: 1; overflow-y: auto; padding: 28px 34px; display: flex; flex-direction: column; }
@@ -352,4 +322,23 @@ function scrollDown() { nextTick(() => box.value?.scrollTo({ top: box.value.scro
 .send { padding: 13px 30px; border-radius: 14px; font-size: 14px; font-weight: 600; letter-spacing: 3px; }
 .foot { margin: 9px auto 0; max-width: 960px; font-size: 11.5px; color: #A89C90; }
 .workflow-notice{font-size:11px;color:#8A7F76}.inquiry-candidates{display:grid;gap:10px;margin-top:14px;padding-top:12px;border-top:1px solid #e8e2dc;max-height:320px;overflow:auto}.inquiry-candidates label{display:flex;align-items:flex-start;gap:8px}.inquiry-candidates small{display:block;color:#8A7F76}.inquiry-candidates button{padding:8px 12px;border-radius:8px;cursor:pointer}.inquiry-candidates button:disabled,.send:disabled{opacity:.5;cursor:not-allowed}.inquiry-error{color:#a02e2e;font-size:12px}
+
+@media (max-width: 760px) {
+  /* 会话列表放在上方，正文和输入框共享余下空间；矮屏允许整页纵向滚动。 */
+  .chat {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    height: calc(100dvh - 66px);
+    min-height: 30rem;
+    padding: 12px;
+    gap: 10px;
+  }
+  .conversation-heading, .input-bar { padding: 10px 12px; }
+  .msgs { min-height: 0; padding: 14px 12px; }
+  .bubble { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .md-body { overflow-x: auto; }
+  .input-wrap { gap: 8px; }
+  .q-input { min-width: 0; }
+  .send { flex: none; padding: 11px 15px; }
+}
 </style>

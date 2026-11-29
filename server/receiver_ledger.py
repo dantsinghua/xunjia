@@ -6,7 +6,7 @@ non-transactional native action; uncertain claims are never blindly executed.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import wraps
 import hashlib
@@ -31,6 +31,22 @@ class ContextShapeError(ProtocolError):
 
 class ReplicaExpired(ProtocolError):
     """A locally owned data replica has reached its original deadline."""
+
+
+@contextmanager
+def _ledger_transaction(path):
+    """接收和传输账本都在正常退出时提交，中断时回滚并释放连接。"""
+    db = sqlite3.connect(path, timeout=30)
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA synchronous=FULL')
+    try:
+        yield db
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 _replica_locks = threading.local()
@@ -100,12 +116,13 @@ class _ReplicaBodies:
             raise ProtocolError('REPLICA_OWNER_SCOPE_MISMATCH')
         self.validate_scope(owner_scope, now, limit)
 
+    def owner_scope(self):
+        return dict(owner='qtrade-local', scope=self.scope, owner_user_id=self.binding.owner_user_id,
+                    workbench_id=self.binding.workbench_id, account_uid=self.binding.account_uid,
+                    channel=self.binding.channel)
+
     def validate_scope(self, owner_scope, now, limit):
-        expected = dict(owner='qtrade-local', scope=self.scope,
-                        owner_user_id=self.binding.owner_user_id,
-                        workbench_id=self.binding.workbench_id,
-                        account_uid=self.binding.account_uid, channel=self.binding.channel)
-        if owner_scope != expected:
+        if owner_scope != self.owner_scope():
             raise ProtocolError('REPLICA_OWNER_SCOPE_MISMATCH')
         self.check_path()
         if type(now) not in (int, float) or not math.isfinite(now) or type(limit) is not int or not 1 <= limit <= 10000:
@@ -142,9 +159,7 @@ class _ReplicaBodies:
         db.execute('''CREATE TABLE IF NOT EXISTS replica_provenance(
             scope TEXT,owner TEXT,table_name TEXT,row_id INTEGER,body_digest TEXT NOT NULL,source TEXT NOT NULL,
             PRIMARY KEY(scope,owner,table_name,row_id))''')
-        identity = canonical(dict(owner='qtrade-local', scope=self.scope,
-            owner_user_id=self.binding.owner_user_id, workbench_id=self.binding.workbench_id,
-            account_uid=self.binding.account_uid, channel=self.binding.channel)).decode()
+        identity = canonical(self.owner_scope()).decode()
         old = db.execute('SELECT identity FROM replica_policy WHERE scope=? AND owner=?',
                          (self.scope,self.binding.owner_user_id)).fetchone()
         if old and old[0] != identity:raise ProtocolError('REPLICA_OWNER_SCOPE_MISMATCH')
@@ -454,6 +469,21 @@ class _ReplicaBodies:
         value['_replica_expired'] = True
         return value
 
+    def require_policy(self, db, owner_scope):
+        policy = db.execute('SELECT identity FROM replica_policy WHERE scope=? AND owner=?',
+                            (self.scope, self.binding.owner_user_id)).fetchone()
+        if policy is None or policy[0] != canonical(owner_scope).decode():
+            raise ProtocolError('REPLICA_OWNER_SCOPE_MISMATCH')
+
+    def body_rows(self, db, *, publication, limit):
+        # 在线和离线沿用相同的逐表游标和顺序；每个调用方仍单独核验正文的来源。
+        columns = (('tx_event','data'), ('tx_message','data'), ('tx_publication','data'),
+                   ('tx_packet','blob'), ('ip_delivery','blob'), ('fg_download','blob')) if publication else (
+                   ('rx_command','command_json'), ('rx_deferred','data'))
+        for table, column in columns:
+            for row in self.scan(db, table, column, limit):
+                yield table, column, row
+
     def scan(self, db, table, column, limit):
         # Tables/columns are fixed literals supplied by the two ledger owners.
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():return []
@@ -507,6 +537,7 @@ def account_lock(path, binding: Binding, *, blocking=True):
 class ReceiverLedger:
     def __init__(self, path, binding: Binding, *, clock=time.time):
         self.path, self.binding, self.clock = Path(path), binding, clock
+        self.control_gate = None
         self.instance_id = uuid.uuid4().hex
         identity=[binding.workbench_id,binding.account_uid]
         if getattr(binding,'channel','qidian')!='qidian':identity.append(binding.channel)
@@ -547,38 +578,28 @@ class ReceiverLedger:
         with self._db() as db:
             db.execute('BEGIN IMMEDIATE')
             self._replicas.register(db, source_deadlines, now)
-            for table,column in (('rx_command','command_json'),('rx_deferred','data')):
-                for row in self._replicas.scan(db, table, column, limit):
-                    data=json.loads(row[column])
-                    if data.get('_replica_expired'):continue
-                    if table=='rx_command':
-                        owned=all(data.get(key, 'qidian' if key=='channel' else None)==getattr(self.binding,key)
-                                  for key in ('owner_user_id','workbench_id','account_uid','channel'))
-                        source='command:'+row['command_id']
-                    else:
-                        owner=db.execute('SELECT owner FROM rx_replica_owner WHERE scope=? AND event_id=?',
-                                         (self.scope,row['event_id'])).fetchone()
-                        owned=owner is not None and owner['owner']==self.binding.owner_user_id
-                        source='event:'+row['event_id']
-                    if not owned:
-                        counts['unverified']+=1;continue
-                    self._replicas.scrub_one(db,table,column,row,source,data,now,limit,counts)
+            for table, column, row in self._replicas.body_rows(db, publication=False, limit=limit):
+                data=json.loads(row[column])
+                if data.get('_replica_expired'):continue
+                if table=='rx_command':
+                    owned=all(data.get(key, 'qidian' if key=='channel' else None)==getattr(self.binding,key)
+                              for key in ('owner_user_id','workbench_id','account_uid','channel'))
+                    source='command:'+row['command_id']
+                else:
+                    owner=db.execute('SELECT owner FROM rx_replica_owner WHERE scope=? AND event_id=?',
+                                     (self.scope,row['event_id'])).fetchone()
+                    owned=owner is not None and owner['owner']==self.binding.owner_user_id
+                    source='event:'+row['event_id']
+                if not owned:
+                    counts['unverified']+=1;continue
+                self._replicas.scrub_one(db,table,column,row,source,data,now,limit,counts)
         self._replicas._retention_active = True
         return counts
 
     @contextmanager
     def _db(self):
-        db = sqlite3.connect(self.path, timeout=30)
-        db.row_factory = sqlite3.Row
-        db.execute('PRAGMA synchronous=FULL')
-        try:
+        with _ledger_transaction(self.path) as db:
             yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
     def _account_lock(self):
         return self._replicas.lock()
@@ -839,6 +860,22 @@ class ReceiverLedger:
             row=db.execute('SELECT fence_id,version FROM rx_event_fence WHERE scope=? AND event_id=?',(self.scope,event_id)).fetchone()
         return {'manual_fence_id':row['fence_id'],'manual_fence_version':row['version']} if row else {}
 
+    def frozen_out(self, event_id):
+        """Read the existing native fact; never synthesize or relax stage_out."""
+        with self._db() as db:
+            row=db.execute('SELECT data FROM rx_deferred WHERE scope=? AND event_id=?',
+                           (self.scope,event_id)).fetchone()
+            if row is None:
+                raise ProtocolError('NATIVE_FROZEN_FACT_UNAVAILABLE')
+            data=json.loads(row['data'])
+            if self._replicas.blocked(db,'event:'+event_id,self.clock()):
+                raise ProtocolError('NATIVE_FROZEN_FACT_UNAVAILABLE')
+            owner=db.execute('SELECT fingerprint FROM rx_replica_owner WHERE scope=? AND event_id=?',
+                             (self.scope,event_id)).fetchone()
+            if owner and owner['fingerprint']!=digest({k:v for k,v in data.items() if k!='source_command_id'}):
+                raise ProtocolError('NATIVE_FROZEN_FACT_UNAVAILABLE')
+            return data
+
     def stage_out(self, data, wait_seconds):
         """Freeze a native out classification; pending rows hold subsequent auto sends."""
         # Native send may await this echo on another thread while holding the
@@ -943,6 +980,9 @@ class ReceiverLedger:
             return self._record(db,command,fingerprint,'cancelled','newer-native-message-awaiting-analysis')
         return None
 
+    def _execution_gate(self, command):
+        return self.control_gate(command) if self.control_gate else nullcontext(True)
+
     def permission(self, command):
         """Read-only guard for Bus/UI immediately before the native send action.
 
@@ -951,7 +991,8 @@ class ReceiverLedger:
         A later race cannot be claimed atomically cancelled across OSS/IM.
         """
         fingerprint=self._fingerprint(command)
-        with self._db() as db:
+        with self._execution_gate(command) as allowed, self._db() as db:
+            if not allowed:return False
             db.execute('BEGIN')
             if self._replicas.blocked(db,'command:'+command['command_id'],self.clock()):return False
             if not self._epoch_permitted(db, command):return False
@@ -997,7 +1038,7 @@ class ReceiverLedger:
             held=self._hold(db,command,fingerprint)
             if held:return held
         with self._account_lock():
-            with self._db() as db:
+            with self._execution_gate(command) as allowed, self._db() as db:
                 db.execute('BEGIN IMMEDIATE')
                 row = db.execute('SELECT * FROM rx_command WHERE scope=? AND command_id=?', (self.scope, command['command_id'])).fetchone()
                 tomb = db.execute('SELECT * FROM rx_tombstone WHERE scope=? AND command_id=?', (self.scope, command['command_id'])).fetchone()
@@ -1013,6 +1054,10 @@ class ReceiverLedger:
                     return self._record(db, command, fingerprint, 'cancelled', 'stale-control-version')
                 if tomb:
                     return self._record(db, command, fingerprint, 'cancelled', 'durable-cancellation-tombstone')
+                if not allowed:
+                    # Let the bridge commit the controlling record and then
+                    # retry this unclaimed source without invoking native IM.
+                    return result(command,'pending','local-control-awaiting-application')
                 if command['expires_at'] <= self.clock():
                     return self._record(db, command, fingerprint, 'failed', 'command-expired-before-execution')
                 held=self._hold(db,command,fingerprint)

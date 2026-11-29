@@ -65,26 +65,22 @@ def _nodes(text):
             tokens.extend(token)
         else:
             tokens.append(token)
-    index = [0]
+    stream = iter(tokens)
     def parse(nested=False):
         result, head = [], []
-        while index[0] < len(tokens):
-            value = tokens[index[0]]
-            index[0] += 1
+        for value in stream:
             if value == '}':
                 if head or not nested:
                     raise MaintenanceError('NGINX_CONFIG_PARSE_FAILED')
                 return result
-            if value == ';':
-                if not head:
-                    raise MaintenanceError('NGINX_CONFIG_PARSE_FAILED')
-                result.append((head, None)); head = []
-            elif value == '{':
-                if not head:
-                    raise MaintenanceError('NGINX_CONFIG_PARSE_FAILED')
-                result.append((head, parse(True))); head = []
-            else:
+            if value not in (';', '{'):
                 head.append(value)
+                continue
+            if not head:
+                raise MaintenanceError('NGINX_CONFIG_PARSE_FAILED')
+            body = parse(True) if value == '{' else None
+            result.append((head, body))
+            head = []
         if head or nested:
             raise MaintenanceError('NGINX_CONFIG_PARSE_FAILED')
         return result
@@ -96,12 +92,10 @@ def parse_mapping(dump, main, prefix):
     matches = list(re.finditer(r'^# configuration file (/.+):\s*$', dump, re.M))
     if not matches:
         raise MaintenanceError('NGINX_CONFIG_DUMP_UNRECOGNIZED')
-    documents = {}
-    for i, match in enumerate(matches):
-        path = match[1]
-        if path in documents:
-            raise MaintenanceError('NGINX_CONFIG_DUPLICATE_DUMP')
-        documents[path] = dump[match.end():matches[i + 1].start() if i + 1 < len(matches) else len(dump)]
+    ends = [match.start() for match in matches[1:]] + [len(dump)]
+    documents = {match[1]: dump[match.end():end] for match, end in zip(matches, ends)}
+    if len(documents) != len(matches):
+        raise MaintenanceError('NGINX_CONFIG_DUPLICATE_DUMP')
     if main not in documents:
         raise MaintenanceError('NGINX_MAIN_CONFIG_NOT_PROVEN')
     def expand(path, stack):
@@ -166,51 +160,48 @@ def parse_mapping(dump, main, prefix):
     return {'mappings': mappings, 'local_addresses': local_addresses, 'config_sha256': fingerprint}
 
 
+def _unit_command(properties, field):
+    error = 'NGINX_' + field.upper() + '_UNRECOGNIZED'
+    match = re.fullmatch(r'\{ path=(/[^ ;]+) ; argv\[\]=(.*?) ; ignore_errors=(?:yes|no) ; .*\}', properties.get(field, ''))
+    if not match:
+        raise MaintenanceError(error)
+    binary, raw = match.groups()
+    if field == 'ExecStart' and (Path(binary).name != 'nginx' or not Path(binary).is_absolute()):
+        raise MaintenanceError(error)
+    args = shlex.split(raw.replace('-g daemon on; master_process on;', '-g "daemon on; master_process on;"'))
+    if not args or args[0] != binary:
+        raise MaintenanceError(error)
+    return binary, args
+
+
+def _nginx_options(args, allowed, error):
+    options = {}
+    for index in range(1, len(args), 2):
+        flag = args[index]
+        if flag not in allowed or flag in options or index + 1 == len(args):
+            raise MaintenanceError(error)
+        options[flag] = args[index + 1]
+    return options
+
+
 def parse_unit(properties):
     fields = dict(line.split('=', 1) for line in properties.splitlines() if '=' in line)
     if fields.get('LoadState') != 'loaded' or fields.get('ActiveState') not in ('active', 'inactive', 'failed'):
         raise MaintenanceError('NGINX_UNIT_NOT_STABLE')
-    start = fields.get('ExecStart', '')
-    match = re.fullmatch(r'\{ path=(/[^ ;]+) ; argv\[\]=(.*?) ; ignore_errors=(?:yes|no) ; .*\}', start)
-    if not match:
-        raise MaintenanceError('NGINX_EXECSTART_UNRECOGNIZED')
-    binary, raw = match.groups()
-    if Path(binary).name != 'nginx' or not Path(binary).is_absolute():
-        raise MaintenanceError('NGINX_EXECSTART_UNRECOGNIZED')
-    raw = raw.replace('-g daemon on; master_process on;', '-g "daemon on; master_process on;"')
-    args = shlex.split(raw)
-    if not args or args[0] != binary:
-        raise MaintenanceError('NGINX_EXECSTART_UNRECOGNIZED')
-    options = {}
-    index = 1
-    while index < len(args):
-        flag = args[index]
-        if flag not in ('-c', '-p', '-g') or flag in options or index + 1 == len(args):
-            raise MaintenanceError('NGINX_EXECSTART_OPTIONS_UNREVIEWED')
-        options[flag] = args[index + 1]; index += 2
+    binary, args = _unit_command(fields, 'ExecStart')
+    options = _nginx_options(args, ('-c', '-p', '-g'), 'NGINX_EXECSTART_OPTIONS_UNREVIEWED')
     if '-g' in options and options['-g'] != 'daemon on; master_process on;':
         raise MaintenanceError('NGINX_GLOBAL_OPTIONS_UNREVIEWED')
     for flag in ('-c', '-p'):
         if flag in options and not Path(options[flag]).is_absolute():
             raise MaintenanceError('NGINX_ABSOLUTE_CONFIG_REQUIRED')
-    reload_match = re.fullmatch(r'\{ path=(/[^ ;]+) ; argv\[\]=(.*?) ; ignore_errors=(?:yes|no) ; .*\}', fields.get('ExecReload', ''))
-    if not reload_match:
-        raise MaintenanceError('NGINX_EXECRELOAD_UNRECOGNIZED')
-    reload_binary, reload_raw = reload_match.groups()
-    reload_args = shlex.split(reload_raw.replace('-g daemon on; master_process on;', '-g "daemon on; master_process on;"'))
-    if not reload_args or reload_args[0] != reload_binary:
-        raise MaintenanceError('NGINX_EXECRELOAD_UNRECOGNIZED')
+    reload_binary, reload_args = _unit_command(fields, 'ExecReload')
     if reload_binary in ('/bin/kill', '/usr/bin/kill'):
         if reload_args[1:] not in (['-s', 'HUP', '$MAINPID'], ['-HUP', '$MAINPID'],
                                   ['-s', 'HUP', '${MAINPID}'], ['-HUP', '${MAINPID}']):
             raise MaintenanceError('NGINX_EXECRELOAD_UNRECOGNIZED')
     elif reload_binary == binary:
-        reload_options = {}
-        for index in range(1, len(reload_args), 2):
-            flag = reload_args[index]
-            if flag not in ('-g', '-p', '-c', '-s') or flag in reload_options or index + 1 >= len(reload_args):
-                raise MaintenanceError('NGINX_EXECRELOAD_UNRECOGNIZED')
-            reload_options[flag] = reload_args[index + 1]
+        reload_options = _nginx_options(reload_args, ('-g', '-p', '-c', '-s'), 'NGINX_EXECRELOAD_UNRECOGNIZED')
         if reload_options.pop('-s', None) != 'reload' or reload_options != options:
             raise MaintenanceError('NGINX_EXECRELOAD_CONFIG_MISMATCH')
     else:

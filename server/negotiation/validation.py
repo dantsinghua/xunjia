@@ -117,6 +117,23 @@ def _literal_quote_quantities(text, bond_codes):
         yield ('bid' if side[1].lower() in ('收', '买', 'bid') else 'ofr'), amount
 
 
+def member_mentions(text, aliases, flags=0):
+    """Return source spans only for aliases belonging to one member in this snapshot."""
+    for alias, members in aliases.items():
+        if len(members) == 1:
+            pattern = r'(?<![a-z0-9])' + re.escape(alias) + r'(?![a-z0-9])'
+            for match in re.finditer(pattern, text, flags):
+                yield match.start(), match.end(), next(iter(members))
+
+
+def member_regions(text, marks, member_id):
+    """Stretch each ordered member anchor to the next different member."""
+    if not marks:
+        return [(0, len(text))]
+    return [(start, next((other for other, owner in marks[index+1:] if owner != member_id), len(text)))
+            for index, (start, owner) in enumerate(marks) if owner == member_id]
+
+
 def validate_observation(snapshot, observation, aliases, *, raw_price=None):
     """Check the model's field evidence against actual, bond-scoped fragments.
 
@@ -147,32 +164,19 @@ def validate_observation(snapshot, observation, aliases, *, raw_price=None):
         excerpts.setdefault(seg['message_id'], []).append(seg['text'])
 
     def hits(text):
-        result = []
-        for alias, members in aliases.items():
-            if len(members) != 1:
-                continue
-            for match in re.finditer(r'(?<![a-z0-9])'+re.escape(alias)+r'(?![a-z0-9])', text.casefold()):
-                result.append((match.start(), match.end(), next(iter(members))))
-        return sorted(result)
+        return sorted(member_mentions(text.casefold(), aliases))
 
     def source_parts(ref, *, preserve_prefix=False):
         message = known.get(ref)
         if not message:
             raise InvalidFact('Evidence is outside the supplied actual context')
-        anchors = hits(message['text'])
-        if not anchors:
-            return [message['text']]
-        selected = []
-        for i, (start, _end, target) in enumerate(anchors):
-            if target != mid:
-                continue
-            end = next((p for p, _q, m in anchors[i+1:] if m != mid), len(message['text']))
-            clause = max((message['text'].rfind(mark, 0, start) for mark in ';；。\n'), default=-1)+1
-            prefix = message['text'][clause:start] if preserve_prefix else ''
-            selected.append(prefix+message['text'][start:end])
-        if not selected:
+        text = message['text']
+        regions = member_regions(text, [(start, owner) for start, _, owner in hits(text)], mid)
+        if not regions:
             raise InvalidFact('Evidence explicitly names another bond')
-        return selected
+        if preserve_prefix:
+            regions = [(max(text.rfind(mark, 0, start) for mark in ';；。\n') + 1, end) for start, end in regions]
+        return [text[start:end] for start, end in regions]
 
     def clarified_member(ref):
         return any(c['message_id'] == ref and mid in c['member_ids'] and
@@ -180,21 +184,19 @@ def validate_observation(snapshot, observation, aliases, *, raw_price=None):
                    for c in snapshot.get('corrections', []))
 
     def parts(ref):
-        message = known.get(ref)
-        if not message:
-            raise InvalidFact('Evidence is outside the supplied actual context')
-        if ref in excerpts:
-            selected = excerpts[ref]
-            clarified = clarified_member(ref)
-            for fragment in selected:
-                owners = {m for _a, _b, m in hits(fragment)}
-                if owners and owners != {mid}:
-                    raise InvalidFact('Fragment explicitly belongs to a different bond')
-                whole_owners = {m for _a, _b, m in hits(message['text'])}
-                if len(whole_owners) > 1 and not owners and not clarified:
-                    raise InvalidFact('Multibond fragment needs its explicit bond anchor')
-            return selected
-        return source_parts(ref)
+        if ref not in excerpts:
+            return source_parts(ref)
+        message = known[ref]
+        selected = excerpts[ref]
+        clarified = clarified_member(ref)
+        for fragment in selected:
+            owners = {m for _a, _b, m in hits(fragment)}
+            if owners and owners != {mid}:
+                raise InvalidFact('Fragment explicitly belongs to a different bond')
+            whole_owners = {m for _a, _b, m in hits(message['text'])}
+            if len(whole_owners) > 1 and not owners and not clarified:
+                raise InvalidFact('Multibond fragment needs its explicit bond anchor')
+        return selected
 
     def texts(field, *, inbound_only=False):
         refs = evidence.get(field)
@@ -209,6 +211,11 @@ def validate_observation(snapshot, observation, aliases, *, raw_price=None):
     incoming_refs={ref for refs in evidence.values() for ref in refs
                    if known.get(ref,{}).get('direction')=='in'}
     latest=max((known[ref]['ingest_revision'] for ref in incoming_refs),default=-1)
+    def latest_source_texts(refs):
+        for ref in refs:
+            if known[ref]['direction'] == 'in' and known[ref]['ingest_revision'] == latest:
+                yield from source_parts(ref, preserve_prefix=True)
+
     latest_text='\n'.join(part for ref in incoming_refs if known[ref]['ingest_revision']==latest for part in parts(ref))
     # Preserve contextual classification supplied by the model; these narrow
     # checks only reject an explicit incompatible claim. They never infer FINAL.
@@ -267,13 +274,10 @@ def validate_observation(snapshot, observation, aliases, *, raw_price=None):
         literal = raw_price or changes['price']
         notation = literal.get('notation', 'ABSOLUTE')
         if notation == 'ABSOLUTE' and changes['price']['kind'] == 'YIELD' and changes.get('assertion', 'QUOTE') == 'QUOTE':
-            for ref in evidence.get('price', []):
-                if known[ref]['direction'] != 'in' or known[ref]['ingest_revision'] != latest:
-                    continue
-                for text in source_parts(ref, preserve_prefix=True):
-                    adopted = _explicit_adoption(text, tuple(aliases))
-                    if adopted is not None and adopted[1] == side and adopted[0] != value:
-                        raise InvalidFact('Selected price contradicts the explicitly adopted current price')
+            for text in latest_source_texts(evidence.get('price', [])):
+                adopted = _explicit_adoption(text, tuple(aliases))
+                if adopted is not None and adopted[1] == side and adopted[0] != value:
+                    raise InvalidFact('Selected price contradicts the explicitly adopted current price')
         candidates = []
         outbound_parts = {part for ref in evidence['price'] if known[ref]['direction']=='out' for part in parts(ref)}
         for text in texts('price'):
@@ -285,19 +289,17 @@ def validate_observation(snapshot, observation, aliases, *, raw_price=None):
                 candidates.append(raw)
         expected = number(literal['value']) if notation != 'ABSOLUTE' else value
         if notation == 'ABSOLUTE':
-            for ref in evidence.get('price', []):
-                if known[ref]['direction']!='in' or known[ref]['ingest_revision']!=latest:continue
-                for text in source_parts(ref, preserve_prefix=True):
-                    relative=[(a,b) for a,b,_v in valuation_offset_spans(text)
-                              if token_side(text,a,b) in (None,side)]
-                    absolute=economics(text,bond_codes=tuple(aliases),identifiers=identifiers)[0]
-                    # Unsupported numeric copies keep the established evidence
-                    # error (also used by the bounded repair contract). This
-                    # additional guard only handles a stale loaded absolute.
-                    if (relative and any(rounded_yield(raw)==expected for raw in candidates)
-                            and not any(rounded_yield(raw)==expected and token_side(text,a,b) in (None,side)
-                                        for raw,a,b in absolute)):
-                        raise InvalidFact('Current valuation-relative price cannot be replaced by an old absolute yield')
+            for text in latest_source_texts(evidence.get('price', [])):
+                relative=[(a,b) for a,b,_v in valuation_offset_spans(text)
+                          if token_side(text,a,b) in (None,side)]
+                absolute=economics(text,bond_codes=tuple(aliases),identifiers=identifiers)[0]
+                # Unsupported numeric copies keep the established evidence
+                # error (also used by the bounded repair contract). This
+                # additional guard only handles a stale loaded absolute.
+                if (relative and any(rounded_yield(raw)==expected for raw in candidates)
+                        and not any(rounded_yield(raw)==expected and token_side(text,a,b) in (None,side)
+                                    for raw,a,b in absolute)):
+                    raise InvalidFact('Current valuation-relative price cannot be replaced by an old absolute yield')
         if notation == 'CHINABOND_BP':
             offsets=[]
             for text in texts('price'):
@@ -363,9 +365,7 @@ def validate_observation(snapshot, observation, aliases, *, raw_price=None):
         # History can supply a referenced quantity, but cannot override an
         # explicitly different current lot. Read the actual scoped source;
         # cropped model segments must not hide that contradiction.
-        current_amounts = {value for ref in incoming_refs
-                           if known[ref]['ingest_revision'] == latest
-                           for text in source_parts(ref, preserve_prefix=True)
+        current_amounts = {value for text in latest_source_texts(incoming_refs)
                            for direction, value in _literal_quote_quantities(text, tuple(aliases))
                            if direction == side}
         if current_amounts and amount not in current_amounts:

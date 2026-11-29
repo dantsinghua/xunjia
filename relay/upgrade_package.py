@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import math
+from pathlib import PurePosixPath
 import re
 import stat
 import time
@@ -22,6 +23,15 @@ MAX_MANIFEST_BYTES = 16384
 MAX_AGE_SECONDS = 30 * 86400
 _HEX = re.compile(r'[0-9a-f]{64}')
 _FIELDS = {'schema', 'site_id', 'target_build', 'base_builds', 'upgrade_sha256', 'created_at', 'expires_at'}
+# Signing also runs against older releases which do not ship this verifier's
+# deployment modules. Keep the standalone consumer policy covered by the same contract test.
+_RELEASE_CONFIG = frozenset({
+    'config/xunjia.env.example', 'config/README.md', 'config/institution-connection.example.json',
+    'config/institution-auth.example.yaml', 'config/bond-dictionary.mysql.example.json',
+    'config/bond-dictionary.file.example.json', 'config/qt-connection.example.json',
+    'config/qt-journal.example.json', 'config/aggregation-measurement.json',
+    'config/aggregation-profile.measured.json',
+})
 
 
 class UpgradePackageError(ValueError):
@@ -65,6 +75,23 @@ def capsule_metadata(source: bytes) -> dict:
         _require(isinstance(bases, dict) and 1 <= len(bases) <= 100, 'UPGRADE_CAPSULE_INVALID')
         _require(all(isinstance(k, str) and _HEX.fullmatch(k) and isinstance(v, str) and _HEX.fullmatch(v)
                      for k, v in bases.items()), 'UPGRADE_CAPSULE_INVALID')
+        files = meta.get('files', {})
+        _require(isinstance(files, dict), 'UPGRADE_CAPSULE_INVALID')
+        # Inspect the literal file table and the actual payload keys before
+        # signing or accepting the ZIP. No embedded program is executed.
+        for name in files:
+            _require(isinstance(name, str) and bool(name) and '\\' not in name and
+                     PurePosixPath(name).as_posix() == name and not PurePosixPath(name).is_absolute()
+                     and '..' not in PurePosixPath(name).parts, 'UPGRADE_CAPSULE_INVALID')
+            _require(not name.startswith('config/') or name in _RELEASE_CONFIG, 'UPGRADE_CAPSULE_SITE_CONFIG')
+        payloads = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == 'PAYLOAD' for t in node.targets)]
+        _require(len(payloads) <= 1 and (not files or payloads), 'UPGRADE_CAPSULE_INVALID')
+        if payloads:
+            _require(isinstance(payloads[0], ast.Dict), 'UPGRADE_CAPSULE_INVALID')
+            for key in payloads[0].keys:
+                _require(isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value in files,
+                         'UPGRADE_CAPSULE_INVALID')
         return {'target_build': meta['build_id'], 'base_builds': sorted(set(bases.values()))}
     except UpgradePackageError:
         raise

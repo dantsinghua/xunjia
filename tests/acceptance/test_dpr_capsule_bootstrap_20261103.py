@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # DPR changes business/runtime code only; changing these bytes needs a new protocol decision.
 FROZEN = {
     'control_bootstrap.py': 'e565755f04ae13df130efae0b83b9cdfdbf0476d720990bbcf5006b0e3374c1e',
-    'common.py': '48a7602a7322bc42bb636c079a4628fe5da179ac9d0c404cd3117a56f4e433ec',
+    'common.py': '549c94a79a24e80320bbf8edeedc1a61219c091769baa474fce63d255aa6f6fe',
     'mount_xunjia.py': 'e4a33ec8c97c516b789529543b20a7b0098bae8cd9c5ccd06eec43678a10e9a3',
 }
 

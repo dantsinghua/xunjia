@@ -16,7 +16,8 @@ def _parts(body):
     return out
 def contract(mysql):
     tables={}
-    for ddl in statements(mysql):
+    definitions = statements(mysql)
+    for ddl in definitions:
         if not ddl.startswith('CREATE TABLE'): continue
         table=re.search(r'CREATE TABLE IF NOT EXISTS (\w+)',ddl).group(1)
         body=ddl[ddl.index('(')+1:ddl.rfind(')')]
@@ -29,14 +30,12 @@ def contract(mysql):
             if composite:
                 unique.append(tuple(x.strip() for x in composite[1].split(',')));continue
             col=re.match(r'(\w+)\s+(VARCHAR\(\d+\)|BIGINT|INTEGER|DOUBLE|LONGTEXT|TEXT)',part)
-            if col is None:
-                col=re.match(r'(\w+)\s+(VARCHAR\(\d+\)|BIGINT|INTEGER|DOUBLE|LONGTEXT|TEXT)',part)
             if col is None: raise ValueError('Invalid generated schema column')
             columns[col[1]]=col[2].lower().replace('integer','int')
             if 'PRIMARY KEY' in part or 'UNIQUE' in part: unique.append((col[1],))
         tables[table]={'columns':columns,'unique':unique,'secondary':secondary}
     if not mysql:
-        for ddl in statements(False):
+        for ddl in definitions:
             match=re.match(r'CREATE INDEX IF NOT EXISTS (\w+) ON (\w+) \(([^)]+)\)',ddl)
             if match: tables[match[2]]['secondary'][match[1]]=tuple(x.strip() for x in match[3].split(','))
     return tables

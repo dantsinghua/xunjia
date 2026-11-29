@@ -5,37 +5,27 @@ UNKNOWN outcomes and unacknowledged inputs are never removed here.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
-import sqlite3
 import time
+
+from .db import sqlite_rows
+from .retention_cursor import scan_window
 
 DOWNLOAD_RETENTION_DAYS = 30
 DOWNLOAD_RETENTION_SECONDS = DOWNLOAD_RETENTION_DAYS * 86400
 
 
 def _safe_path(path: Path, root: Path) -> bool:
-    if path.is_symlink() or not path.is_file():
-        return False
-    if not path.resolve().is_relative_to(root.resolve()):
-        return False
-    return not any(parent.is_symlink() for parent in (path.parent, *path.parents))
+    return (not path.is_symlink() and path.is_file() and path.resolve().is_relative_to(root.resolve())
+            and not any(parent.is_symlink() for parent in (path.parent, *path.parents)))
 
 
-@contextmanager
 def _journal(path):
-    db = sqlite3.connect(Path(path).absolute().as_uri() + '?mode=rw', uri=True, timeout=1)
-    db.row_factory = sqlite3.Row
-    try:
-        db.execute('PRAGMA synchronous=FULL')
-        with db:
-            yield db
-    finally:
-        db.close()
+    return sqlite_rows(Path(path).absolute().as_uri() + '?mode=rw', uri=True, timeout=1, full_sync=True)
 
 
 def _schema(db):
@@ -55,19 +45,11 @@ def _stamp(value):
 def _candidates(db, source, stamp_column, now, limit):
     # Source and column are fixed internal literals, never request parameters.
     cursor = db.execute('SELECT seq,ceiling FROM download_retention_cursor WHERE source=?', (source,)).fetchone()
-    position = cursor['seq'] if cursor else 0
-    ceiling = cursor['ceiling'] if cursor else None
-    if ceiling is None or position >= ceiling:
-        position = 0
-        ceiling = db.execute('SELECT COALESCE(MAX(seq),0) FROM ' + source).fetchone()[0]
     fields = 'seq,state,scope,received_at' if source == 'fg_download' else 'seq,state,at'
     if stamp_column not in {row[1] for row in db.execute('PRAGMA table_info(' + source + ')')}:
         fields = fields.replace(',' + stamp_column, '')
     query = f'SELECT {fields} FROM {source} WHERE blob IS NOT NULL AND seq>? AND seq<=? ORDER BY seq LIMIT ?'
-    rows = db.execute(query, (position, ceiling, limit)).fetchall()
-    if not rows and position:
-        ceiling = db.execute('SELECT COALESCE(MAX(seq),0) FROM ' + source).fetchone()[0]
-        rows = db.execute(query, (0, ceiling, limit)).fetchall()
+    rows, ceiling = scan_window(db, cursor, 'SELECT COALESCE(MAX(seq),0) FROM ' + source, query, limit)
     for row in rows:
         db.execute('INSERT OR IGNORE INTO download_retention(source,seq,observed_at) VALUES(?,?,?)',
                    (source, row['seq'], now))

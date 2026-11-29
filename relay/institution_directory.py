@@ -102,7 +102,9 @@ class InstitutionDirectory:
         return True
 
     def _input(self, seq, path, blob):
-        value=self._decode(blob)
+        self._apply_input(seq, path, self._decode(blob))
+
+    def _apply_input(self, seq, path, value):
         operation=value["payload"].get("op")
         expected=(DIRECTORY_PATH if operation=="directory" else ORGANIZATION_PATH if operation=="organization" else account_paths(value["workbench_id"],value["account_uid"],channel=value.get("channel", "qidian"))["friends_path"])
         if path!=expected:raise ProtocolError("DIRECTORY_PHYSICAL_PATH_MISMATCH")

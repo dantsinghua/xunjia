@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from playwright.sync_api import expect
 import importlib.util
 ROOT=Path(__file__).resolve().parents[2]
@@ -47,19 +48,38 @@ def test_slow_rest_preserves_newer_real_websocket_quote(ui):
     page.clock.install()
     page.add_init_script('window.SharedWorker=undefined;window.Worker=undefined;')
     row={'code':'SYNTH.IB','name':'时序合成券','bondUniCode':'uni-test','flowId':10,'status':'待询价','ob':2.0,'oo':2.1,'tags':[]}
-    held=[];sockets=[]
-    page.route('**/api/bonds?*',lambda r:fulfill(r,{'ok':True,'data':[row],'total':1,'hasMore':False,'source':'public'}))
-    page.route('**/api/bonds/resolve',lambda r:held.append(r))
+    held=[];subscribed=[]
+    park=False
+    def get(route):
+        assert parse_qs(urlsplit(route.request.url).query)['before'] == ['0']
+        if park:
+            held.append(route)
+        else:
+            fulfill(route,{'ok':True,'data':[row],'total':1,'hasMore':False,'source':'public'})
+    page.route('**/api/bonds?*',get)
     def socket(ws):
-        sockets.append(ws)
-        ws.on_message(lambda raw:ws.send(json.dumps({'op':'auth','ok':True})) if json.loads(raw)['op']=='auth' else None)
+        def received(raw):
+            msg=json.loads(raw)
+            if msg['op']=='auth':
+                ws.send(json.dumps({'op':'auth','ok':True}))
+            elif msg['op']=='sub' and 'bond-all' in msg['groups']:
+                subscribed.append(ws)
+        ws.on_message(received)
     page.route_web_socket('**/ws/quote',socket)
-    page.goto(url+'/#/quote');page.wait_for_timeout(600);page.clock.run_for(4000);page.wait_for_timeout(150)
-    assert held and sockets
-    sockets[0].send(json.dumps({'op':'batch','group':'bond-all','items':[{'u':'uni-test','f':30,'t':1800000000000,'bb':3.3}]}))
+    page.goto(url+'/#/quote')
+    page.clock.run_for(1600)
+    expect(page.locator('.mkt-row')).to_contain_text('2.0000')
+    park=True
+    page.clock.run_for(4000)
+    assert len(held)==1 and subscribed
+    subscribed[-1].send(json.dumps({'op':'batch','group':'bond-all','items':[{'u':'uni-test','f':30,'t':1000,'bb':3.3}]}))
     page.clock.run_for(600)
     expect(page.locator('.mkt-row')).to_contain_text('3.3000')
-    fulfill(held.pop(0),{'ok':True,'data':[{**row,'flowId':20,'ob':2.2}]})
+    with page.expect_response(lambda r: r.request.method=='GET' and urlsplit(r.url).path=='/api/bonds'
+                              and parse_qs(urlsplit(r.url).query).get('before')==['0']) as completed:
+        fulfill(held.pop(0),{'ok':True,'data':[{**row,'flowId':20,'ob':2.2}],'total':1,'hasMore':False,'source':'public'})
+    assert completed.value.status==200
+    page.clock.run_for(100)
     expect(page.locator('.mkt-row')).to_contain_text('3.3000')
     expect(page.locator('.mkt-row')).not_to_contain_text('2.2000')
 

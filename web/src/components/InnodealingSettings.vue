@@ -132,8 +132,8 @@ h3{margin:8px 0 14px}p{line-height:1.7;color:#70665e}.summary,.counts{display:fl
 fieldset{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:0;border:0;margin:18px 0}
 label{display:flex;flex-direction:column;gap:8px;font-weight:600}.wide{grid-column:1/-1}
 input{box-sizing:border-box;width:100%;min-height:42px;border:1px solid #d9d0c8;border-radius:7px;padding:10px 12px;background:white;font:inherit;font-weight:400}input:focus{outline:2px solid #b01c24;outline-offset:1px}
-.controls{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0}button{min-height:36px;padding:7px 14px;border-radius:8px;font:inherit;line-height:1.5;cursor:pointer}button:disabled{opacity:.5;cursor:not-allowed}
-.error{color:#a02e2e}.warning{color:#885600}.hint{font-size:13px}.probe{padding:12px;border:1px solid #ded7cf;border-radius:8px;margin:12px 0}.counts{font-size:13px}
+.controls{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0}.hint{font-size:13px}.probe{padding:12px;border:1px solid #ded7cf;border-radius:8px;margin:12px 0}.counts{font-size:13px}
 @media(max-width:720px){fieldset{grid-template-columns:1fr}}
 fieldset>label{min-width:0}p,.summary span,.counts span{overflow-wrap:anywhere}
 </style>
+<style scoped src="./settingsControls.css"></style>

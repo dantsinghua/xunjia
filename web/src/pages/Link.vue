@@ -29,6 +29,7 @@ const detailPane = ref<HTMLElement | null>(null)
 const actionHeight = ref(0)
 let resizeObserver: ResizeObserver | undefined, mutationObserver: MutationObserver | undefined
 let observedActions: HTMLElement | null = null
+let disposed = false
 function measureActions() {
   const actions = settingsRoot.value?.querySelector<HTMLElement>(`[data-settings-panel="${activePanel.value}"] .settings-actions`) || null
   if (actions !== observedActions) {
@@ -49,7 +50,7 @@ onMounted(() => {
   if (settingsRoot.value) mutationObserver.observe(settingsRoot.value, { childList: true, subtree: true })
   measureActions()
 })
-onBeforeUnmount(() => { resizeObserver?.disconnect(); mutationObserver?.disconnect() })
+onBeforeUnmount(() => { disposed = true; resizeObserver?.disconnect(); mutationObserver?.disconnect() })
 const connectionReady = ref(false)
 const institutionMode = ref(false), selectedOnline = ref(false)
 const accountOffline = computed(() => institutionMode.value && !selectedOnline.value)
@@ -68,11 +69,13 @@ type Channel = ImLink & { configured?:boolean; version?:number; state?:string }
 const selected = computed(() => imLinks.value.find(l => l.id === editing.value) as Channel | undefined)
 function fill(link: ImLink) { editing.value = link.id }
 async function reload() {
+  // 读取目录期间可能已退出登录，旧页面不能继续请求通道。
+  if (disposed) return
   try {
     await loadImLinks()
+    if (disposed) return
     if (!imLinks.value.some(l => l.id === editing.value)) editing.value = imLinks.value.find(l=>l.active)?.id || imLinks.value[0]?.id || null
-
-  } catch(e) { message.error(e instanceof Error ? e.message : '读取连接状态失败') }
+  } catch(e) { if (!disposed) message.error(e instanceof Error ? e.message : '读取连接状态失败') }
 }
 async function testSelected() {
   if (!selected.value || busy.value || accountOffline.value) return
@@ -99,8 +102,9 @@ async function makeCurrent() {
 async function collectorSaved() {
   steps.value = []
   await reload()
+  if (disposed) return
   try { await refreshImContacts() }
-  catch (e) { message.error(e instanceof Error ? e.message : '读取当前账号通讯录失败') }
+  catch (e) { if (!disposed) message.error(e instanceof Error ? e.message : '读取当前账号通讯录失败') }
 }
 
 </script>
@@ -179,7 +183,7 @@ async function collectorSaved() {
 .settings-detail :deep(.settings-actions button){max-width:100%;white-space:normal}.settings-detail :deep(.messages),.settings-detail :deep(.table-scroll),.settings-detail :deep(.timeline){max-height:none;overflow-y:visible}
 .settings-detail :deep(input),.settings-detail :deep(textarea),.settings-detail :deep(select){min-width:0;max-width:100%;box-sizing:border-box}.settings-detail :deep(label),.settings-detail :deep(h3){min-width:0;overflow-wrap:anywhere}
 h2{margin-top:0}p{color:#70665e;line-height:1.7}.channels{display:flex;gap:16px;margin:24px 0}.channel{display:flex;flex:1;flex-direction:column;gap:10px;padding:20px;text-align:left;border:1px solid #e8e2dc;background:#faf8f5;border-radius:10px;cursor:pointer}.channel.selected{border-color:#b01c24}.actions{display:flex;gap:12px}.source{border-top:1px solid #eee;margin-top:24px;padding-top:12px}li{line-height:1.8}
-button{font:inherit;line-height:1.5} .actions{flex-wrap:wrap}.actions button,.connections>button{padding:8px 14px;border-radius:8px;min-height:36px}.channel{min-width:0}.channel b{font-size:16px;color:#2B2320}.channel span{overflow-wrap:anywhere}.connections>p,li{overflow-wrap:anywhere}
+button{font:inherit;line-height:1.5} .actions{flex-wrap:wrap}.actions button,.connections>button{padding:8px 14px;border-radius:8px;min-height:36px}.channel{min-width:0}.channel b{font-size:16px;color:#2B2320}.channel span, .connections>p,li{overflow-wrap:anywhere}
 @media(max-width:760px){.connections{--settings-nav-width:152px;--settings-edge:0px}.settings-nav{padding:20px 8px}.settings-nav h1{font-size:19px}.settings-nav p{margin-bottom:16px}.settings-nav button{padding:12px 10px}.settings-detail{padding:20px 18px calc(var(--settings-actions-height,0px) + 24px)}.settings-detail :deep(.settings-actions){padding:12px 18px calc(12px + env(safe-area-inset-bottom))}.channels{flex-direction:column}}
 @media(max-width:480px){.connections{--settings-nav-width:112px}.settings-nav{padding:16px 6px}.settings-nav h1{font-size:17px;margin-left:6px}.settings-nav p{display:none}.settings-nav button{font-size:12px;padding:12px 8px}.settings-detail{padding:16px 12px calc(var(--settings-actions-height,0px) + 20px)}.settings-detail :deep(.settings-actions){padding:10px 12px calc(10px + env(safe-area-inset-bottom));gap:8px}.settings-detail :deep(.settings-actions button){font-size:12px;padding:7px 10px}.settings-detail :deep(fieldset){grid-template-columns:minmax(0,1fr)}}
 </style>

@@ -16,6 +16,7 @@ from relay.protocol import token
 from .institution_transport import InstitutionTransport
 from .receiver_ledger import account_lock
 from .institution_settings import atomic_write
+from . import manual_fence_sync
 
 class InstitutionRuntime:
     def __init__(self, repository, transport, config_path, state_path, *, clock=time.time, client_factory=None):
@@ -103,6 +104,7 @@ class InstitutionRuntime:
             adapter.online_guard=lambda:self.online(wb,uid)
             adapter.context_id=context;adapter.context_version=preferences.get("context_version",0)
             adapter.context_ready=bool(preferences.get("context_ready",False))
+            adapter.fence_sync=preferences.get("manual_fence_sync")
             adapter.active_guard=lambda command:self.current_adapter(owner) is adapter and command.get("context_id")==adapter.context_id and adapter.context_ready
             adapter.manifest_handler=lambda data:self.accept_manifest(owner,adapter,data)
             adapter.catalog_provider=lambda:{"account_uid":uid,"workbench_id":wb,"capabilities":self.directory.account(wb,uid).get("capabilities",[]) if self.online(wb,uid) else []}
@@ -120,8 +122,32 @@ class InstitutionRuntime:
         if adapter.context_id!=prefs.get("context_id"):return None
         return adapter
 
+    def recover_manual_fence(self,owner,context,command_id):
+        token(command_id)
+        with self._lock:
+            adapter=self.current_adapter(owner)
+            if not adapter or not context or adapter.context_id!=context or not adapter.context_ready:
+                raise ValueError("MANUAL_FENCE_CONTEXT_CHANGED")
+            with self.repository.write(owner) as tx:
+                binding=self.repository.require_binding(tx,owner)
+                prefs=json.loads(binding['config_json'])
+                if (prefs.get('context_id')!=context or prefs.get('context_version')!=adapter.context_version
+                        or not prefs.get('context_ready') or binding['account_uid']!=adapter.binding.account_uid
+                        or binding['workbench_id']!=adapter.binding.workbench_id):
+                    raise ValueError("MANUAL_FENCE_CONTEXT_CHANGED")
+                before=prefs['context_version']
+                state=manual_fence_sync.begin(self.repository,tx,owner,binding,prefs,command_id)
+                if prefs['context_version']!=before:
+                    tx.execute('UPDATE xj2_binding SET config_json=? WHERE owner_id=?',(json.dumps(prefs,ensure_ascii=False),owner))
+            adapter.context_version=prefs['context_version']
+            adapter.fence_sync=prefs.get('manual_fence_sync')
+            if adapter.fence_sync:self.request_context(adapter)
+            return {'state':state,'command_id':command_id}
+
     def request_context(self, adapter):
-        if not adapter.context_id or adapter.context_ready:return
+        sync=getattr(adapter,"fence_sync",None)
+        if not adapter.context_id or (adapter.context_ready and not sync):return
+        if sync and self.clock()-sync["requested_at"]>60:return
         if self.clock()-getattr(adapter,"_context_last",0)<2:return
         adapter._context_last=self.clock()
         try:
@@ -145,18 +171,27 @@ class InstitutionRuntime:
     def accept_manifest(self, owner, adapter, data):
         payload=data["payload"]
         if payload.get("op")!="context_ready":return self.archive.accept(data)
-        if payload.get("context_id")!=adapter.context_id or payload.get("context_version")!=adapter.context_version:return
+        if (payload.get("context_id")!=adapter.context_id or type(payload.get("context_version")) is not int
+                or payload['context_version']!=adapter.context_version):return
         peers=payload.get("peers");epoch=payload.get("account_epoch",0)
         if not isinstance(peers,dict) or type(epoch) is not int or epoch<0:raise ValueError("CONTEXT_ACK_INVALID")
         with self.repository.write(owner) as tx:
             binding=tx.execute('SELECT * FROM xj2_binding WHERE owner_id=?',(owner,)).fetchone()
             if not binding:return
             prefs=json.loads(binding['config_json'])
-            if prefs.get('context_id')!=adapter.context_id:return
+            if prefs.get('context_id')!=adapter.context_id or prefs.get('context_version')!=adapter.context_version:return
             if binding['workbench_id']!=adapter.binding.workbench_id or binding['account_uid']!=adapter.binding.account_uid:return
-            prefs.update(context_ready=True,context_epoch=epoch,context_peers=peers)
+            if prefs.get('manual_fence_sync'):
+                if adapter.binding.owner_user_id!=owner or not manual_fence_sync.complete(self.repository,tx,owner,binding,prefs,payload):
+                    self.errors['context:'+adapter.binding.account_uid]='MANUAL_FENCE_SYNC_PROOF_INVALID'
+                    return
+            elif prefs.get('context_ready'):
+                return  # 重复握手不可覆盖已生效的对手屏障或水位。
+            else:
+                prefs.update(context_ready=True,context_epoch=epoch,context_peers=peers)
             tx.execute('UPDATE xj2_binding SET config_json=? WHERE owner_id=?',(json.dumps(prefs,ensure_ascii=False),owner))
         adapter.context_ready=True
+        adapter.fence_sync=None
         self.errors.pop("context:"+adapter.binding.account_uid,None)
 
     def install(self, owner, wb, uid):

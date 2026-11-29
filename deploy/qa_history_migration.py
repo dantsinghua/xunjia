@@ -5,7 +5,7 @@ apply. No grants, database creation, deletion or cross-schema writes occur.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
 import json
@@ -21,7 +21,8 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import atomic_json, fsync_dir, read_env
-from database_upgrade import connection_options, verify_server, query, execute, safe_failure
+from database_upgrade import connection_options, verify_server, migration_connection, query, execute, safe_failure
+
 
 DATABASE = 'xunjia_business'
 SOURCE_TABLES = {'qa_session': 'xj2_qa_session', 'qa_turn': 'xj2_qa_turn',
@@ -148,9 +149,8 @@ def inspect(connection):
 
 
 def write(connection, sql, args=()):
-    cursor=connection.cursor()
-    try:cursor.execute(sql,args)
-    finally:cursor.close()
+    with closing(connection.cursor()) as cursor:
+        cursor.execute(sql, args)
 
 
 def verify_writes(connection):
@@ -174,7 +174,7 @@ def sqlite_source(path):
         raise MigrationError('QA_HISTORY_SQLITE_SOURCE_UNSAFE')
     source=sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=15)
     source.row_factory=sqlite3.Row
-    try:
+    with closing(source):
         source.execute('BEGIN')
         if source.execute('PRAGMA quick_check').fetchone()[0]!='ok':
             raise MigrationError('QA_HISTORY_SQLITE_INTEGRITY_FAILED')
@@ -196,8 +196,6 @@ def sqlite_source(path):
                 'ON s.id=i.session_id WHERE s.id IS NULL LIMIT 1').fetchone():
             raise MigrationError('QA_HISTORY_SQLITE_IMPORT_ORPHAN')
         yield source
-    finally:
-        source.close()
 
 
 def source_rows(source):
@@ -240,13 +238,16 @@ def transfer(connection, source, present, source_identity, *, apply=False, legac
     owner and immutable identity must still match. Unmarked conflicts fail closed.
     """
     counts={name:0 for name in SCHEMA};missing=0;unmarked=0
+    source_prefix = None
     for name,row in source_rows(source):
         key=next(iter(SCHEMA[name]));columns=list(row)
         digest=hashlib.sha256(encoded([name,row]).encode()).hexdigest()
         marker='sqlite:'+source_identity+':'+name+':'+digest
         imported=None
         stable = [row.get('owner'), row['request_id']] if name=='xj2_qa_turn' else row[key]
-        prefix='sqlite2:'+hashlib.sha256(source_identity.encode()).hexdigest()[:16]+':'+name.removeprefix('xj2_qa_')+':'+hashlib.sha256(encoded(stable).encode()).hexdigest()[:32]+':'
+        if source_prefix is None:
+            source_prefix = 'sqlite2:' + hashlib.sha256(source_identity.encode()).hexdigest()[:16] + ':'
+        prefix=source_prefix+name.removeprefix('xj2_qa_')+':'+hashlib.sha256(encoded(stable).encode()).hexdigest()[:32]+':'
         baseline={}
         if 'xj2_qa_import' in present:
             imported=query(connection,'SELECT source FROM '+table('xj2_qa_import')+' WHERE source=%s',(marker,),one=True)
@@ -267,14 +268,18 @@ def transfer(connection, source, present, source_identity, *, apply=False, legac
             if name=='xj2_qa_turn':fields={'fact':[value[k] for k in ('id','state','result')], 'updated_at':value['updated_at']}
             fields['identity']={k:value[k] for k in set(row)-mutable}
             return {k:hashlib.sha256(encoded(v).encode()).hexdigest() for k,v in fields.items()}
+        current_hashes = None
         if not baseline and existing is not None and 'xj2_qa_import' in present:
             previous_marker='sqlite:'+source_identity+':'+name+':'+hashlib.sha256(encoded([name,existing]).encode()).hexdigest()
-            if imported:baseline=hashes(row)
+            if imported:
+                current_hashes = hashes(row)
+                baseline = current_hashes
             elif query(connection,'SELECT source FROM '+table('xj2_qa_import')+' WHERE source=%s',(previous_marker,),one=True):baseline=hashes(existing)
             elif legacy_baseline:
                 saved=legacy_baseline(name,row)
                 if saved is not None:baseline=hashes(saved)
-        current_hashes=hashes(row)
+        if current_hashes is None:
+            current_hashes = hashes(row)
         if not imported or baseline!=current_hashes:unmarked+=1
         merged=dict(row)
         if baseline or imported:
@@ -304,18 +309,16 @@ def transfer(connection, source, present, source_identity, *, apply=False, legac
             if apply:
                 write(connection,'INSERT INTO '+table(name)+' ('+','.join('`'+k+'`' for k in columns)+') VALUES ('+
                       ','.join('%s' for _ in columns)+')',tuple(row[k] for k in columns))
-        if apply and not imported:
-            sid=row.get('session_id',row.get('id','')) if name!='xj2_qa_meta' else ''
-            write(connection,'INSERT INTO '+table('xj2_qa_import')+' (source,session_id,imported_at) VALUES(%s,%s,%s)',
-                  (marker,sid,time.time()))
-        if apply and current_hashes:
+        if apply:
+            sid = row.get('session_id', row.get('id', '')) if name != 'xj2_qa_meta' else ''
+            insert_marker = 'INSERT INTO '+table('xj2_qa_import')+' (source,session_id,imported_at) VALUES(%s,%s,%s)'
+            if not imported:
+                write(connection, insert_marker, (marker, sid, time.time()))
             # Reserved, bounded per-row hash markers retain a three-way baseline
             # without storing answers in metadata or changing the production DDL.
             write(connection,'DELETE FROM '+table('xj2_qa_import')+' WHERE source LIKE %s',(prefix+'%',))
-            sid=row.get('session_id',row.get('id','')) if name!='xj2_qa_meta' else ''
             for field,value in current_hashes.items():
-                write(connection,'INSERT INTO '+table('xj2_qa_import')+' (source,session_id,imported_at) VALUES(%s,%s,%s)',
-                      (prefix+field+':'+value,sid,time.time()))
+                write(connection, insert_marker, (prefix+field+':'+value, sid, time.time()))
         counts[name]+=1
     return {'verified_rows':counts,'missing_rows':missing,'unmarked_rows':unmarked}
 
@@ -352,9 +355,8 @@ def retain_backup(source, folder, summary):
         fd,name=tempfile.mkstemp(prefix='source-'+summary['sha256']+'-',suffix='.pending',dir=folder)
         temporary=Path(name)
         owned=os.fstat(fd)
-        destination=sqlite3.connect(temporary)
-        try:source.backup(destination)
-        finally:destination.close()
+        with closing(sqlite3.connect(temporary)) as destination:
+            source.backup(destination)
         with sqlite_source(temporary) as saved:
             if source_summary(saved)!=summary:
                 raise MigrationError('QA_HISTORY_BACKUP_VERIFICATION_FAILED')
@@ -401,13 +403,8 @@ def run(prefix, *, apply=False, connect=None):
     if not source_path.is_absolute() or source_path.resolve()!=source_path:
         raise MigrationError('QA_HISTORY_SQLITE_SOURCE_UNSAFE')
     source_identity=hashlib.sha256(str(source_path).encode()).hexdigest()[:16]
-    connection=None
-    try:
-        if connect is None:
-            import pymysql
-            connect=lambda **kw:pymysql.connect(**kw,cursorclass=pymysql.cursors.DictCursor)
-        connection=connect(**options)
-        verify_server(connection);connection.select_db(DATABASE)
+    with migration_connection(options, connect, verify_server, MigrationError,
+                              'QA_HISTORY_MIGRATION_FAILED_VERIFY_CONNECT_CREATE_AND_WRITE_PRIVILEGES') as connection:
         present=inspect(connection)
         verified_backups=set()
         def legacy_baseline(name,row):
@@ -490,9 +487,3 @@ def run(prefix, *, apply=False, connect=None):
             atomic_json(state,record)
             return {**report,**verified,'tables_verified':len(present),'rows_inserted':transferred['missing_rows'],
                     'write_privileges_verified':True,'status':'MIGRATION_VERIFIED' if required else 'ALREADY_APPLIED'}
-    except MigrationError:
-        raise
-    except Exception:
-        raise MigrationError('QA_HISTORY_MIGRATION_FAILED_VERIFY_CONNECT_CREATE_AND_WRITE_PRIVILEGES') from None
-    finally:
-        if connection is not None:connection.close()

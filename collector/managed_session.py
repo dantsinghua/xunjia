@@ -4,20 +4,14 @@ import asyncio
 import time
 from contextlib import suppress
 from collector import qb_ws,qb_apollo
-from collector.qb_gateway import WS,authenticate,merge_sid,QuoteAuthenticationError
+from collector.qb_gateway import WS, QuoteAuthenticationError, authenticate, merge_sid, validated_token
+from collector.qb_ws import checked_packet, market_connect, quote_message, subscription_packet
 from collector.store import Store
-from server.quote_probe import market_connect, validated_token, subscription_packet, checked_packet, quote_message
+from server.quote_io import run_quote_io
+
 async def _join_io(call,*args):
-    task=asyncio.create_task(asyncio.to_thread(call,*args))
-    try:return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        # Finish an already-issued database write before closing its connection.
-        while not task.done():
-            try:await asyncio.shield(task)
-            except asyncio.CancelledError:continue
-            except Exception:break
-        with suppress(Exception,asyncio.CancelledError):task.result()
-        raise
+    # Finish an already-issued database write before closing its connection.
+    return await run_quote_io(call, *args)
 async def collect(values,update,database,*,dictionary_resolver=None):
     cookie=merge_sid(values['cookie'],values['sid'])
     if dictionary_resolver is None:
@@ -74,7 +68,7 @@ async def collect(values,update,database,*,dictionary_resolver=None):
                 if isinstance(raw,str):continue
                 try:
                     packet=checked_packet(raw)
-                    if packet['type']==5 and packet['ackId']==1:
+                    if packet['type']==qb_ws.PT_ACK and packet['ackId']==1:
                         if not received_data:update(state='subscribed',**stats)
                         continue
                     message=quote_message(packet)
@@ -93,12 +87,11 @@ async def collect(values,update,database,*,dictionary_resolver=None):
                 update(state='streaming',**stats)
             raise QuoteAuthenticationError('QUOTE_TOKEN_EXPIRED')
     finally:
-        if snapshot_task:
-            snapshot_task.cancel()
-            with suppress(asyncio.CancelledError,Exception):await snapshot_task
-        if heartbeat:
-            heartbeat.cancel()
-            with suppress(asyncio.CancelledError,Exception):await heartbeat
+        for task in (snapshot_task, heartbeat):
+            if task:
+                task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
         if dictionary_worker is not None:await dictionary_worker.close()
         for store in holder:
             def close():

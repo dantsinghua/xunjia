@@ -11,7 +11,7 @@ from relay.file_gateway_connection import connection_client, resolve_tls_files, 
 from relay.gateway_paths import CONTRACT, InstitutionKeys, account_paths, HISTORY_SECONDS
 from relay.institution_codec import InstitutionCodec, retarget
 from relay.protocol import Codec, EnvelopeExpired, EnvelopeRejected, ProtocolError, canonical, digest, envelope, result, token
-from .file_gateway_transport import FileGatewayTransport
+from .file_gateway_transport import FileGatewayTransport, require_collector_ready
 from .receiver_ledger import ContextShapeError, _replica_locked, ReplicaExpired
 
 class InstitutionTransport(FileGatewayTransport):
@@ -37,6 +37,11 @@ class InstitutionTransport(FileGatewayTransport):
         with self.store.db() as db:
             db.executescript("CREATE TABLE IF NOT EXISTS ip_delivery(scope TEXT,id TEXT,kind TEXT,fingerprint TEXT,blob BLOB,first_at REAL,last_at REAL,attempts INTEGER,acked INTEGER DEFAULT 0,PRIMARY KEY(scope,id)); CREATE TABLE IF NOT EXISTS ip_ack(scope TEXT,id TEXT,fingerprint TEXT,PRIMARY KEY(scope,id));")
 
+            db.execute("""CREATE TABLE IF NOT EXISTS ip_recovery(
+                scope TEXT,id TEXT,fingerprint TEXT,blob_sha256 TEXT,
+                file_key TEXT NOT NULL,recovered_at REAL NOT NULL,
+                PRIMARY KEY(scope,id,fingerprint,blob_sha256))""")
+
     @classmethod
     def from_institution_config(cls, binding, config, path, *, role, config_dir, channel=None):
         allowed = {"contract","base_url","auth_file","hostname","addresses",*TLS_FIELDS}
@@ -55,6 +60,9 @@ class InstitutionTransport(FileGatewayTransport):
         down = connection_client(config, auth, path=paths["downlink_path"])
         return cls(binding, up if role == "service" else down, down if role == "service" else up, path, role=role, institution_owner=keys.owner_id, channel=channel)
 
+    def _require_ready(self):
+        require_collector_ready(self.readiness_guard)
+
     def _fingerprint(self, data):
         wire = retarget(data, self.institution_owner)
         return digest({k:v for k,v in wire.items() if k not in ("created_at","expires_at","transport_replay")})
@@ -64,6 +72,10 @@ class InstitutionTransport(FileGatewayTransport):
 
     @_replica_locked
     def _publish(self, data, blob):
+        require_collector_ready(self.publication_guard)
+        if data["kind"] in ("receipt", "session_reset_ack") or (
+                data["kind"] == "manifest" and data["payload"].get("op") == "data_ack"):
+            self._require_ready()
         if self.store.body_expired(data):raise ReplicaExpired('REPLICA_BODY_EXPIRED')
         if not self._safe_retry(data):
             return super()._publish(data, blob)
@@ -80,13 +92,25 @@ class InstitutionTransport(FileGatewayTransport):
                 verified=self.codec._authenticated(bytes(stored['blob']))
                 self.codec._validate(verified, allow_expired=True)
                 self._replicas.record(db,'ip_delivery',stored['rowid'],stored['blob'],self._replicas.source(verified))
-        # Retain an ambiguous first attempt. Later retries are only immutable data,
-        # never an execute-command. A native UNKNOWN is never reset here.
-        try: return super()._publish(data,blob)
-        finally:
-            with self.store.db() as db: db.execute("UPDATE ip_delivery SET last_at=?,attempts=attempts+1 WHERE scope=? AND id=?",(self.clock(),self.store.scope,data["message_id"]))
+        # Recovery is separate evidence, never a rewrite of the original UNKNOWN.
+        # The normal route/publication flusher owns advancement after this return.
+        with self.store.db() as db:
+            recovered = db.execute(
+                "SELECT 1 FROM ip_recovery WHERE scope=? AND id=? AND fingerprint=? AND blob_sha256=?",
+                (self.store.scope,data["message_id"],fp,hashlib.sha256(blob).hexdigest())).fetchone()
+        if recovered:
+            return
+        return super()._publish(data,blob)
+
+    def _upload_attempted(self, data, blob):
+        if not self._safe_retry(data):
+            return
+        with self.store.db() as db:
+            db.execute("UPDATE ip_delivery SET last_at=?,attempts=attempts+1 WHERE scope=? AND id=?",
+                       (self.clock(),self.store.scope,data["message_id"]))
 
     def _queue_ack(self, data, db=None):
+        self._require_ready()
         if not self._safe_retry(data): return
         if db is None:
             with self.store.db() as connection:
@@ -94,16 +118,22 @@ class InstitutionTransport(FileGatewayTransport):
         if self.store.body_expired(data, db):return
         db.execute("INSERT INTO ip_ack VALUES(?,?,?) ON CONFLICT(scope,id) DO UPDATE SET fingerprint=excluded.fingerprint",(self.store.scope,data["message_id"],self._fingerprint(data)))
 
-    def ack(self, source_token, *, reason=""):
-        with self.store.db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT m.data FROM tx_source s JOIN tx_message m ON m.scope=s.scope AND m.kind=s.kind AND m.id=s.id WHERE s.scope=? AND s.token=?",(self.store.scope,source_token)).fetchone()
-            if row: self._queue_ack(json.loads(row["data"]), db)
-            # Consumption, rejection evidence and reliable delivery ACK share one commit.
-            self.store.ack(source_token, db=db, reason=reason)
+    def ack(self, source_token, *, reason="", db=None):
+        self._require_ready()
+        if db is None:
+            with self.store.db() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                return self.ack(source_token, reason=reason, db=connection)
+        row = db.execute("SELECT m.data FROM tx_source s JOIN tx_message m ON m.scope=s.scope AND m.kind=s.kind AND m.id=s.id WHERE s.scope=? AND s.token=?",(self.store.scope,source_token)).fetchone()
+        if row: self._queue_ack(json.loads(row["data"]), db)
+        # Consumption, rejection evidence and reliable delivery ACK share one commit.
+        self._require_ready()
+        self.store.ack(source_token, db=db, reason=reason)
+        self._require_ready()
 
     @_replica_locked
     def _stage_downloads(self):
+        self._require_ready()
         with self.store.db() as db:
             fresh = db.execute("SELECT blob FROM fg_download WHERE scope=? AND state=?", (self.store.scope, "STORED")).fetchall()
         super()._stage_downloads()
@@ -121,6 +151,7 @@ class InstitutionTransport(FileGatewayTransport):
                 self._queue_ack(data)
 
     def _poll_pending(self, limit, control_intake):
+        self._require_ready()
         # Staging authenticates the bytes, but a manifest may expire while a
         # handler is unavailable. Only retire this control; commands still use
         # the Bridge's existing expiry and native-outcome settlement path.
@@ -148,14 +179,35 @@ class InstitutionTransport(FileGatewayTransport):
         return data["message_id"]
 
     def _flush_acks(self):
+        self._require_ready()
         with self.store.db() as db: rows = db.execute("SELECT id,fingerprint FROM ip_ack WHERE scope=? LIMIT 100",(self.store.scope,)).fetchall()
         if not rows:return
         payload = {"contract":CONTRACT,"op":"data_ack","items":[dict(row) for row in rows]}
         self.publish_manifest(payload)
+        self._require_ready()
         with self.store.db() as db:
             db.executemany("DELETE FROM ip_ack WHERE scope=? AND id=? AND fingerprint=?",[(self.store.scope,r["id"],r["fingerprint"]) for r in rows])
 
+    def _reject_ack(self, source_token):
+        # Keep the original ciphertext and a deterministic rejection reason.
+        # Quarantine, reason, source ACK and cursor advancement either all
+        # commit together or all roll back; never confirm any ip_delivery.
+        self._require_ready()
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            source = db.execute("SELECT kind,id,stream FROM tx_source WHERE scope=? AND token=?",
+                                (self.store.scope,source_token)).fetchone()
+            if source is None or source["kind"] != "manifest" or source["stream"] != self.stream:
+                raise ProtocolError("PATH_ACK_SOURCE_INVALID")
+            db.execute("""UPDATE fg_download SET state='QUARANTINED',code='PATH_ACK_INVALID'
+                WHERE scope=? AND seq IN (SELECT position FROM tx_source
+                    WHERE scope=? AND stream=? AND kind=? AND id=?)""",
+                (self.store.scope,self.store.scope,self.stream,source["kind"],source["id"]))
+            self.ack(source_token, reason="PATH_ACK_INVALID", db=db)
+            self._require_ready()
+
     def _accept_ack(self, payload):
+        self._require_ready()
         items = payload.get("items")
         if not isinstance(items,list) or len(items)>100:raise ProtocolError("PATH_ACK_INVALID")
         for item in items:
@@ -169,10 +221,15 @@ class InstitutionTransport(FileGatewayTransport):
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             for item in items:
+                self._require_ready()
                 db.execute("UPDATE ip_delivery SET acked=1 WHERE scope=? AND id=? AND fingerprint=?",(self.store.scope,item["id"],item["fingerprint"]))
+            self._require_ready()
 
     @_replica_locked
     def retry_data(self, limit=4):
+        self._require_ready()
+        if type(limit) is not int or not 1 <= limit <= 4:
+            raise ValueError("Invalid immutable-data retry limit")
         with self.store.db() as db:
             live='1'
             if self._replicas.has_policy(db):
@@ -185,37 +242,57 @@ class InstitutionTransport(FileGatewayTransport):
         # files. Retry immutable data only after the existing FIFO has drained.
         if not rows or self.outbound.pending() > 0:return
         for row in rows:
+            self._require_ready()
             if not row['blob'] or self.store.blob_expired(row['blob']):continue
             blob = bytes(row["blob"])
-            try:
-                data = self.codec.unpack(blob)
-                if not self._safe_retry(data):continue
-                self.outbound.upload("xj-data-"+hashlib.sha256(blob).hexdigest()[:32]+".bin",blob)
-            finally:
-                with self.store.db() as db:db.execute("UPDATE ip_delivery SET last_at=?,attempts=attempts+1 WHERE scope=? AND id=?",(self.clock(),self.store.scope,row["id"]))
+            data = self.codec.unpack(blob)
+            if not self._safe_retry(data):continue
+            fp = self._fingerprint(data)
+            if data["message_id"] != row["id"] or fp != row["fingerprint"]:
+                raise ProtocolError("PATH_DELIVERY_ID_CONFLICT")
+            identity = hashlib.sha256(blob).hexdigest()
+            self._upload_attempted(data, blob)
+            uploaded = self.outbound.upload("xj-data-"+identity[:32]+".bin",blob)
+            with self.store.db() as db:
+                db.execute("""INSERT INTO ip_recovery VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(scope,id,fingerprint,blob_sha256) DO UPDATE SET
+                    file_key=excluded.file_key,recovered_at=excluded.recovered_at""",
+                    (self.store.scope,row["id"],fp,identity,uploaded["file_key"],self.clock()))
+            self.last_upload_at = self.clock()
+            self._require_ready()
 
     def poll(self, limit=50, *, control_intake=False, allow_pending_intake=False):
+        self._require_ready()
         rows = super().poll(limit=limit,control_intake=control_intake,allow_pending_intake=allow_pending_intake)
+        self._require_ready()
         business = []
         for row in rows:
+            self._require_ready()
             data = row["envelope"]
             if data["kind"] != "manifest":
                 business.append(row); continue
             payload = data["payload"]
+            self.codec._validate(data)
             try:
                 if payload.get("contract") != CONTRACT:raise ProtocolError("PATH_MANIFEST_VERSION_UNSUPPORTED")
                 if payload.get("op") == "data_ack":self._accept_ack(payload)
-                elif self.manifest_handler is not None:self.manifest_handler(data)
+                elif self.manifest_handler is not None:
+                    self._require_ready()
+                    self.manifest_handler(data)
                 else:raise ProtocolError("PATH_MANIFEST_HANDLER_UNAVAILABLE")
             except ProtocolError as exc:
                 # Only proven terminal business outcomes retire a manifest. In
                 # particular CONTEXT_VERSION_INVALID can be a future clock value.
                 if not isinstance(exc, ContextShapeError) and str(exc) not in {"CONTEXT_SUPERSEDED", "PATH_ACK_INVALID"}:
                     raise
-                self.ack(row["source_token"], reason=str(exc))
+                if str(exc) == "PATH_ACK_INVALID":
+                    self._reject_ack(row["source_token"])
+                else:
+                    self.ack(row["source_token"], reason=str(exc))
                 continue
             self.ack(row["source_token"])
         for name,operation in (("data_ack",self._flush_acks),("data_retry",self.retry_data)):
+            self._require_ready()
             try:
                 operation();self.background_errors.pop(name,None)
             except (OSError,FileGatewayError) as exc:

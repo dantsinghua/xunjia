@@ -182,6 +182,28 @@ def configuration_references(prefix):
     return result
 
 
+def _removable(row, path, store, prefix, protected, referenced, builds):
+    if not allowed(path, row['kind'], store, prefix):
+        return False
+    # Protected state is an ancestor of jobs, but only its descendants
+    # explicitly allowlisted above can be pruned. Ancestor deletion is forbidden.
+    if any(path == p or p.is_relative_to(path) for p in protected) or any(path.is_relative_to(p) for p in referenced):
+        return False
+    if row['kind'] == 'bundle':
+        try:
+            version = json.loads((path / 'VERSION.json').read_text())
+        except (OSError, ValueError, TypeError):
+            return False
+        if not isinstance(version, dict) or not isinstance(version.get('build_id'), str) or version['build_id'] in builds:
+            return False
+    if row['kind'] == 'job':
+        with store.db() as db:
+            job = db.execute('SELECT state FROM job WHERE id=?', (path.name,)).fetchone()
+        if not job or job[0] in ('queued', 'downloading', 'verifying', 'installing', 'unknown'):
+            return False
+    return fingerprint(path)[0] == row['fingerprint']
+
+
 def prune_artifacts(store, prefix):
     prefix = Path(prefix)
     now = time.time()
@@ -223,47 +245,18 @@ def prune_artifacts(store, prefix):
         for row in candidates:
             cursor = [row['created_at'], row['path']]
             path = Path(row['path'])
-            if not path.exists() and not path.is_symlink():
-                with store.db() as db:
-                    db.execute('UPDATE artifact SET removed_at=? WHERE path=?', (now, str(path)))
-                continue
-            if not allowed(path, row['kind'], store, prefix):
-                blocked += 1
-                continue
-            # Protected state is an ancestor of jobs, but only its descendants
-            # explicitly allowlisted above can be pruned. Ancestor deletion is forbidden.
-            if any(path == p or p.is_relative_to(path) for p in protected):
-                blocked += 1
-                continue
-            if any(path.is_relative_to(p) for p in referenced):
-                blocked += 1
-                continue
-            if row['kind'] == 'bundle':
-                try:
-                    version = json.loads((path / 'VERSION.json').read_text())
-                    if not isinstance(version, dict) or not isinstance(version.get('build_id'), str):
-                        raise ValueError('BUNDLE_METADATA_INVALID')
-                except (OSError, ValueError, TypeError):
+            present = path.exists() or path.is_symlink()
+            if present:
+                if not _removable(row, path, store, prefix, protected, referenced, builds):
                     blocked += 1
                     continue
-                if version['build_id'] in builds:
-                    blocked += 1
-                    continue
-            if row['kind'] == 'job':
-                with store.db() as db:
-                    job = db.execute('SELECT state FROM job WHERE id=?', (path.name,)).fetchone()
-                if not job or job[0] in ('queued', 'downloading', 'verifying', 'installing', 'unknown'):
-                    blocked += 1
-                    continue
-            if fingerprint(path)[0] != row['fingerprint']:
-                blocked += 1
-                continue
-            remove_tree(path)
+                remove_tree(path)
             with store.db() as db:
                 db.execute('UPDATE artifact SET removed_at=? WHERE path=?', (now, str(path)))
-            removed += 1
-            if removed >= 10:
-                break
+            if present:
+                removed += 1
+                if removed >= 10:
+                    break
         store.set('retention_cursor', cursor)
         store.set('retention_horizon', horizon)
         result = {'days': 30, 'last_run': now, 'removed': removed, 'blocked': blocked,

@@ -31,18 +31,22 @@ const core = new QuoteCore()
 const isShared = typeof g.SharedWorkerGlobalScope === 'function'
   && self instanceof (g.SharedWorkerGlobalScope as new () => object)
 
+// Worker 宿主直接提供 postMessage；共享端与专用端的请求都进入同一个端口协议。
+function connect(scope: DedicatedScope) {
+  const handle = core.connectPort(scope)
+  scope.onmessage = event => handle.onMessage(event.data)
+  return handle
+}
+
 if (isShared) {
   (self as unknown as SharedScope).onconnect = (e: MessageEvent) => {
     const port = e.ports[0]
-    const handle = core.connectPort({ postMessage: (m) => port.postMessage(m) })
-    // 用 onmessage 而不是 addEventListener:赋 onmessage 会隐式 port.start(),少一个容易漏的调用
-    port.onmessage = (ev: MessageEvent<MainToWorkerMsg>) => handle.onMessage(ev.data)
+    // 赋 onmessage 会隐式 port.start()，与专用端复用消息绑定。
+    const handle = connect(port)
     // 对端标签被关掉/崩溃时端口会被 GC。Chrome 122+ 会派发 close 事件,是唯一能兜住"标签没来得及发 CLOSE 就没了"的手段;
     // 老浏览器没这个事件,只能靠主线程 pagehide 时主动发 CLOSE。
     port.addEventListener('close', () => handle.close())
   }
 } else {
-  const scope = self as unknown as DedicatedScope
-  const handle = core.connectPort({ postMessage: (m) => scope.postMessage(m) })
-  scope.onmessage = (ev) => handle.onMessage(ev.data)
+  connect(self as unknown as DedicatedScope)
 }

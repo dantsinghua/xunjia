@@ -10,7 +10,9 @@ import math
 from relay.protocol import Codec, ProtocolError, digest, token
 from server.receiver_ledger import ReceiverLedger
 from server.transports import TransportUnavailable
-from server.file_gateway_transport import FileGatewayTransport
+from server.file_gateway_transport import (
+    FileGatewayTransport, publication_network_error, CollectorNotReady, require_collector_ready,
+)
 
 
 class CollectorBridge:
@@ -27,9 +29,11 @@ class CollectorBridge:
         self.ledger, self.binding, self.adapters = ledger, ledger.binding, adapters
         self.native_send, self.native_reconcile = native_send, native_reconcile
         self.native_quiescent = native_quiescent
+        self.readiness_guard = None
         # The construction hint is accepted for existing schedulers only. Native
         # events always use every configured uplink; command.transport selects replies.
         self.last_publication_errors = []
+        self.last_poll_at = None
         self.codec = Codec(self.binding, clock=ledger.clock)
         for route,adapter in adapters.items():
             if route not in ('oss',) or adapter.binding != self.binding:
@@ -38,6 +42,12 @@ class CollectorBridge:
                 raise TransportUnavailable('DIRECT_OSS_RETIRED_USE_FILE_GATEWAY')
         paths={adapter.store.path.resolve() for adapter in adapters.values()}
         if not adapters or len(paths)!=1:raise ProtocolError('采集上行必须使用同一持久事件账本')
+        adapter = adapters.get('oss')
+        if isinstance(adapter, FileGatewayTransport) and adapter.role == 'collector':
+            ledger.control_gate = adapter.store.execution_gate
+
+    def _require_ready(self):
+        require_collector_ready(self.readiness_guard)
 
     def _oss_inputs(self, limit, errors):
         if 'oss' not in self.adapters:return []
@@ -46,74 +56,155 @@ class CollectorBridge:
             if getattr(adapter,'role',None)!='collector':
                 errors.append('FILE_GATEWAY_COLLECTOR_ROLE_REQUIRED');return []
             try:
+                self._require_ready()
                 rows=(adapter.poll(limit=limit,control_intake=True) if isinstance(adapter,FileGatewayTransport)
                       else adapter.poll(limit=limit))
+                self._require_ready()
+            except CollectorNotReady:
+                raise
             except Exception:
                 errors.append('FILE_GATEWAY_DOWNLINK_UNAVAILABLE');return []
+            self.last_poll_at=self.ledger.clock()
+            if getattr(adapter, 'background_errors', None):
+                errors.append('FILE_GATEWAY_BACKGROUND_PENDING')
             return [(row['envelope'],'file-gateway:'+row['source_token'],digest(row['envelope']),adapter,row['source_token']) for row in rows]
         raise TransportUnavailable('DIRECT_OSS_RETIRED_USE_FILE_GATEWAY')
 
+    def receive_only(self, limit=50):
+        """Intake while the host cannot establish its native safety barriers."""
+        received=0;errors=[]
+        for adapter in self.adapters.values():
+            receive=getattr(adapter,'receive_only',None)
+            if not callable(receive):
+                errors.append('RECEIVE_ONLY_UNAVAILABLE')
+                continue
+            try:
+                received+=receive(limit=limit)
+                self.last_poll_at=self.ledger.clock()
+            except Exception:errors.append('FILE_GATEWAY_DOWNLINK_UNAVAILABLE')
+        return {'processed':0,'received':received,'errors':errors,'receive_only':True}
+
     def run_once(self, limit=50):
         if not 1<=limit<=200:raise ValueError('采集批量须为1至200')
-        processed=0;errors=[]
+        try:
+            self._require_ready()
+        except CollectorNotReady:
+            result = self.receive_only(limit=limit)
+            result['errors'].append('NATIVE_INTAKE_NOT_READY')
+            return result
+        progress = {'processed': 0, 'errors': []}
+        try:
+            return self._run_ready(limit, progress)
+        except CollectorNotReady:
+            progress['receive_only'] = True
+            progress['errors'].append('NATIVE_INTAKE_NOT_READY')
+            return progress
+
+    def _run_ready(self, limit, progress):
+        processed=0;errors=progress['errors']
         try:self.flush_deferred()
-        except Exception:errors.append('DEFERRED_EVENT_PUBLICATION_PENDING')
+        except CollectorNotReady:
+            raise
+        except Exception as exc:
+            errors.append('DEFERRED_EVENT_PUBLICATION_PENDING')
+            if not publication_network_error(exc):
+                result = self.receive_only(limit=limit)
+                result['errors'] = errors + result['errors']
+                return result
+        self._require_ready()
         try:self.progress_session_resets()
-        except Exception:errors.append('SESSION_RESET_PROGRESS_PENDING')
+        except CollectorNotReady:
+            raise
+        except Exception:
+            result = self.receive_only(limit=limit)
+            result['errors'] = errors + ['SESSION_RESET_PROGRESS_PENDING'] + result['errors']
+            return result
         inputs=self._oss_inputs(limit,errors)
         order={'session_reset':-1,'cancel':0,'query':1,'command':2}
         for env,source,fingerprint,adapter,source_token in sorted(inputs,key=lambda item:order.get(item[0].get('kind'),3)):
             try:
+                self._require_ready()
                 if self.ledger.source_done(source,fingerprint):
+                    self._require_ready()
                     if adapter:adapter.ack(source_token)
                     continue
                 # File intake authenticated the envelope; revalidate current
                 # identity/expiry immediately before entering the execution ledger.
-                self.codec._validate(env)
+                # A cancellation admitted before its envelope deadline remains
+                # effective when recovered from the local authenticated ledger.
+                self.codec._validate(env, allow_expired=env['kind']=='cancel' and isinstance(adapter,FileGatewayTransport))
                 kind=env['kind'];command=env['payload']
                 if kind not in order:
+                    self._require_ready()
                     self.ledger.mark_source(source,fingerprint,reason='unsupported-downlink-kind')
+                    self._require_ready()
                     if adapter:adapter.ack(source_token)
                     errors.append('UNSUPPORTED_DOWNLINK_KIND');continue
                 reply=self.adapters.get(command.get('transport'))
                 if reply is None:raise TransportUnavailable('NOT_CONFIGURED: ORIGINAL_REPLY_TRANSPORT')
                 if kind=='session_reset':
+                    self._require_ready()
                     ack=self.ledger.session_reset(command,native_quiescent=self.native_quiescent,
                         published_source_highwater=reply.store.source_highwater)
+                    self._require_ready()
                     reply.queue_session_reset_ack(ack)
+                    self._require_ready()
                     self.ledger.mark_source(source,fingerprint,reason='session-reset-ack-queued')
+                    self._require_ready()
                     if adapter:adapter.ack(source_token)
                     processed+=1
+                    progress['processed']=processed
                     continue
                 if kind=='cancel':
+                    self._require_ready()
                     outcome=self.ledger.cancel(command)
                     if outcome.get('status')=='unknown':
                         # Expiry cannot undo a native send. Read exact late
                         # execution evidence; never re-execute the command.
+                        self._require_ready()
                         outcome=self.ledger.reconcile(command,self.native_reconcile)
-                elif kind=='query':outcome=self.ledger.reconcile(command,self.native_reconcile)
-                else:outcome=self.ledger.execute(command,self.native_send)
+                elif kind=='query':
+                    self._require_ready()
+                    outcome=self.ledger.reconcile(command,self.native_reconcile)
+                else:
+                    self._require_ready()
+                    outcome=self.ledger.execute(command,self.native_send)
+                self._require_ready()
                 self.flush_deferred()
                 # A held command has never entered native execution. Keep the
                 # original source unacked so clearing an echo hold can retry it.
-                if outcome.get('evidence')=='native-echo-classification-held':continue
+                if outcome.get('evidence') in ('native-echo-classification-held','local-control-awaiting-application'):continue
                 # Persist the outcome and receipt queue before acknowledging input.
                 # Network failure later does not require repeating the native action.
+                self._require_ready()
                 reply.queue_receipt(command,outcome)
+                self._require_ready()
                 self.ledger.mark_source(source,fingerprint)
+                self._require_ready()
                 if adapter:adapter.ack(source_token)
                 processed+=1
+                progress['processed']=processed
+            except CollectorNotReady:
+                raise
             except ProtocolError:
+                self._require_ready()
                 self.ledger.mark_source(source,fingerprint,reason='command-validation-rejected')
+                self._require_ready()
                 if adapter:adapter.ack(source_token)
                 errors.append('COMMAND_VALIDATION_REJECTED')
             except Exception:
                 errors.append('COMMAND_OR_RECEIPT_PERSISTENCE_UNAVAILABLE')
         for adapter in self.adapters.values():
+            self._require_ready()
             try:adapter.flush_publications(limit=limit)
+            except CollectorNotReady:
+                raise
             except Exception:errors.append('RECEIPT_PUBLICATION_PENDING')
         for route,adapter in self.adapters.items():
+            self._require_ready()
             try:adapter.flush_events(limit=limit)
+            except CollectorNotReady:
+                raise
             except Exception:errors.append(route+':EVENT_PUBLICATION_PENDING')
         return {'processed':processed,'errors':errors}
 
@@ -121,11 +212,13 @@ class CollectorBridge:
         """Resume a durable barrier after restart without re-executing a command."""
         acknowledgements=[]
         for request in self.ledger.pending_session_resets():
+            self._require_ready()
             adapter=self.adapters.get(request['transport'])
             if adapter is None:
                 raise TransportUnavailable('NOT_CONFIGURED: ORIGINAL_REPLY_TRANSPORT')
             ack=self.ledger.session_reset(request,native_quiescent=self.native_quiescent,
                 published_source_highwater=adapter.store.source_highwater)
+            self._require_ready()
             adapter.queue_session_reset_ack(ack)
             acknowledgements.append(ack)
         return acknowledgements
@@ -208,6 +301,10 @@ class CollectorBridge:
             self.ledger.finish_inbound_journal(data['event_id'],data['peer_id'],sequence)
         for route,adapter in self.adapters.items():
             try:adapter.flush_events(limit=200)
-            except Exception:errors.append(route+':EVENT_PUBLICATION_PENDING')
+            except Exception as exc:
+                errors.append(route+':EVENT_PUBLICATION_PENDING')
+                if not publication_network_error(exc):
+                    self.last_publication_errors = errors
+                    raise
         self.last_publication_errors=errors
         return sequence

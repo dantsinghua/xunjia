@@ -3,8 +3,6 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import hashlib
-import json
-import os
 from pathlib import Path
 import sqlite3
 import time
@@ -13,7 +11,7 @@ from fastapi import APIRouter, Body, Request
 from collector.qtrade_fix import Session, FixAuthenticationError, FixProtocolError
 from . import qt_credentials as credentials
 from .qt_quotes import QtQuoteBook, canonical
-from .quote_control import _Lease
+from .quote_credentials import QuoteFileLease as _Lease
 
 
 class QtControl:
@@ -51,8 +49,7 @@ class QtControl:
 
     def _new_book(self,cfg):
         if 'journal_path' in cfg:
-            return QtQuoteBook(self.state_dir/'qt-dialogues.sqlite',source_id=cfg['source_id'],
-                account_owners=cfg['account_owners'],timezone=cfg['timezone'],clock=self.clock,journal=cfg['journal_path'])
+            return QtQuoteBook.from_journal(self.state_dir, cfg, clock=self.clock)
         namespace=hashlib.sha256(canonical([cfg[k] for k in
             ('source_id','host','port','username','sender_comp_id','target_comp_id')]).encode()).hexdigest()[:32]
         return QtQuoteBook(self.state_dir/'qt-fix'/('quotes-'+namespace+'.sqlite'),
@@ -85,16 +82,33 @@ class QtControl:
                 'stats':dict(self.stats)}
 
     def rows(self, owner):
+        if self._book is None:return []
+        return self._annotate(self._book.rows(owner),self._live_selection())
+
+    def page_records(self,owner,**query):
+        if self._book is None:return [],0
+        seen=self._live_selection()
+        rows,total=self._book.page_records(owner,**query)
+        return self._annotate(rows,seen),total
+
+    def record_chunks(self,owner,**query):
         book=self._book
-        if book is None:return []
-        rows=book.rows(owner)
-        if self._legacy is not None:
-            if self._legacy._task and not self._legacy._task.done() and self._legacy.state=='journal_readable':return rows
-        connected=self._connected and self.state=='streaming'
-        seen=set(self._seen)
+        if book is None:return
+        seen=self._live_selection()
+        for rows in book.record_chunks(owner,**query):
+            yield self._annotate(rows,seen)
+
+    def _live_selection(self):
+        legacy=self._legacy
+        if legacy and legacy._task and not legacy._task.done() and legacy.state=='journal_readable':return None
+        return set(self._seen) if self._connected and self.state=='streaming' else set()
+
+    @staticmethod
+    def _annotate(rows,seen):
+        if seen is None:return rows
         for row in rows:
             fields=row['qt_fields'];key=(fields.get('OwnQtNO'),fields.get('NegotiationID'),fields.get('Operator'))
-            if not connected or key not in seen:
+            if key not in seen:
                 if row['qt_status']=='ACTIVE':row['qt_status']='FEED_UNCONFIRMED'
                 row['qt_compare_reasons']={side:reason or 'FEED_UNCONFIRMED' for side,reason in row['qt_compare_reasons'].items()}
         return rows
@@ -113,8 +127,7 @@ class QtControl:
         async with self._lock:
             if self.status(owner)['collector_active']:raise ValueError('QT_STOP_BEFORE_CONFIG_CHANGE')
             with credentials.config_lock(self.path):
-                lease=_Lease(self._lease_path());lease.acquire()
-                try:
+                with _Lease(self._lease_path()):
                     old,rev=credentials.load(self.path)
                     values,legacy=credentials.merge(old,body,owner,rev)
                     candidate=self._new_book(values)  # Validate storage before changing shared configuration.
@@ -126,7 +139,6 @@ class QtControl:
                     credentials.write(self.path,values)
                     self._reload();self._seen.clear();self._legacy=None;self._book=candidate
                     self.state='stopped';self.code='QT_STOPPED';self._connected=False
-                finally:lease.release()
             return self.status(owner)
 
     async def start(self,owner,body=None,*,persist=True):
@@ -180,14 +192,13 @@ class QtControl:
                 return {'ok':self._connected,'reused':True,'saved':False,'note':'复用当前QT连接状态，未建立第二个会话'}
             self._reload()
             if not self.configured or 'journal_path' in self._cfg:raise ValueError('QT_SAVE_FIX_CONNECTION_FIRST')
-            lease=_Lease(self._lease_path());lease.acquire()
-            try:
-                session=self.session_factory(self._cfg,receive=lambda _:None,update=lambda **_:None)
-                await asyncio.wait_for(session.run(probe=True),self._cfg['connect_timeout_seconds']*2+3)
-                return {'ok':True,'saved':False,'reused':False,'note':'FIX登录与注销测试通过；未启动持续供数，未写入报价'}
-            except FixAuthenticationError:return {'ok':False,'saved':False,'code':'QT_FIX_AUTH_REJECTED','note':'FIX认证被拒绝'}
-            except (OSError,ValueError,asyncio.TimeoutError):return {'ok':False,'saved':False,'code':'QT_FIX_PROBE_FAILED','note':'FIX连接测试未通过，请检查地址、协议与证书'}
-            finally:lease.release()
+            with _Lease(self._lease_path()):
+                try:
+                    session=self.session_factory(self._cfg,receive=lambda _:None,update=lambda **_:None)
+                    await asyncio.wait_for(session.run(probe=True),self._cfg['connect_timeout_seconds']*2+3)
+                    return {'ok':True,'saved':False,'reused':False,'note':'FIX登录与注销测试通过；未启动持续供数，未写入报价'}
+                except FixAuthenticationError:return {'ok':False,'saved':False,'code':'QT_FIX_AUTH_REJECTED','note':'FIX认证被拒绝'}
+                except (OSError,ValueError,asyncio.TimeoutError):return {'ok':False,'saved':False,'code':'QT_FIX_PROBE_FAILED','note':'FIX连接测试未通过，请检查地址、协议与证书'}
 
     async def startup(self):
         self._reload()

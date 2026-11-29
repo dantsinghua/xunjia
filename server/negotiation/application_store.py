@@ -2,7 +2,7 @@
 from __future__ import annotations
 import json
 from copy import deepcopy
-from .store import Store, encoded, identity, new_id
+from .store import decoded_row, Store, encoded, identity
 from .prices import InvalidFact
 def status_label(group, peer=None):
     """One execution-aware status for market, batch and member projections."""
@@ -39,18 +39,16 @@ class ApplicationStore(Store):
                     and basis['member_control']+1==peer['control_version']):return True
         return False
 
-    @staticmethod
-    def thread_is_current(tx,thread):
-        binding=tx.execute('SELECT account_uid,workbench_id FROM xj2_binding WHERE owner_id=?',(thread['owner_id'],)).fetchone()
-        return bool(binding and thread.get('workbench_id') is not None and
-            (thread['account_uid'],thread['workbench_id'])==(binding['account_uid'],binding['workbench_id']))
+    _allow_unbound_threads = False
+
     def binding_for(self, owner):
         with self.db.transaction(write=False) as tx:
             row=tx.execute('SELECT b.*,o.send_allowed FROM xj2_binding b JOIN xj2_owner o ON o.owner_id=b.owner_id WHERE b.owner_id=?',(owner,)).fetchone()
         if not row:return None
+        context_id=json.loads(row['config_json']).get('context_id')
         return {'owner_user_id':row['owner_id'],'account_uid':row['account_uid'],
                 'workbench_id':row['workbench_id'],'transport':row['transport'],
-                'version':row['version'],'bot_enabled':row['send_allowed'],**({'context_id':json.loads(row['config_json'])['context_id']} if json.loads(row['config_json']).get('context_id') else {})}
+                'version':row['version'],'bot_enabled':row['send_allowed'],**({'context_id':context_id} if context_id else {})}
     def bind_account(self,owner_user_id,account_uid,workbench_id,transport='oss'):
         for value,label,size in ((owner_user_id,'owner',160),(account_uid,'account',80),(workbench_id,'workbench',160)):
             identity(value,label,size)
@@ -83,21 +81,19 @@ class ApplicationStore(Store):
         row=tx.execute('SELECT * FROM xj2_binding WHERE owner_id=?',(owner,)).fetchone()
         if row is None:raise PermissionError('尚未绑定本人采集账号，请先在账号设置中完成绑定')
         return dict(row)
-    def audit(self,tx,owner,kind,entity,data):
-        tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES(?,?,?,?,?,?)',
-                   (new_id(),owner,kind,entity,self.clock(),encoded(data)))
+    @staticmethod
+    def _visible_group_rows(tx, owner, query):
+        if not tx.execute('SELECT 1 FROM xj2_binding WHERE owner_id=?',(owner,)).fetchone():return []
+        retired = {row['entity_id'] for row in tx.execute("SELECT entity_id FROM xj2_audit WHERE owner_id=? AND kind='workspace_group_retired'", (owner,)).fetchall()}
+        return [row for row in tx.execute(query, (owner,)).fetchall() if row['group_id'] not in retired]
+
     def group_rows(self,owner,*,tx=None):
         if tx is None:
             with self.db.transaction(write=False) as session:return self.group_rows(owner,tx=session)
-        if not tx.execute('SELECT 1 FROM xj2_binding WHERE owner_id=?',(owner,)).fetchone():return []
-        retired={row['entity_id'] for row in tx.execute("SELECT entity_id FROM xj2_audit WHERE owner_id=? AND kind='workspace_group_retired'",(owner,)).fetchall()}
-        rows=tx.execute('SELECT * FROM xj2_group g WHERE owner_id=? AND (NOT EXISTS (SELECT 1 FROM xj2_binding b WHERE b.owner_id=g.owner_id) OR EXISTS (SELECT 1 FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id JOIN xj2_binding b ON b.owner_id=t.owner_id AND b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id WHERE p.group_id=g.group_id AND t.owner_id=g.owner_id)) AND NOT EXISTS (SELECT 1 FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id JOIN xj2_binding b ON b.owner_id=g.owner_id WHERE p.group_id=g.group_id AND (t.owner_id<>b.owner_id OR t.account_uid<>b.account_uid OR t.workbench_id IS NULL OR t.workbench_id<>b.workbench_id)) ORDER BY created_at,group_id',(owner,)).fetchall()
+        rows = self._visible_group_rows(tx, owner, 'SELECT * FROM xj2_group g WHERE owner_id=? AND (NOT EXISTS (SELECT 1 FROM xj2_binding b WHERE b.owner_id=g.owner_id) OR EXISTS (SELECT 1 FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id JOIN xj2_binding b ON b.owner_id=t.owner_id AND b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id WHERE p.group_id=g.group_id AND t.owner_id=g.owner_id)) AND NOT EXISTS (SELECT 1 FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id JOIN xj2_binding b ON b.owner_id=g.owner_id WHERE p.group_id=g.group_id AND (t.owner_id<>b.owner_id OR t.account_uid<>b.account_uid OR t.workbench_id IS NULL OR t.workbench_id<>b.workbench_id)) ORDER BY created_at,group_id')
         result=[]
         for row in rows:
-            if row['group_id'] in retired:continue
-            g=dict(row)
-            for field in ('policy','boundary','valuation','plan','handoff'):
-                g[field]=json.loads(g.pop(field+'_json'))
+            g=decoded_row(row, 'policy', 'boundary', 'valuation', 'plan', 'handoff')
             g['summary']=self._summary(tx,dict(row))
             peers=tx.execute('SELECT p.*,t.peer_uid,t.workbench_id,t.account_uid,t.ingest_revision,t.analyzed_revision FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id WHERE p.group_id=? ORDER BY p.member_id',(g['group_id'],)).fetchall()
             g['peers']=[]
@@ -125,17 +121,36 @@ class ApplicationStore(Store):
             groups=self.group_rows(owner,tx=tx)
             threads=[dict(row) for row in tx.execute('SELECT * FROM xj2_thread t WHERE owner_id=? AND (NOT EXISTS (SELECT 1 FROM xj2_binding b WHERE b.owner_id=t.owner_id) OR EXISTS (SELECT 1 FROM xj2_binding b WHERE b.owner_id=t.owner_id AND b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id)) ORDER BY thread_id',(owner,)).fetchall()]
             active_threads={p['thread_id'] for group in groups for p in group['peers']}
-            threads=[t for t in threads if self.thread_is_current(tx,t) and
-                (self.workspace_cut(tx,owner,t['thread_id'])<0 or t['thread_id'] in active_threads or
-                 bool(tx.execute('SELECT 1 FROM xj2_message WHERE thread_id=? AND ingest_revision>? AND historical=0 LIMIT 1',
-                    (t['thread_id'],self.workspace_cut(tx,owner,t['thread_id']))).fetchone()))]
-            for t in threads:
+            current=((t,self.workspace_cut(tx,owner,t['thread_id'])) for t in threads if self.thread_is_current(tx,t))
+            visible=[(t,cut) for t,cut in current if cut<0 or t['thread_id'] in active_threads or tx.execute(
+                'SELECT 1 FROM xj2_message WHERE thread_id=? AND ingest_revision>? AND historical=0 LIMIT 1',
+                (t['thread_id'],cut)).fetchone()]
+            for t,cut in visible:
                 t['analysis_pending']=self._analysis_pending(tx,t)
-                latest=tx.execute('SELECT state,result_json FROM xj2_analysis WHERE thread_id=? AND through_revision>? ORDER BY through_revision DESC LIMIT 1',(t['thread_id'],self.workspace_cut(tx,owner,t['thread_id']))).fetchone()
+                latest=tx.execute('SELECT state,result_json FROM xj2_analysis WHERE thread_id=? AND through_revision>? ORDER BY through_revision DESC LIMIT 1',(t['thread_id'],cut)).fetchone()
                 t['analysis_state']=latest['state'] if latest else 'IDLE'
                 t['analysis_result']=json.loads(latest['result_json']) if latest else None
             return {'engine':'v22','revision':owner_row['projection_version'],'groups':groups,
-                    'threads':threads,'send_allowed':bool(owner_row['send_allowed'])}
+                    'threads':[t for t,_ in visible],'send_allowed':bool(owner_row['send_allowed'])}
+    @staticmethod
+    def _page_contexts(tx, rows):
+        """只批量读取本次已核验会话的消息。分块兼容 SQLite 的绑定参数上限。"""
+        contexts = {}
+        for start in range(0, len(rows), 500):
+            ids = [row['message_id'] for row in rows[start:start + 500]]
+            marks = ','.join('?' for _ in ids)
+            sql = f"""SELECT s.message_id,s.member_id,s.relation,g.group_id,g.bond_code,g.plan_json
+                      FROM xj2_scope s JOIN xj2_peer p ON p.member_id=s.member_id
+                      JOIN xj2_group g ON g.group_id=p.group_id
+                      WHERE s.message_id IN ({marks}) AND s.relation<>'REMOVED'
+                      ORDER BY s.message_id,s.member_id"""
+            for linked in tx.execute(sql, tuple(ids)).fetchall():
+                item = dict(linked)
+                message_id = item.pop('message_id')
+                item['name'] = json.loads(item.pop('plan_json')).get('name', item['bond_code'])
+                contexts.setdefault(message_id, []).append(item)
+        return contexts
+
     def raw_page(self,owner,thread_id,*,after_revision=0,limit=200):
         with self.db.transaction(write=False) as tx:
             t=self.require_current_thread(tx,owner,thread_id)
@@ -145,10 +160,10 @@ class ApplicationStore(Store):
             messages=[]
             reset=self._account_reset(tx,owner,t['account_uid'],workbench_id=t.get('workbench_id') or '',applied_only=True)
             cut=json.loads(reset['local_cut_json']) if reset else None
+            contexts = self._page_contexts(tx, rows)
             for row in rows:
-                item=dict(row)
-                item['contexts']=[dict(c) for c in tx.execute("SELECT s.member_id,s.relation,g.group_id,g.bond_code,g.plan_json FROM xj2_scope s JOIN xj2_peer p ON p.member_id=s.member_id JOIN xj2_group g ON g.group_id=p.group_id WHERE s.message_id=? AND s.relation<>'REMOVED'",(row['message_id'],)).fetchall()]
-                for c in item['contexts']:c['name']=json.loads(c.pop('plan_json')).get('name',c['bond_code'])
+                item = dict(row)
+                item['contexts'] = contexts.get(row['message_id'], [])
                 old_reset=bool(cut and (row['ingest_revision']<=cut.get('local_revisions',{}).get(thread_id,0) or row['source_seq']>0 and row['source_seq']<=cut['source_highwater'] or row['historical']))
                 item['analysis_state']='RESET_HISTORY' if old_reset else 'ANALYZED' if row['ingest_revision']<=t['analyzed_revision'] else 'QUEUED'
                 if not old_reset and any(c['relation'] in ('INVALID','UNRESOLVED') for c in item['contexts']):item['analysis_state']='NEEDS_REVIEW'
@@ -158,18 +173,16 @@ class ApplicationStore(Store):
         return {'revision':version,'thread':t,'messages':messages,'next_revision':rows[-1]['ingest_revision'] if rows else after_revision}
     def command_rows(self,owner):
         with self.db.transaction(write=False) as tx:
-            if not tx.execute('SELECT 1 FROM xj2_binding WHERE owner_id=?',(owner,)).fetchone():return []
-            retired={row['entity_id'] for row in tx.execute("SELECT entity_id FROM xj2_audit WHERE owner_id=? AND kind='workspace_group_retired'",(owner,)).fetchall()}
-            rows=tx.execute('SELECT c.*,t.peer_uid FROM xj2_command c JOIN xj2_thread t ON t.thread_id=c.thread_id WHERE t.owner_id=? AND (NOT EXISTS (SELECT 1 FROM xj2_binding b WHERE b.owner_id=t.owner_id) OR EXISTS (SELECT 1 FROM xj2_binding b WHERE b.owner_id=t.owner_id AND b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id)) ORDER BY c.created_at,c.command_id',(owner,)).fetchall()
-            return [dict(row) for row in rows if row['group_id'] not in retired]
+            rows = self._visible_group_rows(tx, owner, 'SELECT c.*,t.peer_uid FROM xj2_command c JOIN xj2_thread t ON t.thread_id=c.thread_id WHERE t.owner_id=? AND (NOT EXISTS (SELECT 1 FROM xj2_binding b WHERE b.owner_id=t.owner_id) OR EXISTS (SELECT 1 FROM xj2_binding b WHERE b.owner_id=t.owner_id AND b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id)) ORDER BY c.created_at,c.command_id')
+            return [dict(row) for row in rows]
     def market_overlays(self,owner):
-        groups=self.group_rows(owner)
-        labels={g['bond_code']:status_label(g) for g in groups if not g['archived']}
+        labelled_groups=[(g,status_label(g)) for g in self.group_rows(owner) if not g['archived']]
+        labels={g['bond_code']:label for g,label in labelled_groups}
         try:prefs=self.preferences(owner)
         except PermissionError:prefs={}
         floors=deepcopy(prefs.get('floors',{}))
-        for group in groups:
-            if group['archived'] or group['state']=='CLOSED':continue
+        for group,label in labelled_groups:
+            if group['state']=='CLOSED':continue
             code=group['bond_code']
             entry=floors.setdefault(code,{})
             entry.setdefault('instructions',[]).append({
@@ -177,7 +190,7 @@ class ApplicationStore(Store):
                 'target_volume':group['target_volume'],'trade_day':group['trade_day'],
                 'opening_yield_pct':group['plan'].get('opening_yield_pct'),
                 'boundary':deepcopy(group['boundary']),
-                'state':group['state'],'status':status_label(group),
+                'state':group['state'],'status':label,
             })
         return labels,floors
     def switch_transport(self,owner,route,expected_version):

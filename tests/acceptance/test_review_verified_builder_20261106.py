@@ -13,8 +13,12 @@ from tests.release.test_deployment_contract import bundle, manifest
 def build_case(tmp_path, monkeypatch):
     root = tmp_path / 'frozen-source'
     (root / 'tests').mkdir(parents=True)
-    (root / 'tests/run_verification.py').write_text("def manifest(): return {'server/app.py':'synthetic-source-hash'}\n")
+    (root / 'tests/run_verification.py').write_text("from pathlib import Path\nimport hashlib\n\ndef manifest():\n    root = Path(__file__).resolve().parents[1]\n    return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in ('server/app.py', 'config/xunjia.env.example')}\n")
     (root / 'server').mkdir()
+    from pathlib import Path
+    template = root / "config/xunjia.env.example"
+    template.parent.mkdir(parents=True, exist_ok=True)
+    template.write_bytes((Path(__file__).resolve().parents[2] / "config/xunjia.env.example").read_bytes())
     (root / 'server/app.py').write_text('# frozen synthetic source\n')
     (root / 'web/dist').mkdir(parents=True)
     (root / 'web/dist/index.html').write_text('<main>synthetic frozen UI</main>')
@@ -39,17 +43,21 @@ def build_case(tmp_path, monkeypatch):
         for name in names])
     verification = evidence / 'result.json'
     verification.write_text(json.dumps(gate))
-    (evidence / 'source-after.json').write_text(json.dumps({'server/app.py': 'synthetic-source-hash'}))
+    (evidence / 'source-after.json').write_text(json.dumps({'server/app.py': __import__('hashlib').sha256((root / 'server/app.py').read_bytes()).hexdigest(), 'config/xunjia.env.example': __import__('hashlib').sha256(template.read_bytes()).hexdigest()}))
     import deploy.frontend_build
     import deploy.build_incremental
     monkeypatch.setattr(deploy.frontend_build, 'verify_frontend_build',
-                        lambda _: dict(version='synthetic-ui', source_hash='synthetic-ui-hash'))
+                        lambda _, dist=None: dict(version='synthetic-ui', source_hash='synthetic-ui-hash'))
     monkeypatch.setattr(verified.shutil, 'disk_usage', lambda _: SimpleNamespace(free=128 * 1024**3))
     monkeypatch.setattr(verified.subprocess, 'check_output', lambda *args, **kwargs: 'synthetic-commit\n')
     capsules = []
     def capsule(baselines, target, output):
         capsules.append((list(baselines), target))
         output.write_text('# synthetic capsule only\n')
+        # Materialize both staged outputs, as the real capsule builder does.
+        output.write_bytes(b'# synthetic offline capsule\n')
+        output.with_name(output.name + '.sha256').write_text(
+            __import__('hashlib').sha256(output.read_bytes()).hexdigest() + '  ' + output.name + '\n')
         return {'build_id': json.loads((target / 'VERSION.json').read_text())['build_id']}
     monkeypatch.setattr(deploy.build_incremental, 'build', capsule)
     return SimpleNamespace(root=root, baseline=baseline, reference=reference, gate=gate,
@@ -94,9 +102,16 @@ def test_source_changed_since_gate_cannot_be_built(build_case):
 
 def test_retained_reference_baselines_cannot_silently_disappear(build_case):
     case = build_case
-    with pytest.raises(ValueError, match='(?i)(baseline|supported)'):
-        run(case, [case.reference])
+    with pytest.raises(ValueError, match='PRESERVED_RELEASE_BASELINE_REQUIRED'):
+        run(case, [])
     assert not case.target.exists() and case.capsules == []
+    # The requested reference must be present; an older transitive baseline is optional.
+    release = run(case, [case.reference])
+    from pathlib import Path
+    import json
+    version = json.loads((Path(release['target']) / 'VERSION.json').read_bytes())
+    reference = json.loads((case.reference / 'VERSION.json').read_bytes())
+    assert version['supported_base_build_ids'] == [reference['build_id']]
 
 
 def test_empty_pytest_evidence_cannot_be_relabelled_frozen_green(build_case):

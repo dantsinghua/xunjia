@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib
 import importlib.metadata
 import json
@@ -77,7 +76,7 @@ def main():
         if args.site_config:
             from common import effective_env, read_env, validate_config
             values=effective_env(read_env(args.prefix/'config/xunjia.env'),args.prefix,args.prefix/'app')
-            validate_config(values,ready=True)
+            validate_config(values,ready=True,config_dir=args.prefix/"config")
             if not values.get('XUNJIA_INSTITUTION_CONFIG'):
                 raise ValueError('INSTITUTION_CONFIG_REQUIRED_FOR_FRESH_DEPLOYMENT')
             path=Path(values['XUNJIA_INSTITUTION_CONFIG'])

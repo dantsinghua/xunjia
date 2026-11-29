@@ -7,57 +7,26 @@ source, never synthetic prices.
 from __future__ import annotations
 
 import json
-import math
-import re
+from contextlib import nullcontext
 from copy import deepcopy
 
 from .domain import decimal
 
-CHIPS = {
-    '当前状态':['全部','待询价','询价中','待回执','发送失败','转人工','已报价','还价中','待人工确认','已成交','已暂停','未成交','已撤价','已放弃','待核对','停止中'],
-    '方案':['默认方案','Z1','D1','D3','习情','我的关注'],
-    '报价类型':['全部','实盘','可部分执行','意向价'],
-    '清算':['全部','+0','+1','+N'], '标签':['全部','绿色债','科创债','公募','私募'],
-    '类型':['全部信用','国债','政金债','中票','短融','PPN','公司债','企业债','ABS','次级债'],
-    '期限':['不限','<1Y','1–3Y','3–5Y','5–7Y','7–10Y','10Y+'],
-}
-PRICES = ('Bid','Ofr','Bid-中债','中债-Ofr','买量','卖量')
+# 继续从 server.market 导出既有筛选接口，页面、导出及调用方使用同一套规则。
+from .market_filters import CHIPS, PRICES, matches, maturity_years, number, validate_filter
+from .market_groups import BID_FIELDS, OFFER_FIELDS
+
+
+# 容量诊断通过 server.market.json 观察每次解码；已解析的筛选对象应直接进入校验。
 def parse_filter(value):
-    if value is None or value=='':value={}
-    if isinstance(value,str):
-        try:value=json.loads(value)
-        except (TypeError,ValueError):raise ValueError('筛选条件须为JSON对象') from None
-    if not isinstance(value,dict):raise ValueError('筛选条件无效')
-    if set(value)-{'keyword','chips','prices','channel','broker','groups'}:raise ValueError('不支持的筛选字段')
-    result={'keyword':'','chips':{},'prices':{},'channel':'best','broker':'','groups':['bond-all'],**value}
-    if not isinstance(result['keyword'],str) or len(result['keyword'])>200:raise ValueError('关键词无效')
-    if result['channel'] not in ('best','qt','broker','mm'):raise ValueError('报价通道无效')
-    if not isinstance(result['broker'],str) or len(result['broker'])>80:raise ValueError('经纪商无效')
-    for field in ('chips','prices'):
-        if not isinstance(result[field],dict):raise ValueError('筛选条件无效')
-    for name,index in result['chips'].items():
-        if name not in CHIPS or type(index) is not int or not 0<=index<len(CHIPS[name]):raise ValueError('筛选选项无效')
-    for name,bounds in result['prices'].items():
-        if name not in PRICES or not isinstance(bounds,dict) or set(bounds)-{'lo','hi'}:raise ValueError('价格区间无效')
-        parsed=[decimal(bounds[key]) if bounds.get(key) not in (None,'') else None for key in ('lo','hi')]
-        if all(x is not None for x in parsed) and parsed[0]>parsed[1]:raise ValueError('区间下限大于上限')
-    groups=result['groups']
-    if not isinstance(groups,list) or len(groups)>50 or any(not isinstance(g,str) or len(g)>80 for g in groups):raise ValueError('订阅组无效')
-    return result
-
-
-def number(value):
-    try:
-        n=float(value)
-        return n if math.isfinite(n) else None
-    except (TypeError,ValueError):return None
-
-
-def maturity_years(days, term):
-    value=number(days)
-    if value is not None:return value/365
-    match=re.search(r'(\d+(?:\.\d+)?)\s*Y',str(term or ''),re.I)
-    return number(match.group(1)) if match else None
+    if value is None or value == '':
+        value = {}
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            raise ValueError('筛选条件须为JSON对象') from None
+    return validate_filter(value)
 
 
 def has_private_value(floor):
@@ -65,7 +34,7 @@ def has_private_value(floor):
     if not isinstance(floor,dict):return False
     for item in floor.get('instructions') or []:
         if (isinstance(item,dict) and item.get('our_side') in ('BUY','SELL')
-                and number(item.get('target_volume')) is not None and number(item['target_volume'])>0):
+                and (number(item.get('target_volume')) or 0) > 0):
             return True
     if floor.get('kind') not in ('bp','yield'):return False
     try:decimal(floor.get('value'))
@@ -113,46 +82,6 @@ def project_intent(row, floor):
         pass
 
 
-def matches(row,f):
-    keyword=f['keyword'].strip().lower()
-    if keyword and not any(keyword in str(row.get(k) or '').lower() for k in ('code','name','issuer')):return False
-    def pick(name):return CHIPS[name][f['chips'].get(name,0)]
-    for name,field in [('当前状态','status'),('方案','scheme'),('报价类型','firmness'),('清算','clearing'),('类型','bondType')]:
-        if f['chips'].get(name,0) and row.get(field)!=pick(name):return False
-    tags=row.get('tags') or []
-    if not isinstance(tags,list):tags=[]
-    if f['chips'].get('标签',0):
-        aliases={'绿色债':['绿色债','绿'],'科创债':['科创债','科创']}.get(pick('标签'),[pick('标签')])
-        if not any(tag in tags or tag in str(row.get('name') or '') for tag in aliases):return False
-    years=maturity_years(row.get('residual_days'),row.get('term'))
-    if f['chips'].get('期限',0):
-        lo,hi=[(0,math.inf),(0,1),(1,3),(3,5),(5,7),(7,10),(10,math.inf)][f['chips']['期限']]
-        if years is None or not lo<=years<hi:return False
-    group_dims={}
-    for group in f['groups']:
-        if group=='bond-all':continue
-        dim,_,value=group.partition('_')
-        accepted=False
-        if dim=='bond-type':accepted=row.get('bondType')==value
-        elif dim=='bond-rating':accepted=row.get('bondRating')==value
-        elif dim=='bond-prov':accepted=row.get('prov')==value
-        elif dim=='bond-clearing':accepted=value in ('T0','T1','TN') and row.get('clearing')=={'T0':'+0','T1':'+1','TN':'+N'}[value]
-        elif dim=='bond-tenor':
-            intervals={'lt1':(0,1),'1to3':(1,3),'3to5':(3,5),'5to7':(5,7),'7to10':(7,10),'gt10':(10,math.inf)}
-            lo,hi=intervals.get(value,(math.inf,math.inf));accepted=years is not None and lo<=years<hi
-        group_dims[dim]=group_dims.get(dim,False) or accepted
-    if not all(group_dims.values()):return False
-    bid,ofr,val=number(row.get('ob')),number(row.get('oo')),number(row.get('val_yield'))
-    values={'Bid':bid,'Ofr':ofr,'Bid-中债':None if bid is None or val is None else (bid-val)*100,
-            '中债-Ofr':None if ofr is None or val is None else (val-ofr)*100,'买量':number(row.get('obv')),'卖量':number(row.get('oov'))}
-    for key,bounds in f['prices'].items():
-        for part in ('lo','hi'):
-            if bounds.get(part) in (None,''):continue
-            bound=float(decimal(bounds[part]));v=values[key]
-            if v is None or (part=='lo' and v<bound-1e-9) or (part=='hi' and v>bound+1e-9):return False
-    return True
-
-
 class MarketService:
     def __init__(self,repository,*,rows_provider=None,static_provider=None,detail_provider=None,brokers_provider=None,qt_provider=None,static_lookup=None):
         self.repo=repository
@@ -172,7 +101,7 @@ class MarketService:
     @staticmethod
     def _project(sources,status,floors):
         # Construct a whitelist projection: source extras cannot leak intent.
-        keys=('code','name','bondUniCode','flowId','issueTime','ob','obv','obs','oo','oov','oos','val_yield','net_price',
+        keys=('code','name','bondUniCode','flowId','issueTime',*BID_FIELDS,*OFFER_FIELDS,'val_yield','net_price',
               'dur','coupon','valDate','bondType','bondRating','issuerRating','implied','issuer','industry','prov','nature',
               'term','residual_days','tags','firmness','clearing')
         result=[]
@@ -188,9 +117,9 @@ class MarketService:
             result.append(row)
         return result
 
-    def _public_query(self,owner,f,*,before=0,before_uni=0,limit=50,codes=None,excluded=()):
+    def _public_query(self,owner,f,*,before=0,before_uni=0,limit=50,codes=None,excluded=(),overlays=None):
         if f['channel'] in ('qt','mm'):return [],0
-        status,floors=self._overlays(owner)
+        status,floors=self._overlays(owner) if overlays is None else overlays
         private_codes={code for code,floor in floors.items() if has_private_value(floor)}
         if len(private_codes)>100000:raise ValueError('本人内部意向候选超过10万条，请缩小范围')
         if self.rows_provider is None:
@@ -226,14 +155,18 @@ class MarketService:
             return page(rows[:limit]+private,before,before_uni,limit),total+extra
         return rows[:limit],total
 
-    def _query(self,owner,f,*,before=0,before_uni=0,limit=50,codes=None,excluded=()):
-        if f['channel']=='qt':
-            from .qt_market import details
-            return details(self,owner,f,before=before,before_uni=before_uni,limit=limit,codes=codes,excluded=excluded)
-        if f['channel']=='best' and self.qt_provider is not None:
-            from .qt_market import combined
-            return combined(self,owner,f,before=before,before_uni=before_uni,limit=limit,codes=codes,excluded=excluded)
-        return self._public_query(owner,f,before=before,before_uni=before_uni,limit=limit,codes=codes,excluded=excluded)
+    def _query(self,owner,f,*,before=0,before_uni=0,limit=50,codes=None,excluded=(),row_ids=None):
+        from .qt_market import combined, details
+        query=dict(before=before,before_uni=before_uni,limit=limit,codes=codes,excluded=excluded)
+        if f['channel']=='qt' or f['channel']=='best' and self.qt_provider is not None:
+            # 同一请求冻结本人意向和公共行情；私有报价由报价簿在独立读事务中取页。
+            overlays=self._overlays(owner)
+            provider=getattr(self.rows_provider,'__self__',None)
+            snapshot=getattr(provider,'public_snapshot',None)
+            with snapshot() if callable(snapshot) else nullcontext():
+                if f['channel']=='qt':return details(self,owner,f,**query,row_ids=row_ids,overlays=overlays)
+                return combined(self,owner,f,**query,overlays=overlays)
+        return self._public_query(owner,f,**query)
 
     def rows(self,owner,f):
         rows,total=self._query(owner,f,limit=self.MAX_SELECTION+1)
@@ -262,7 +195,7 @@ class MarketService:
         # Detail adapters supply market history only. They cannot replace the
         # authenticated bond overlay with a shared-cache intent or another owner.
         return {'bond': rows[0], 'instructions': deepcopy(rows[0].get('instructions',[])),
-                **{key: source[key] for key in ('quotes', 'trades', 'intra', 'hist') if key in source}}
+                **{key: source[key] for key in ('quotes', 'trades', 'intra', 'hist', 'trades_total_today') if key in source}}
 
     def page(self,owner,*,filter_spec=None,before=0,before_uni=0,limit=50):
         f=parse_filter(filter_spec)
@@ -283,13 +216,11 @@ class MarketService:
                 else 'public' if self.rows_provider else 'not_configured')
         private_only=bool(picked) and all(row.get('flowId')==-1 for row in picked)
         if private_only:
-            source='private_intent';reason=None
-        elif picked:
-            reason=None
+            source='private_intent'
         return {'ok':True,'data':picked,'total':total,'hasMore':len(rows)>limit,
                 'nextBefore':picked[-1]['flowId'] if picked else 0,
                 'nextUni':(picked[-1].get('pageKey') or picked[-1].get('bondUniCode') or picked[-1]['code']) if picked else 0,
-                'limit':limit,'emptyReason':reason,'source':source,'groups':f['groups'],
+                'limit':limit,'emptyReason':None if picked else reason,'source':source,'groups':f['groups'],
                 'qtColumns':COLUMNS if qt else [],**mode,
                 'qtStatus':self.qt_provider.status(owner) if self.qt_provider is not None else {'configured':False},
                 'sourceNotice':('内部意向按本人保存值展示；外部未提供的报价留空。'
@@ -307,9 +238,9 @@ class MarketService:
         if row_ids is not None:
             if f['channel']!='qt' or not isinstance(row_ids,list) or len(row_ids)>500 or any(not isinstance(x,str) or not x.startswith('qt-') or len(x)>80 for x in row_ids):
                 raise ValueError('QT明细选择无效')
-            rows,_=self._query(owner,f,limit=self.MAX_SELECTION+1)
-            wanted=set(row_ids)
-            return [row for row in rows if row.get('rowId') in wanted]
+            if not row_ids:return []
+            rows,_=self._query(owner,f,row_ids=row_ids,limit=len(row_ids))
+            return rows
         if selection.get('selectAll') is True:
             rows,total=self._query(owner,f,excluded=excluded,limit=self.MAX_SELECTION+1)
             if total>self.MAX_SELECTION:raise ValueError('选择或导出超过10万行，请缩小范围')

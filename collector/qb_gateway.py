@@ -11,11 +11,15 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import pathlib
+import time
+from typing import Any
 
 import httpx
 
+from collector.qb_ws import ORIGIN, UA
 from collector.qb_sign import sign_params
 from relay.site_egress import httpx_request
 
@@ -27,6 +31,26 @@ FE_VER = os.environ.get("QB_FE_VER", "14260")
 
 class QuoteAuthenticationError(RuntimeError):
     """The authentication response did not provide a usable market identity."""
+
+
+def validated_token(payload: Any) -> tuple[str, float | None]:
+    """One token contract for the probe and collector; ea is epoch milliseconds."""
+    token = (payload.get('t') or payload.get('token')) if isinstance(payload, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        raise QuoteAuthenticationError('QUOTE_TOKEN_MISSING')
+    expiration = payload.get('ea')
+    if expiration is None:
+        return token, None
+    try:
+        if isinstance(expiration, bool): raise ValueError()
+        deadline = float(expiration) / 1000 - 60
+        if not math.isfinite(deadline): raise ValueError()
+    except (ValueError, TypeError, OverflowError):
+        raise QuoteAuthenticationError('QUOTE_TOKEN_EXPIRY_INVALID') from None
+    if deadline <= time.time():
+        raise QuoteAuthenticationError('QUOTE_TOKEN_EXPIRED')
+    return token, deadline
+
 
 
 def merge_sid(cookie: str, sid: str) -> str:
@@ -53,10 +77,9 @@ def authenticate(cookie: str, device_id: str) -> dict:
     headers = {
         "Cookie": cookie,
         "Content-Type": "application/json",
-        "Origin": "https://web.innodealing.com",
-        "Referer": "https://web.innodealing.com/",
-        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                       "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"),
+        "Origin": ORIGIN,
+        "Referer": ORIGIN + "/",
+        "User-Agent": UA,
     }
     url, headers, extensions = httpx_request(url, headers)
     request_options = {'extensions': extensions} if extensions else {}

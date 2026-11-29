@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -108,19 +107,19 @@ def inspect(root):
     return version, names
 
 def installed_files(files):
-    result = {}
-    for name, sha in files.items():
-        if name.startswith('app/'):
-            result[name[4:]] = sha
-        elif name.split('/')[0] in ('deploy', 'scripts', 'sql', 'dify', 'frontend') or name == 'VERSION.json':
-            result[name] = sha
-    return result
+    installed_dirs = ('deploy', 'scripts', 'sql', 'dify', 'frontend')
+    return {name[4:] if name.startswith('app/') else name: digest
+            for name, digest in files.items()
+            if name.startswith('app/') or name.partition('/')[0] in installed_dirs or name == 'VERSION.json'}
 
 def build(baselines, target, output, *, allow_optional_reply_migration=False, automatic_reply_migration=False):
     target, output = Path(target), Path(output)
     if output.exists() or output.with_suffix(output.suffix + '.sha256').exists():
         raise runtime.IncrementalError('OUTPUT_ALREADY_EXISTS')
     version, files = inspect(target)
+    # The installation verifier permits operator files. The distributable
+    # target has a separate contract, including files inherited from a base.
+    runtime.verify_release_files(files)
     if not baselines:
         raise runtime.IncrementalError('BASELINE_REQUIRED')
     sources = []
@@ -163,32 +162,32 @@ def build(baselines, target, output, *, allow_optional_reply_migration=False, au
             'required_for_feature': 'qidian_quoted_reply_context',
             'without_migration': 'existing messages continue; quoted reply context is not stored',
         }]
+    def enable_migration(key):
+        capsule[key] = True
+        if 'installed_files' not in capsule:
+            capsule['installed_files'] = {info['build_id']: installed_files(hashes) for _, info, hashes in sources}
+            capsule['installed_files'][version['build_id']] = installed_files(files)
+
     if automatic_reply_migration:
         if not optional_reply or 'deploy/incremental_database.py' not in files:
             raise runtime.IncrementalError('AUTOMATIC_MIGRATION_IMPLEMENTATION_REQUIRED')
-        capsule['automatic_reply_migration'] = True
-        capsule['installed_files'] = {info['build_id']: installed_files(hashes) for _, info, hashes in sources}
-        capsule['installed_files'][version['build_id']] = installed_files(files)
+        enable_migration('automatic_reply_migration')
         capsule['optional_database_migrations'][0]['automatic'] = True
+    def add_schema_migration(name, path, required, **details):
+        if any(source not in files for source in required):
+            raise runtime.IncrementalError(name.upper() + '_MIGRATION_IMPLEMENTATION_REQUIRED')
+        key = name + '_migration'
+        enable_migration('automatic_' + key)
+        capsule[key] = {'path': path, 'automatic': True, 'database': 'xunjia_business', **details}
+
     if QA_HISTORY_MIGRATION in files:
-        required=('deploy/qa_history_migration.py','deploy/database_upgrade.py','app/server/qa_history.py')
-        if any(name not in files for name in required):
-            raise runtime.IncrementalError('QA_HISTORY_MIGRATION_IMPLEMENTATION_REQUIRED')
-        capsule['automatic_qa_history_migration'] = True
-        capsule['installed_files'] = {info['build_id']: installed_files(hashes) for _, info, hashes in sources}
-        capsule['installed_files'][version['build_id']] = installed_files(files)
-        capsule['qa_history_migration'] = {'path':QA_HISTORY_MIGRATION,'automatic':True,
-            'database':'xunjia_business','source_retained':True,'before_application_switch':True}
+        add_schema_migration('qa_history', QA_HISTORY_MIGRATION,
+            ('deploy/qa_history_migration.py', 'deploy/database_upgrade.py', 'app/server/qa_history.py'),
+            source_retained=True, before_application_switch=True)
     if physical_index:
-        required = (PHYSICAL_INDEX_MIGRATION, 'deploy/physical_thread_migration.py',
-                    'app/server/negotiation/schema.py', 'app/server/db.py')
-        if any(name not in files for name in required):
-            raise runtime.IncrementalError('PHYSICAL_INDEX_MIGRATION_IMPLEMENTATION_REQUIRED')
-        capsule['automatic_physical_index_migration'] = True
-        capsule['installed_files'] = {info['build_id']: installed_files(hashes) for _, info, hashes in sources}
-        capsule['installed_files'][version['build_id']] = installed_files(files)
-        capsule['physical_index_migration'] = {'path': PHYSICAL_INDEX_MIGRATION, 'automatic': True,
-            'database': 'xunjia_business', 'index': 'idx_xj2_thread_physical', 'additive_only': True}
+        add_schema_migration('physical_index', PHYSICAL_INDEX_MIGRATION, (PHYSICAL_INDEX_MIGRATION,
+            'deploy/physical_thread_migration.py', 'app/server/negotiation/schema.py', 'app/server/db.py'),
+            index='idx_xj2_thread_physical', additive_only=True)
     template = Path(runtime.__file__).read_text()
     assert template.count('CAPSULE = None') == template.count('PAYLOAD = {}') == 1
     rendered = template.replace('CAPSULE = None', 'CAPSULE = ' + repr(capsule)).replace('PAYLOAD = {}', 'PAYLOAD = ' + repr(payload))

@@ -32,12 +32,6 @@ _META = frozenset({
     'rollback_attempted', 'rollback_succeeded', 'health', 'healthy', 'health_status',
     'service_active', 'ready', 'live', 'applied', 'changed', 'restored', 'error_type',
 })
-_PHASES = frozenset({
-    'queued', 'downloading', 'verifying', 'preflight', 'installing', 'checking',
-    'health', 'health_check', 'rollback', 'rolling_back', 'rollback_check',
-    'succeeded', 'failed', 'unknown', 'empty', 'recovery', 'reconciling',
-    'preparing', 'prepared', 'switching', 'restarting',
-})
 _MESSAGES = {
     'queued': '升级任务已提交', 'downloading': '正在同步升级包',
     'verifying': '正在校验签名和版本', 'preflight': '正在检查安装条件',
@@ -51,6 +45,9 @@ _MESSAGES = {
     'preparing': '正在准备新版本，旧版继续运行', 'prepared': '新版本准备完成',
     'switching': '正在切换版本', 'restarting': '正在重启服务',
 }
+_PHASES = frozenset(_MESSAGES)
+_ERROR_TYPES = ('HTTPError', 'URLError', 'TimeoutError', 'PermissionError', 'FileNotFoundError',
+                'OSError', 'ValueError', 'RuntimeError', 'Exception')
 _CODES = {
     'CONFIG_CHANGED_DURING_UPGRADE': '升级期间检测到配置变化；请核对变化路径',
     'CONFIG_CHANGED_DURING_CHECK': '升级检查期间配置发生变化',
@@ -119,8 +116,7 @@ _CODES.update(dict.fromkeys({
 }, '物理会话索引迁移检查未通过'))
 _CODES['UPGRADE_PYMYSQL_REQUIRED']='升级解释器缺少数据库驱动'
 _CODES['UPGRADE_EXECUTION_PYTHON312_REQUIRED']='升级需要使用已安装的 Python 3.12 环境'
-for _kind in ('HTTPError', 'URLError', 'TimeoutError', 'PermissionError', 'FileNotFoundError',
-              'OSError', 'ValueError', 'RuntimeError', 'Exception'):
+for _kind in _ERROR_TYPES:
     _CODES['INCREMENTAL_FAILED_' + _kind.upper()] = '安装检查异常类型：' + _kind
 
 
@@ -153,9 +149,7 @@ def _read_file(path, limit, *, private=False, tail=False):
                      dir_fd=directory)
         with os.fdopen(fd, 'rb') as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError('UNSAFE_DIAGNOSTIC_FILE')
-            if private and info.st_mode & 0o077:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (private and info.st_mode & 0o077):
                 raise ValueError('UNSAFE_DIAGNOSTIC_FILE')
             if info.st_size > limit:
                 if not tail:
@@ -210,10 +204,6 @@ def _secrets(store):
             else:
                 import yaml
                 collect(yaml.safe_load(content))
-        except (OSError, ValueError, RecursionError):
-            continue
-        except ImportError:
-            continue
         except Exception:
             # Invalid private configuration must never be reflected in diagnostics.
             continue
@@ -226,8 +216,8 @@ def _metadata(value, secrets, depth=0):
     result = {}
     for key in sorted(_META.intersection(value)):
         item = value[key]
-        if key == 'error_type' and item not in ('HTTPError','URLError','TimeoutError','PermissionError',
-                'FileNotFoundError','OSError','ValueError','RuntimeError','Exception'):continue
+        if key == 'error_type' and item not in _ERROR_TYPES:
+            continue
         if item is None or isinstance(item, bool):
             result[key] = item
         elif isinstance(item, int) and -(2 ** 63) <= item < 2 ** 63:
@@ -303,15 +293,19 @@ def _validate_job(job_id):
         raise ValueError('INVALID_JOB')
 
 
+def _public_event(job_id, phase, code, details, secrets, *, at=None):
+    """写入与回读经过相同的公开阶段、消息和结构化字段筛选。"""
+    phase = phase if phase in _PHASES else 'unknown'
+    code = _code(code, secrets)
+    return {'job_id': job_id, 'at': time.time() if at is None else at, 'phase': phase, 'code': code,
+            'message': _CODES.get(code, _MESSAGES[phase]), 'details': _metadata(details, secrets)}
+
+
 def event(store, job_id, phase, code, message='', **details):
     """Append one safe event. Free-form messages/stderr are deliberately not persisted."""
     _validate_job(job_id)
     secrets = _secrets(store)
-    phase = phase if phase in _PHASES else 'unknown'
-    code = _code(code, secrets)
-    safe = {'job_id': job_id, 'at': time.time(), 'phase': phase, 'code': code,
-            'message': _CODES.get(code, _MESSAGES[phase]),
-            'details': _metadata(details, secrets)}
+    safe = _public_event(job_id, phase, code, details, secrets)
     with store.db() as db:
         if db.execute('SELECT id FROM job WHERE id=?', (job_id,)).fetchone() is None:
             raise ValueError('UPGRADE_JOB_NOT_FOUND')
@@ -348,14 +342,8 @@ def snapshot(store, job_id):
     job['code'] = _code(row['code'], secrets) if row['code'] else ''
     job.update(_metadata({k: row[k] for k in ('target_build', 'package_sha256')}, secrets))
     job['result'] = _metadata(_object(row['result']), secrets)
-    events = []
-    for row in rows:
-        phase = row['phase'] if row['phase'] in _PHASES else 'unknown'
-        code = _code(row['code'], secrets)
-        events.append({'id': row['id'], 'job_id': job_id, 'at': row['at'],
-                       'phase': phase, 'code': code,
-                       'message': _CODES.get(code, _MESSAGES[phase]),
-                       'details': _metadata(_object(row['details']), secrets)})
+    events = [{'id': row['id'], **_public_event(job_id, row['phase'], row['code'],
+                                               _object(row['details']), secrets, at=row['at'])} for row in rows]
     return {'job': job, 'events': events}
 
 

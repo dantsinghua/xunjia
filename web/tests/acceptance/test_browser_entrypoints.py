@@ -115,7 +115,17 @@ def test_absent_detail_data_never_generates_chart_or_trades(ui):
     page = open_bond(ui)
     expect(page.get_by_text("暂无已接入的历史成交序列", exact=True)).to_be_visible()
     expect(page.locator(".bond-mdl polyline")).to_have_count(0)
+    expect(page.locator(".bond-mdl .tr-table tbody tr")).to_have_count(0)
+    expect(page.get_by_text("今日总笔数未知 · 展示 0 笔", exact=True)).to_be_visible()
+
+
+def test_authoritative_zero_today_has_no_fabricated_trades_or_chart(ui):
+    ui[2]["bond_detail"] = {"trades_total_today": 0}
+    page = open_bond(ui)
     expect(page.get_by_text("今日 0 笔", exact=True)).to_be_visible()
+    expect(page.get_by_text("今日 0 笔 · 展示 0 笔", exact=True)).to_be_visible()
+    expect(page.locator(".bond-mdl .tr-table tbody tr")).to_have_count(0)
+    expect(page.locator(".bond-mdl polyline")).to_have_count(0)
 
 
 def test_real_history_curve_is_preserved_when_intraday_data_is_absent(ui):

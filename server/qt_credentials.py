@@ -9,11 +9,10 @@ from contextlib import contextmanager
 import hashlib
 import ipaddress
 import json
-import os
 from pathlib import Path
 import re
-import tempfile
 from zoneinfo import ZoneInfo
+from .upgrade_config_io import atomic_write, unique_object
 
 DEFAULTS = {'mode':'fix', 'enabled':False, 'host':'', 'port':0, 'username':'', 'password':'',
             'sender_comp_id':'', 'target_comp_id':'', 'transport':'tls', 'plaintext_confirmed':False,
@@ -23,6 +22,11 @@ DEFAULTS = {'mode':'fix', 'enabled':False, 'host':'', 'port':0, 'username':'', '
             'source_id':'qtrade'}
 EDITABLE = frozenset(DEFAULTS) - {'enabled','mode','account_owners','source_id'}
 MAX_CONFIG = 65536
+
+
+def journal_shape(values):
+    """旧日志模式在读取、保存和独立启动时使用相同的五个字段。"""
+    return set(values) == {'enabled', 'source_id', 'account_owners', 'timezone', 'journal_path'} and type(values['enabled']) is bool
 
 
 class QtConfigurationError(ValueError):
@@ -43,20 +47,12 @@ def load(path):
         raise QtConfigurationError('QT_CONFIG_MUST_BE_PRIVATE')
     raw=path.read_bytes()
     try:
-        def unique(pairs):
-            out={}
-            for k,v in pairs:
-                if k in out:raise ValueError()
-                out[k]=v
-            return out
-        data=json.loads(raw,object_pairs_hook=unique)
+        data=json.loads(raw,object_pairs_hook=unique_object)
     except (ValueError,UnicodeError):raise QtConfigurationError('QT_CONFIG_INVALID') from None
     if not isinstance(data,dict):raise QtConfigurationError('QT_CONFIG_INVALID')
     if 'mode' not in data and 'journal_path' in data:
         # Read-only compatibility: migration occurs only on a complete explicit save.
-        if set(data)!={'enabled','source_id','account_owners','timezone','journal_path'}:
-            raise QtConfigurationError('QT_CONFIG_INVALID')
-        if type(data['enabled']) is not bool or not isinstance(data['account_owners'],dict):
+        if not journal_shape(data) or not isinstance(data['account_owners'],dict):
             raise QtConfigurationError('QT_CONFIG_INVALID')
         return data, hashlib.sha256(raw).hexdigest()
     if set(data)-set(DEFAULTS) or data.get('mode')!='fix':raise QtConfigurationError('QT_CONFIG_INVALID')
@@ -128,38 +124,28 @@ def merge(saved, body, owner, revision):
 def public(values, owner, revision):
     legacy='journal_path' in values
     out={key:values.get(key,DEFAULTS.get(key)) for key in EDITABLE if key!='password'}
+    owners = values.get('account_owners', {})
+    accounts = sorted(account for account, trader in owners.items() if trader == owner)
     out.update(revision=revision,mode='journal' if legacy else 'fix',shared=True,
                password_set=bool(values.get('password')),enabled=values.get('enabled',False),
-               qt_account_ids=sorted(k for k,v in values.get('account_owners',{}).items() if v==owner),
-               mapped=owner in values.get('account_owners',{}).values(),
-               mapped_account_count=len(values.get('account_owners',{})))
+               qt_account_ids=accounts, mapped=bool(accounts), mapped_account_count=len(owners))
     return out
 
 
 def write(path, values):
     if 'journal_path' in values:
-        if set(values)!={'enabled','source_id','account_owners','timezone','journal_path'} or type(values['enabled']) is not bool:
+        if not journal_shape(values):
             raise QtConfigurationError('QT_CONFIG_INVALID')
     else:validate(values,ready=False)
     path=safe_path(path);path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
     raw=(json.dumps(values,ensure_ascii=False,sort_keys=True,indent=2)+'\n').encode()
     if len(raw)>MAX_CONFIG:raise QtConfigurationError('QT_CONFIG_TOO_LARGE')
-    fd,name=tempfile.mkstemp(prefix='.qt-config-',dir=path.parent)
-    try:
-        with os.fdopen(fd,'wb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
-        os.chmod(name,0o600);os.replace(name,path)
-        directory=os.open(path.parent,os.O_RDONLY|getattr(os,'O_DIRECTORY',0))
-        try:os.fsync(directory)
-        finally:os.close(directory)
-    finally:
-        if os.path.exists(name):os.unlink(name)
+    atomic_write(path, raw, prefix='.qt-config-', sync_parent=True)
 
 
 @contextmanager
 def config_lock(path):
-    from .quote_control import _Lease
+    from .quote_credentials import QuoteFileLease
     path=safe_path(path);path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-    lease=_Lease(safe_path(path.with_name(path.name+'.config-lock')))
-    lease.acquire()
-    try:yield
-    finally:lease.release()
+    with QuoteFileLease(safe_path(path.with_name(path.name+'.config-lock'))):
+        yield

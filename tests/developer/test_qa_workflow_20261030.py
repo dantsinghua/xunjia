@@ -169,6 +169,7 @@ def test_full_app_routes_require_login_but_capability_callback_bypasses_ab_catch
     from fastapi.testclient import TestClient
     from server.app import create_app
     from server.auth import AuthConfig
+    monkeypatch.setenv("XUNJIA_DIFY_MAINTAINERS", 'alice')
     monkeypatch.setenv('XUNJIA_PREFIX', str(tmp_path))
     monkeypatch.delenv('XUNJIA_STATE_DIR', raising=False)
     flow = workflow(tmp_path, quotes=[quote()])

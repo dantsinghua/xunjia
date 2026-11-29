@@ -9,7 +9,7 @@ import hashlib
 import time
 from relay.file_gateway import timing_event
 from .prices import InvalidFact
-from .store import encoded, identity, new_id, reply_wire
+from .store import encoded, identity, new_id, reply_wire, rotating_page
 def _reply_wire(value):
     """Qidian quote context from the wire; malformed shapes degrade to None, never quarantine."""
     return reply_wire(value)
@@ -212,10 +212,7 @@ class Dispatcher:
         with self.store.db.transaction(write=False) as tx:
             # Rotate a bounded scan before selecting the due execution batch.
             base="SELECT c.*,g.owner_id FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id WHERE c.state IN ('PENDING','UNKNOWN') "
-            cursor=self._reconcile_cursor
-            pending=list(tx.execute(base+'AND c.command_id>? ORDER BY c.command_id LIMIT 100',(cursor,)).fetchall())
-            if len(pending)<100 and cursor:
-                pending.extend(tx.execute(base+'AND c.command_id<=? ORDER BY c.command_id LIMIT ?',(cursor,100-len(pending))).fetchall())
+            pending = rotating_page(tx, base, 'c.command_id', self._reconcile_cursor)
         checked=0
         for row in pending:
             owner=row['owner_id'];cid=row['command_id']
@@ -254,10 +251,7 @@ class Dispatcher:
         self._last_check={cid:due for cid,due in self._last_check.items() if due>now}
         with self.store.db.transaction(write=False) as tx:
             base="SELECT c.command_id,g.owner_id FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id JOIN xj2_thread t ON t.thread_id=c.thread_id JOIN xj2_binding b ON b.owner_id=t.owner_id AND b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id WHERE c.state='QUEUED' "
-            cursor=self._queued_cursor
-            queued=list(tx.execute(base+'AND c.command_id>? ORDER BY c.command_id LIMIT 100',(cursor,)).fetchall())
-            if len(queued)<100 and cursor:
-                queued.extend(tx.execute(base+'AND c.command_id<=? ORDER BY c.command_id LIMIT ?',(cursor,100-len(queued))).fetchall())
+            queued = rotating_page(tx, base, 'c.command_id', self._queued_cursor)
         submitted=0
         for row in queued:
             if submitted==20:break

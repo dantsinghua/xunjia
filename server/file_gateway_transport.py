@@ -16,6 +16,35 @@ from .transports import _Transport, TransportUnavailable
 UPLINK = frozenset(("event", "receipt", "catalog", "contacts", "session_reset_ack"))
 DOWNLINK = frozenset(("command", "cancel", "query", "session_reset"))
 
+
+class CollectorNotReady(RuntimeError):
+    """Pause durable input without converting it to a business rejection."""
+
+
+def require_collector_ready(guard):
+    if guard is None:
+        return
+    try:
+        if guard() is True:
+            return
+    except Exception:
+        pass
+    raise CollectorNotReady("COLLECTOR_NOT_READY")
+
+
+def publication_network_error(exc):
+    """Only failures at the file publication boundary permit degraded intake."""
+    if not isinstance(exc, FileGatewayError):
+        return False
+    if exc.code == "FILE_GATEWAY_HTTP_ERROR":
+        return type(exc.status) is int and 500 <= exc.status <= 599
+    return exc.code in {
+        "FILE_UPLOAD_OUTCOME_UNKNOWN", "FILE_GATEWAY_OUTCOME_UNKNOWN",
+        "FILE_GATEWAY_UNAVAILABLE", "FILE_TLS_HANDSHAKE_FAILED",
+        "FILE_RATE_LIMITED", "FILE_UPLOAD_RESPONSE_INVALID",
+        "FILE_GATEWAY_RESPONSE_INVALID", "FILE_GATEWAY_RESPONSE_TRUNCATED",
+    }
+
 class FileGatewayTransport(_Transport):
     route = "oss"  # Business route unchanged; only the file carrier changes.
     polls_downlink = True
@@ -26,6 +55,9 @@ class FileGatewayTransport(_Transport):
         if inbound.queue_identity == outbound.queue_identity and not allow_shared_test_queue:
             raise FileGatewayError("FILE_GATEWAY_SEPARATE_QUEUES_REQUIRED")
         self.inbound, self.outbound, self.role = inbound, outbound, role
+        self.last_upload_at = None
+        self.readiness_guard = None
+        self.publication_guard = None
         self.incoming_kinds = UPLINK if role == "service" else DOWNLINK
         self.outgoing_kinds = DOWNLINK if role == "service" else UPLINK
         self.stream = "file-gateway-" + role
@@ -45,6 +77,9 @@ class FileGatewayTransport(_Transport):
 
     @_replica_locked
     def _publish(self, data, blob):
+        require_collector_ready(self.publication_guard)
+        if data["kind"] in ("receipt", "session_reset_ack"):
+            require_collector_ready(self.readiness_guard)
         if self.store.body_expired(data):raise ReplicaExpired('REPLICA_BODY_EXPIRED')
         if data["kind"] not in self.outgoing_kinds:
             raise ProtocolError("FILE_GATEWAY_OUTBOUND_DIRECTION_INVALID")
@@ -57,6 +92,7 @@ class FileGatewayTransport(_Transport):
             if row and row[0] in ("UPLOADING", "UNKNOWN"):
                 raise FileGatewayError("FILE_UPLOAD_OUTCOME_UNKNOWN", ambiguous=True)
             db.execute("INSERT INTO fg_upload VALUES(?,?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET state=excluded.state,code=excluded.code", (self.store.scope, identity, "UPLOADING", "", ""))
+        self._upload_attempted(data, blob)
         started = time.monotonic()
         timing_event('upload_started', role=self.role, blob_sha256=identity)
         try:
@@ -71,8 +107,13 @@ class FileGatewayTransport(_Transport):
             raise FileGatewayError(code, status=getattr(exc,"status",None), ambiguous=ambiguous) from None
         with self.store.db() as db:
             db.execute("UPDATE fg_upload SET state=?,file_key=?,code=? WHERE scope=? AND id=?", ("UPLOADED", result["file_key"], "", self.store.scope, identity))
+        self.last_upload_at = self.clock()
+        require_collector_ready(self.publication_guard)
         timing_event('upload_completed', role=self.role, blob_sha256=identity,
                      elapsed_ms=round((time.monotonic()-started)*1000,3), code='UPLOADED', ambiguous=False)
+
+    def _upload_attempted(self, data, blob):
+        """Called only after admission of a new network upload attempt."""
 
     def _publish_event(self, data, blob):
         self._publish(data, blob)
@@ -111,9 +152,7 @@ class FileGatewayTransport(_Transport):
             else:
                 rows = self._pending(self.stream, limit)
             return rows
-        rows = self.store.pending(self.stream)
-        rows.sort(key=lambda row: row['kind'] != 'session_reset')
-        rows = rows[:limit]
+        rows = self.store.pending(self.stream, limit=limit)
         for row in rows:
             # These bytes were authenticated before durable staging. The
             # Bridge still rejects an expired command before execution; allow
@@ -179,9 +218,21 @@ class FileGatewayTransport(_Transport):
                 self._stage_downloads()
             return self._poll_pending(limit, control_intake)
 
+    def receive_only(self, limit=50):
+        """Persist downloaded bytes without business staging, execution or ACK."""
+        if type(limit) is not int or not 1 <= limit <= 200 or self.role != 'collector':
+            raise ValueError('Invalid receive-only intake')
+        received=0
+        with account_lock(str(self.store.path) + '.download', self.binding):
+            for _ in range(limit):
+                if self._receive_one() is None:
+                    break
+                received+=1
+        return received
+
     def reconcile(self, command):
         self._command(command, "query")
-        self.poll()
+        self.poll(allow_pending_intake=self.role == "service")
         receipt = self.store.receipt(command)
         if receipt and receipt["status"] in ("sent", "failed", "cancelled"):
             return receipt

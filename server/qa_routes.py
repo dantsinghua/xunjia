@@ -2,9 +2,11 @@
 from collections import Counter
 from html import escape
 import math
+import os
 import re
 
 from fastapi import APIRouter, Body, HTTPException, Request
+from deploy.dify_config import can_manage
 from .qa_workflow import QAWorkflow, WorkflowError, TOOL_PATH
 
 
@@ -43,13 +45,15 @@ def qa_router(service, market, tools, workflow=None):
 
     @router.get('/qa/workflow')
     def workflow_status(request: Request):
-        logged_in(request)
-        return {'ok': True, 'data': workflow.status()}
+        actor=logged_in(request)
+        return {'ok': True, 'data': {**workflow.status(),'can_manage':can_manage(actor,os.environ)}}
 
     @router.put('/qa/workflow')
     def workflow_config(request: Request, body: dict = Body(default_factory=dict)):
-        logged_in(request)
-        try:return {'ok': True, 'data': workflow.save(body)}
+        actor=logged_in(request)
+        if not can_manage(actor,os.environ):raise HTTPException(403,'仅配置维护者可以保存工作流')
+        try:return {'ok': True, 'data': {**workflow.save(body,actor=actor),'can_manage':True}}
+        except PermissionError as exc:raise HTTPException(403,str(exc)) from None
         except (ValueError, WorkflowError) as exc:raise HTTPException(400, str(exc)) from None
 
     @router.get('/qa/workflow/dsl')
@@ -79,19 +83,21 @@ def qa_router(service, market, tools, workflow=None):
         owner = logged_in(request)
         if set(body)-{'question','session_id','request_id'} or not isinstance(body.get('question'), str) or not 1 <= len(body['question'].strip()) <= 200:
             raise HTTPException(400, '仅支持1至200字的question，不接受身份或查询参数')
+        question = body['question'].strip()
         sid=body.get('session_id');rid=body.get('request_id')
-        if sid is None and rid is None:return perform_answer(request,{'question':body['question']})
+        if sid is None and rid is None:
+            return {'ok': True, 'data': perform_answer(owner, question)}
         if history is None:raise HTTPException(503,'会话存储尚未配置')
         if not isinstance(sid,str) or not isinstance(rid,str):raise HTTPException(400,'会话和请求标识必须同时提供')
-        try:tid,saved=history.claim(owner,sid,rid,body['question'].strip())
+        try:tid,saved=history.claim(owner,sid,rid,question)
         except LookupError:raise HTTPException(404,'会话不存在') from None
         except BlockingIOError as exc:raise HTTPException(409,str(exc)) from None
         if saved is not None:return {'ok':True,'data':saved}
         try:
-            result=perform_answer(request,{'question':body['question']})
-            result['data']['session_id']=sid
-            history.finish(owner,tid,result['data'])
-            return result
+            result = perform_answer(owner, question)
+            result['session_id'] = sid
+            history.finish(owner, tid, result)
+            return {'ok': True, 'data': result}
         except Exception:
             history.finish(owner,tid)
             raise
@@ -120,46 +126,37 @@ def qa_router(service, market, tools, workflow=None):
         try:return {'ok':True,'data':history.read(owner,session_id)}
         except LookupError:raise HTTPException(404,'会话不存在') from None
 
-    def perform_answer(request,body):
-        owner=logged_in(request)
+    def perform_answer(owner, question):
         state = workflow.status()
-        if body['question'].strip() in ('我的在谈概要', '本人在谈概要'):
-            result = legacy_answer(request, body)
-            result['data'].update(workflow_enabled=state['enabled'], notice='本人会话摘要由应用账本直接提供。' if state['enabled'] else state['hint'])
-            return result
-        if state['enabled']:
-            try:return {'ok': True, 'data': workflow.answer(owner, body['question'].strip())}
+        summary = question in ('我的在谈概要', '本人在谈概要')
+        if state['enabled'] and not summary:
+            try:
+                return workflow.answer(owner, question)
             except WorkflowError as exc:
                 raise HTTPException(502, '智能问答工作流未完成：' + str(exc) + '。未生成报价或发送询价。') from None
-        result = legacy_answer(request, body)
-        result['data'].update(workflow_enabled=False, notice=state['hint'])
-        return result
+        data = summary_answer(owner) if summary else market_answer(owner, question)
+        data.update(workflow_enabled=state['enabled'], notice='本人会话摘要由应用账本直接提供。' if state['enabled'] else state['hint'])
+        return data
 
-    def legacy_answer(request: Request, body: dict):
-        user = getattr(request.state, 'user', None)
-        if user is None:
-            raise HTTPException(401, '请先登录')
-        if set(body) != {'question'} or not isinstance(body.get('question'), str) or not 1 <= len(body['question'].strip()) <= 200:
-            raise HTTPException(400, '仅支持1至200字的question，不接受身份或查询参数')
-        question = body['question'].strip()
+    def summary_answer(owner):
+        rows = [row for row in service.sessions(owner) if row['state'] not in ('CLOSED', 'STOPPED')]
+        if not rows:
+            return {'answer': '本人当前没有在谈会话。来源：本人会话账本。'}
+        peers = {row['conversation_id']: row['peer_id'] for row in service.conversations(owner)}
+        counts = Counter(row['state'] for row in rows)
+        lines = [f'本人在谈会话共 {len(rows)} 个。来源：本人会话账本；状态为记录值。',
+                 '状态数量：' + '；'.join(f'{_text(state)} {count}' for state, count in sorted(counts.items()))]
+        lines.extend(f"- {_text(row.get('bond_code'))} · 对手 {_text(peers.get(row['conversation_id']))} · {_text(row['state'])}" for row in rows[:50])
+        if len(rows) > 50:
+            lines.append('这里只列前50条，请在监控页查看其余会话。')
+        return {'answer': '\n\n'.join(lines)}
+
+    def market_answer(owner, question):
         if re.search(r'\b(select|insert|update|delete|drop|alter|union)\b|;|--|/\*', question, re.I):
             raise HTTPException(400, '不接受SQL或脚本查询')
-        owner = user.user_id
-        if question in ('我的在谈概要', '本人在谈概要'):
-            rows = [row for row in service.sessions(owner) if row['state'] not in ('CLOSED', 'STOPPED')]
-            if not rows:
-                return {'ok': True, 'data': {'answer': '本人当前没有在谈会话。来源：本人会话账本。'}}
-            peers = {row['conversation_id']: row['peer_id'] for row in service.conversations(owner)}
-            counts = Counter(row['state'] for row in rows)
-            lines = [f'本人在谈会话共 {len(rows)} 个。来源：本人会话账本；状态为记录值。',
-                     '状态数量：' + '；'.join(f'{_text(state)} {count}' for state, count in sorted(counts.items()))]
-            lines.extend(f"- {_text(row.get('bond_code'))} · 对手 {_text(peers.get(row['conversation_id']))} · {_text(row['state'])}" for row in rows[:50])
-            if len(rows) > 50:
-                lines.append('这里只列前50条，请在监控页查看其余会话。')
-            return {'ok': True, 'data': {'answer': '\n\n'.join(lines)}}
         match = re.fullmatch(r'(查券|报价)\s+([\w\u3400-\u9fff().（）·\- ]{1,80})', question)
         if not match:
-            return {'ok': True, 'data': {'answer': HELP}}
+            return {'answer': HELP}
         action, query = match[1], match[2].strip()
         page = market.page(owner, filter_spec={'keyword': query, 'channel': 'best'}, limit=20)
         rows = page['data']
@@ -171,15 +168,15 @@ def qa_router(service, market, tools, workflow=None):
             lines.extend(f"- {_text(row.get('code'))} · {_text(row.get('name'))}（参考资料候选，需核对完整代码）" for row in candidates if row.get('code') not in known)
             if not lines:
                 reason = page.get('emptyReason') or '未找到匹配债券'
-                return {'ok': True, 'data': {'answer': f'{reason}；参考资料状态：{_text(reference.get("status"))}。未生成报价。'}}
+                return {'answer': f'{reason}；参考资料状态：{_text(reference.get("status"))}。未生成报价。'}
             lines.insert(0, '查券结果（最多各20条，简称匹配须核对完整代码）：')
             if reference.get('status') == 'unavailable':
                 lines.append('参考资料尚未接入或当前不可用，仅列已接入行情。')
-            return {'ok': True, 'data': {'answer': '\n\n'.join(lines)}}
+            return {'answer': '\n\n'.join(lines)}
         exact = [row for row in rows if query.casefold() in (str(row['code']).casefold(), str(row['name']).casefold())]
         if len(exact) != 1:
             reason = page.get('emptyReason') or ('匹配不唯一，请先查券并指定完整代码' if rows else '未找到该券已接入的行情')
-            return {'ok': True, 'data': {'answer': reason + '。未生成对比图。'}}
+            return {'answer': reason + '。未生成对比图。'}
         row = exact[0]
         prices = [('Bid', _number(row.get('ob'))), ('Ofr', _number(row.get('oo')))]
         lines = [f"{_text(row['code'])} {_text(row['name'])}，来源：已接入市场最优收益率（%），并非成交价。",
@@ -191,6 +188,6 @@ def qa_router(service, market, tools, workflow=None):
             data['chart'] = {'type': 'bar', 'title': f"{row['code']} 已接入 Bid / Ofr", 'yLabel': '收益率（%）',
                              'categories': [name for name, _ in known_prices],
                              'series': [{'name': '收益率（%）', 'data': [value for _, value in known_prices]}]}
-        return {'ok': True, 'data': data}
+        return data
 
     return router

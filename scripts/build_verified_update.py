@@ -9,10 +9,12 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -23,7 +25,7 @@ def canonical(value):
 
 
 def release_metadata(prior, *, build_id, source_commit, source_hash, base_builds,
-                     reference_build, frontend, gate_hash):
+                     reference_build, frontend, gate_hash, collector_runtime=None):
     stale = {'hotfix', 'validation', 'incremental_base_build_id', 'incremental_fix',
              'customer_database_ddl_executed_by_installer', 'source_snapshot_sha256'}
     result = {key: value for key, value in prior.items() if key not in stale}
@@ -39,14 +41,102 @@ def release_metadata(prior, *, build_id, source_commit, source_hash, base_builds
             'fresh_install_apply': 'explicit_recreation_of_xunjia_business_only',
             'check_mode': 'no_ddl'},
         live_chain_e2e='not performed / not claimed')
+    if collector_runtime is not None:
+        result['collector_runtime'] = collector_runtime
     return result
 
 
-def build(reference, baselines, verification, target, output):
+def collector_inputs(root, reference, prior, wheel=None):
+    from deploy.build_offline import collector_files
+    if wheel is None:
+        retained = prior.get('collector_runtime')
+        if not retained:
+            artifacts = reference / 'collector-runtime'
+            if (artifacts / 'collector-runtime-manifest.json').exists() or any(artifacts.glob('xunjia_collector_runtime-*.whl')):
+                raise ValueError('COLLECTOR_RUNTIME_WHEEL_REQUIRED')
+            return {}  # 原版只交付应用的布局可继续仅更新应用。
+        retained = Path(retained)
+        if retained.parent != Path('collector-runtime') or retained.suffix != '.whl':
+            raise ValueError('COLLECTOR_RUNTIME_WHEEL_REQUIRED')
+        wheel = reference / retained
+    return collector_files(root, Path(wheel), require_current=True)
+
+
+def copy_artifact(source, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, destination)
+
+
+def copy_reference(reference, reference_files, target, collector, previous_wheel=None):
+    from deploy.common import sha256
+    for name, expected in reference_files.items():
+        relative = Path(name)
+        # Only immutable manifest entries are inherited. All config, even
+        # accidentally manifested site files, comes from reviewed templates.
+        if relative.parts[0] == 'config' or relative.parts[:2] == ('frontend', 'dist'):
+            continue
+        if relative.parent == Path('collector-runtime') and (
+                name == previous_wheel or relative.match('xunjia_collector_runtime-*.whl')
+                or relative.name == 'collector-runtime-manifest.json'):
+            continue
+        source = reference / relative
+        if source.resolve() != source.absolute() or not source.is_file():
+            raise ValueError('REFERENCE_INPUT_CHANGED')
+        copy_artifact(source, target / relative)
+        if sha256(target / relative) != expected:
+            raise ValueError('REFERENCE_INPUT_CHANGED')
+    for name, source in collector.items():
+        copy_artifact(source, target / name)
+
+
+def copy_release_configuration(inputs, target):
+    from deploy.build_offline import template_is_clean, validate_auth_template
+    from deploy.incremental import verify_release_files
+    files = {name: source for name, source in inputs.items() if name.startswith('config/') and source.is_file()}
+    template = 'config/xunjia.env.example'
+    verify_release_files(files)
+    if template not in files:raise ValueError('CONFIG_TEMPLATE_MISSING')
+    for name, source in files.items():
+        if source.resolve() != source.absolute() or not source.is_file():
+            raise ValueError('SOURCE_CONFIG_UNSAFE')
+        copy_artifact(source, target / name)
+    template_is_clean(target / template)
+    if 'config/institution-auth.example.yaml' in files:
+        validate_auth_template(target / 'config/institution-auth.example.yaml')
+    initial = target / 'config/xunjia.env'
+    shutil.copyfile(target / 'config/xunjia.env.example', initial)
+    initial.chmod(0o600)
+
+
+def publish_staged(stage, script, target, output):
+    # The script becomes visible last. Exclusive destination creation keeps a
+    # concurrent build from overwriting another candidate or its checksum.
+    checksum = output.with_name(output.name + '.sha256')
+    staged_sum = script.with_name(script.name + '.sha256')
+    target.mkdir(mode=0o700)
+    try:
+        os.replace(stage, target)
+        os.link(staged_sum, checksum)
+        try:
+            os.link(script, output)
+        except BaseException:
+            checksum.unlink()
+            raise
+    except BaseException:
+        if stage.exists():
+            target.rmdir()
+        else:
+            os.rename(target, stage)
+        raise
+
+
+
+def build(reference, baselines, verification, target, output, *, collector_wheel=None):
     from deploy.common import sha256, verify_bundle
     from deploy.frontend_build import verify_frontend_build
-    from deploy.build_incremental import build as build_capsule
+    from deploy.incremental import manifest
     reference, verification, target, output = map(Path, (reference, verification, target, output))
+    baselines = list(map(Path, baselines))
     if target.exists() or target.is_symlink() or output.exists() or output.with_suffix(output.suffix + '.sha256').exists():
         raise ValueError('OUTPUT_ALREADY_EXISTS')
     if target.absolute() != target.resolve() or output.absolute() != output.resolve():
@@ -71,41 +161,61 @@ def build(reference, baselines, verification, target, output):
     recorded = json.loads((verification.parent / 'source-after.json').read_text())
     if checker.manifest() != recorded:
         raise ValueError('SOURCE_CHANGED_AFTER_VERIFICATION')
+    roots = {reference, *baselines}
+    manifest_hashes = {path: sha256(path / 'SHA256SUMS.txt') for path in roots}
     prior = verify_bundle(reference)
     baseline_info = [(Path(path), verify_bundle(Path(path))) for path in baselines]
     provided_bases = {info['build_id'] for _, info in baseline_info}
     if not baseline_info or prior['build_id'] not in provided_bases:
         raise ValueError('PRESERVED_RELEASE_BASELINE_REQUIRED')
-    previous_bases = set(prior.get('supported_base_build_ids', []))
-    if prior.get('incremental_base_build_id'):
-        previous_bases.add(prior['incremental_base_build_id'])
-    if not previous_bases.issubset(provided_bases):
-        raise ValueError('PRESERVED_SUPPORTED_BASELINES_REQUIRED')
     frontend = verify_frontend_build(ROOT / 'web')
-    reference_files = [path for path in reference.rglob('*') if path.is_file()]
-    required_bytes = sum(path.stat().st_size for path in reference_files) + 64 * 1024 * 1024
+    collector = collector_inputs(ROOT, reference, prior, collector_wheel)
+    reference_files = manifest(reference)
+    required_bytes = sum((reference / name).stat().st_size for name in reference_files if not name.startswith('config/')) + 64 * 1024 * 1024
     for destination in (target.parent, output.parent):
         if not destination.is_dir() or shutil.disk_usage(destination).free < required_bytes + 32 * 1024**3:
             raise ValueError('BUILD_SPACE_RESERVE_REQUIRED')
-    target.mkdir(mode=0o700)
-    # Retain every previous non-frontend artifact, then overlay reviewed source.
-    for source in reference_files:
-        relative = source.relative_to(reference)
-        if relative.as_posix().startswith('frontend/dist/'):
+    with tempfile.TemporaryDirectory(dir=target.parent) as work, tempfile.TemporaryDirectory(dir=output.parent) as release:
+        stage = Path(work) / 'target'
+        stage.mkdir(mode=0o700)
+        script = Path(release) / output.name
+        result = assemble(reference, reference_files, stage, script, collector, prior, frontend,
+                          recorded, provided_bases, gate_bytes, baseline_info)
+        if checker.manifest() != recorded:
+            raise ValueError('SOURCE_CHANGED_DURING_BUILD')
+        if any(sha256(path / 'SHA256SUMS.txt') != expected for path, expected in manifest_hashes.items()):
+            raise ValueError('REFERENCE_INPUT_CHANGED')
+        publish_staged(stage, script, target, output)
+    result.update(script=str(output), target=str(target), source_gate=str(verification),
+                  preserved_release=prior['build_id'], source_snapshot_sha256=hashlib.sha256(canonical(recorded)).hexdigest())
+    return result
+
+
+def assemble(reference, reference_files, target, output, collector, prior, frontend,
+             recorded, provided_bases, gate_bytes, baseline_info):
+    from deploy.build_incremental import build as build_capsule
+    from deploy.build_offline import collector_files, input_files
+    from deploy.common import sha256, verify_bundle
+    from deploy.frontend_build import verify_frontend_build
+    wheel_name = next((name for name in collector if name.endswith('.whl')), None)
+    copy_reference(reference, reference_files, target, collector, prior.get('collector_runtime'))
+    inputs = input_files(ROOT)
+    copy_release_configuration(inputs, target)
+    for name, source in inputs.items():
+        if name.partition('/')[0] not in ('app','deploy','scripts','sql','dify'):
             continue
-        destination = target / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, destination)
-    for module in ('server', 'relay', 'collector', 'deploy', 'scripts', 'sql', 'dify'):
-        for source in (ROOT / module).rglob('*'):
-            if (not source.is_file() or '__pycache__' in source.parts
-                    or source.suffix not in ('.py', '.sh', '.sql', '.yml', '.yaml', '.md', '.html', '.conf', '.example')):
-                continue
-            if source.is_symlink():raise ValueError('SOURCE_SYMLINK')
-            destination = target / ('app' if module in ('server', 'relay', 'collector') else '') / source.relative_to(ROOT)
-            destination.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(source, destination)
-            if source.suffix == '.py':compile(source.read_bytes(), str(source), 'exec')
+        expected = recorded.get(source.relative_to(ROOT).as_posix())
+        if expected is None:continue  # Unfrozen material cannot replace an immutable baseline entry.
+        if source.absolute() != source.resolve():raise ValueError('SOURCE_SYMLINK')
+        destination = target / name
+        copy_artifact(source, destination)
+        if sha256(destination) != expected:raise ValueError('SOURCE_CHANGED_DURING_BUILD')
+        if source.suffix == '.py':compile(destination.read_bytes(), str(source), 'exec')
+    if wheel_name is not None:
+        collector_files(target / 'app', target / wheel_name, require_current=True)
     shutil.copytree(ROOT / 'web/dist', target / 'frontend/dist')
+    if verify_frontend_build(ROOT / 'web', target / 'frontend/dist') != frontend:
+        raise ValueError('FRONTEND_CHANGED_DURING_BUILD')
     excluded = {'VERSION.json', 'SOURCE-HASHES.json', 'SHA256SUMS.txt', 'config/xunjia.env'}
     snapshot = {path.relative_to(target).as_posix(): sha256(path) for path in sorted(target.rglob('*'))
                 if path.is_file() and path.relative_to(target).as_posix() not in excluded}
@@ -114,18 +224,14 @@ def build(reference, baselines, verification, target, output):
         source_commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         source_hash=hashlib.sha256(canonical(recorded)).hexdigest(),
         base_builds=[info['build_id'] for _, info in baseline_info], reference_build=prior['build_id'],
-        frontend=frontend, gate_hash=hashlib.sha256(gate_bytes).hexdigest())
+        frontend=frontend, gate_hash=hashlib.sha256(gate_bytes).hexdigest(), collector_runtime=wheel_name)
     (target / 'VERSION.json').write_bytes(canonical(version) + b'\n')
     (target / 'SOURCE-HASHES.json').write_bytes(canonical(snapshot) + b'\n')
     (target / 'SHA256SUMS.txt').write_text(''.join(sha256(path) + '  ' + path.relative_to(target).as_posix() + '\n'
         for path in sorted(target.rglob('*')) if path.is_file()
         and path.relative_to(target).as_posix() not in ('SHA256SUMS.txt', 'config/xunjia.env')))
     verify_bundle(target)
-    if checker.manifest() != recorded:raise ValueError('SOURCE_CHANGED_DURING_BUILD')
-    result = build_capsule([path for path, _ in baseline_info], target, output)
-    result.update(target=str(target), source_gate=str(verification),
-                  preserved_release=prior['build_id'], source_snapshot_sha256=version['source_snapshot_sha256'])
-    return result
+    return build_capsule([path for path, _ in baseline_info], target, output)
 
 
 if __name__ == '__main__':
@@ -133,5 +239,6 @@ if __name__ == '__main__':
     for argument in ('reference', 'verification', 'target', 'output'):
         parser.add_argument('--' + argument, type=Path, required=True)
     parser.add_argument('--baseline', type=Path, action='append', required=True)
+    parser.add_argument('--collector-wheel', type=Path, help='Matching collector wheel; otherwise verify the wheel from the reference release')
     args = parser.parse_args()
-    print(json.dumps(build(args.reference, args.baseline, args.verification, args.target, args.output), ensure_ascii=False))
+    print(json.dumps(build(args.reference, args.baseline, args.verification, args.target, args.output, collector_wheel=args.collector_wheel), ensure_ascii=False))

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import ModalShell from './ModalShell.vue'
+import ModalClose from './ModalClose.vue'
 /** 个人策略模板：保存后仅供新批次预览参考，不构成发送授权。 */
 import { onBeforeUnmount, reactive, watch } from 'vue'
 import { App } from 'ant-design-vue'
@@ -48,15 +50,11 @@ async function save() {
 </script>
 
 <template>
-  <Teleport to="body">
-  <div v-if="open" class="ov" @click="emit('close')">
-    <div class="mdl pop-in strategy-mdl" @click.stop>
+  <ModalShell :open="open" kind="strategy" @close="emit('close')">
       <div class="mdl-hd">
         <div class="head">
           <h2 class="serif">询价策略 <span class="ver">v1.0</span></h2>
-          <button class="x" @click="emit('close')">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg>
-          </button>
+          <ModalClose round @click="emit('close')" />
         </div>
         <p class="sub">模板仅供新批次预览参考；每批须明确本方方向、数量与价格边界，并再次确认。跨日需要重新确认。</p>
       </div>
@@ -96,18 +94,15 @@ async function save() {
         <button class="btn-ghost reset" @click="reset">重置草稿</button>
         <button class="btn-primary save" @click="save">保存</button>
       </div>
-    </div>
-  </div>
-  </Teleport>
+  </ModalShell>
 </template>
 
 <style scoped>
 /* 遮罩/骨架/滚动区用 styles.css 的 .ov / .mdl / .mdl-hd / .mdl-bd / .mdl-ft */
-.strategy-mdl { max-width: 560px; }
 .head { display: flex; align-items: center; justify-content: space-between; }
 .head h2 { margin: 0; font-weight: 900; font-size: 20px; color: #B01C24; }
 .ver { font-family: var(--font-ui); font-size: 12px; color: #1F6B3E; background: rgba(46,125,79,.1); padding: 1px 7px; border-radius: 6px; vertical-align: middle; }
-.x { cursor: pointer; width: 30px; height: 30px; border-radius: 50%; border: 1px solid rgba(176, 28, 36,.25); background: rgba(255,255,255,.7); color: #B01C24; display: grid; place-items: center; }
+.x { --modal-close-size: 30px; }
 .x:hover { background: rgba(176, 28, 36,.1); }
 .sub { margin: 6px 0 0; font-size: 12px; color: #A89C90; line-height: 1.6; }
 .items { display: flex; flex-direction: column; gap: 14px; margin-top: 18px; }

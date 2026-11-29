@@ -5,18 +5,18 @@ Runtime locks, revisions and journals are outside the protected config tree.
 """
 from __future__ import annotations
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import stat
-import tempfile
 import threading
 import time
 from typing import Any
 import uuid
+from server.upgrade_config_io import atomic_write, sync_directory, unique_object
 from server.quote_deployment import deployment_guard, managed_prefix, safe_path
 
 _FILES={'account':'account.txt','sid':'sid.txt','cookie':'cookie.txt','device_id':'device_id.txt','password':'password.txt'}
@@ -33,6 +33,40 @@ class QuoteCredentialsBusy(ValueError):
     code='QUOTE_CREDENTIAL_BUSY'
     def __init__(self):
         super().__init__('行情凭据正在被其他操作占用，请稍后刷新或重试')
+
+class QuoteFileLease:
+    """行情连接与配置的跨进程独占租约，可随会话转交，也可限定在 with 作用域。"""
+    def __enter__(self):
+        if self.file is not None:
+            raise QuoteCredentialsBusy()
+        self.acquire()
+        return self
+
+    def __exit__(self, *_):
+        self.release()
+
+    def __init__(self,path):self.path=path;self.file=None
+    def acquire(self):
+        safe_path(self.path)
+        self.path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+        if self.path.parent.stat().st_mode & 0o077:raise ValueError('QUOTE_CREDENTIAL_PERMISSIONS_INVALID')
+        fd=os.open(self.path,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+        self.file=os.fdopen(fd,'r+b')
+        try:
+            if os.fstat(fd).st_mode & 0o077:raise OSError('QUOTE_CREDENTIAL_PERMISSIONS_INVALID')
+            if os.name=='nt':
+                import msvcrt
+                if self.path.stat().st_size==0:self.file.write(b'0');self.file.flush()
+                self.file.seek(0);msvcrt.locking(self.file.fileno(),msvcrt.LK_NBLCK,1)
+            else:
+                import fcntl
+                fcntl.flock(self.file.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.release();raise QuoteCredentialsBusy() from None
+        except BaseException:
+            self.release();raise
+    def release(self):
+        if self.file is not None:self.file.close();self.file=None
 
 def config_dir() -> Path:
     raw=os.environ.get('QB_CONFIG_DIR','').strip()
@@ -66,17 +100,15 @@ def configuration_lock(directory=None,runtime_directory=None):
     folder=safe_path(directory or config_dir())
     runtime=resolve_runtime_directory(folder,runtime_directory)
     if not _LOCK.acquire(timeout=_LOCK_TIMEOUT_S):raise QuoteCredentialsBusy()
-    try:
-        depths=getattr(_LOCAL,'depths',{})
-        _LOCAL.depths=depths
-        if depths.get(str(runtime),0):
-            depths[str(runtime)]+=1
-            try:yield runtime
-            finally:depths[str(runtime)]-=1
-            return
-        _private_directory(runtime,create=True)
-        fd=os.open(runtime/'credentials.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
-        try:
+    with ExitStack() as held_locks:
+        held_locks.callback(_LOCK.release)
+        held = getattr(_LOCAL, 'held', None)
+        if held is None:
+            held = _LOCAL.held = set()
+        if runtime not in held:
+            _private_directory(runtime,create=True)
+            fd=os.open(runtime/'credentials.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+            held_locks.callback(os.close, fd)
             info=os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid!=os.getuid():
                 raise ValueError('QUOTE_CREDENTIAL_PERMISSIONS_INVALID')
@@ -89,11 +121,10 @@ def configuration_lock(directory=None,runtime_directory=None):
                     remaining=deadline-time.monotonic()
                     if remaining<=0:raise QuoteCredentialsBusy() from None
                     time.sleep(min(0.005,remaining))
-            depths[str(runtime)]=1
-            try:yield runtime
-            finally:depths.pop(str(runtime),None)
-        finally:os.close(fd)
-    finally:_LOCK.release()
+            held.add(runtime)
+            held_locks.callback(held.remove, runtime)
+        # 只有取得系统锁的最外层持有者释放它。嵌套快照共享本线程的保护范围。
+        yield runtime
 
 def _image(path,*,max_size=_FIELD_MAX_BYTES):
     path=safe_path(path)
@@ -115,32 +146,17 @@ def _json(path):
     image=_image(path,max_size=_JOURNAL_MAX_BYTES if path.name==_JOURNAL else _FIELD_MAX_BYTES)
     if image is None:return None
     try:
-        def unique(pairs):
-            value={}
-            for key,item in pairs:
-                if key in value:raise ValueError()
-                value[key]=item
-            return value
-        value=json.loads(base64.b64decode(image['data']),object_pairs_hook=unique)
+        value=json.loads(base64.b64decode(image['data']),object_pairs_hook=unique_object)
         if not isinstance(value,dict):raise ValueError()
         return value
     except (ValueError,UnicodeError):raise ValueError('QUOTE_CREDENTIAL_RECOVERY_REQUIRED') from None
 
 def _sync(directory):
-    fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-    try:os.fsync(fd)
-    finally:os.close(fd)
+    sync_directory(directory, nofollow=True)
 
 def _publish(path,data,mode,runtime):
     # The protected config tree never contains lock, journal or staging files.
-    fd,temporary=tempfile.mkstemp(prefix='.quote-stage-',dir=runtime)
-    try:
-        with os.fdopen(fd,'wb') as stream:
-            stream.write(data);stream.flush();os.fsync(stream.fileno())
-        os.chmod(temporary,mode)
-        os.replace(temporary,path)
-    finally:
-        if os.path.exists(temporary):os.unlink(temporary)
+    atomic_write(path, data, mode=mode, directory=runtime, prefix='.quote-stage-')
 
 def _json_bytes(path,value):
     data=json.dumps(value,ensure_ascii=False,sort_keys=True).encode()
@@ -179,32 +195,42 @@ def _retire_candidate(folder,runtime):
         os.replace(folder/'credentials.json',runtime/('retired-credentials-'+uuid.uuid4().hex+'.json'))
         _sync(folder);_sync(runtime)
 
-def _snapshot_locked(folder,runtime):
+def _checked_images(folder,runtime):
     if safe_path(runtime/_JOURNAL).exists():raise ValueError('QUOTE_CREDENTIAL_RECOVERY_REQUIRED')
     images=_images(folder)
-    _check_candidate(folder,_values(images))
-    return images
+    values = _values(images)
+    _check_candidate(folder, values)
+    return images, values
+
+def _snapshot_locked(folder, runtime):
+    return _checked_images(folder, runtime)[0]
+
+@contextmanager
+def _read_snapshot(directory, runtime_directory):
+    folder = safe_path(directory or config_dir())
+    with configuration_lock(folder, runtime_directory) as runtime:
+        images, values = _checked_images(folder, runtime)
+        yield runtime, images, values
+
+def _public_values(values, revision):
+    return {'account': values['account'], 'revision': revision,
+            **{key+'_set': bool(values[key]) for key in _SECRETS}}
 
 def snapshot(directory=None,runtime_directory=None) -> dict[str,str]:
-    folder=safe_path(directory or config_dir())
-    with configuration_lock(folder,runtime_directory) as runtime:
-        return _values(_snapshot_locked(folder,runtime))
+    with _read_snapshot(directory, runtime_directory) as (_, _, values):
+        return values
 
 def public_view(directory=None,runtime_directory=None) -> dict[str,Any]:
-    folder=safe_path(directory or config_dir())
-    with configuration_lock(folder,runtime_directory) as runtime:
-        images=_snapshot_locked(folder,runtime);values=_values(images)
-        return {'account':values['account'],'revision':_revision_locked(runtime,images),**{key+'_set':bool(values[key]) for key in _SECRETS}}
+    with _read_snapshot(directory, runtime_directory) as (runtime, images, values):
+        return _public_values(values, _revision_locked(runtime, images))
 
 def revision(directory=None,runtime_directory=None) -> str:
     return public_view(directory,runtime_directory)['revision']
 
 def session_revision(values,directory=None,runtime_directory=None) -> str:
     """Bind a login to the exact session and user edit revision read beforehand."""
-    folder=safe_path(directory or config_dir())
-    with configuration_lock(folder,runtime_directory) as runtime:
-        images=_snapshot_locked(folder,runtime)
-        if _values(images)!=values:
+    with _read_snapshot(directory, runtime_directory) as (runtime, images, saved):
+        if saved != values:
             raise ValueError('QUOTE_CONFIG_CHANGED_RELOAD：行情配置已变化，请刷新后重试')
         return _revision_locked(runtime,images)
 
@@ -329,11 +355,11 @@ def save_quote(body:Any,directory=None,*,expected_revision=None,runtime_director
     folder=safe_path(directory or config_dir())
     with deployment_guard(folder),configuration_lock(folder,runtime_directory) as runtime:
         _recover(folder,runtime)
-        images=_snapshot_locked(folder,runtime)
+        images, current = _checked_images(folder,runtime)
         old_revision=_revision_locked(runtime,images)
         if expected_revision is not None and expected_revision!=old_revision:
             raise ValueError('QUOTE_CONFIG_CHANGED_RELOAD：行情配置已变化，请刷新后重试')
-        if session_values is not None and _values(images)!=session_values:
+        if session_values is not None and current!=session_values:
             raise ValueError('QUOTE_CONFIG_CHANGED_RELOAD：行情会话已变化，请刷新后重试')
         values=merged(body,folder,runtime)
         if session_values is not None and any(values[key]!=session_values[key] for key in ('account','password')):
@@ -361,4 +387,4 @@ def save_quote(body:Any,directory=None,*,expected_revision=None,runtime_director
         _publish_json(runtime/_JOURNAL,record,runtime)
         _publish_json(runtime/_META,{'revision':new_revision,'fingerprint':_fingerprint(new)},runtime)
         (runtime/_JOURNAL).unlink();_sync(runtime)
-        return {'account':values['account'],'revision':new_revision,**{key+'_set':bool(values[key]) for key in _SECRETS}}
+        return _public_values(values, new_revision)

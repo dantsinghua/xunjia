@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import ModalShell from './ModalShell.vue'
+import ModalClose from './ModalClose.vue'
 /** 数据链路追踪弹窗:一条消息从收到→归属→规则判定→动作的全链路(留痕)。
  *  还原设计稿 hasTrace。 */
 import { computed, ref, watch } from 'vue'
@@ -42,9 +44,8 @@ const isBot = computed(() => props.msg && (props.msg.role === 'bot' || props.msg
 </script>
 
 <template>
-  <Teleport to="body">
-  <div v-if="msg && trace" class="ov" @click="emit('close')">
-    <div class="mdl pop-in trace-mdl" @click.stop>
+  <ModalShell :open="!!(msg && trace)" kind="trace" @close="emit('close')">
+    <template v-if="msg && trace">
       <div class="mdl-hd">
       <div class="head">
         <div class="head-l">
@@ -52,7 +53,7 @@ const isBot = computed(() => props.msg && (props.msg.role === 'bot' || props.msg
           <span class="pill dir" :class="{ bot: isBot }">{{ trace.dirLabel }}</span>
           <span class="pill ok">{{ trace.status }}</span>
         </div>
-        <button class="x" @click="emit('close')"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg></button>
+        <ModalClose round :size="15" @click="emit('close')" />
       </div>
       <div class="summary">{{ trace.summary }}</div>
       </div>
@@ -83,14 +84,12 @@ const isBot = computed(() => props.msg && (props.msg.role === 'bot' || props.msg
       </div>
 
       <div class="mdl-ft"><button class="btn-ghost close-btn" @click="emit('close')">关 闭</button></div>
-    </div>
-  </div>
-  </Teleport>
+    </template>
+  </ModalShell>
 </template>
 
 <style scoped>
 /* 遮罩/骨架/滚动区用 styles.css 的 .ov / .mdl / .mdl-hd / .mdl-bd / .mdl-ft */
-.trace-mdl { max-width: 1180px; }
 .head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .head-l { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .head h2 { margin: 0; font-weight: 900; font-size: 21px; color: #2B2320; }
@@ -99,7 +98,6 @@ const isBot = computed(() => props.msg && (props.msg.role === 'bot' || props.msg
 .pill.dir { background: rgba(30,95,180,.1); color: #1E5FB4; border: 1px solid rgba(30,95,180,.3); }
 .pill.dir.bot { background: rgba(176, 28, 36,.1); color: #B01C24; border-color: rgba(176, 28, 36,.3); }
 .pill.ok { background: rgba(46,125,79,.1); color: #1F6B3E; }
-.x { cursor: pointer; width: 32px; height: 32px; border-radius: 50%; border: 1px solid rgba(176, 28, 36,.25); background: rgba(255,255,255,.7); color: #B01C24; display: grid; place-items: center; }
 .summary { margin-top: 14px; padding: 10px 16px; border-radius: 12px; background: rgba(176, 28, 36,.06); border: 1px solid rgba(176, 28, 36,.22); font-size: 13px; font-weight: 600; color: #B01C24; }
 .body { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(280px, 1fr); gap: 26px; align-items: start; }
 @media (max-width: 860px) { .body { grid-template-columns: minmax(0, 1fr); gap: 16px; } }

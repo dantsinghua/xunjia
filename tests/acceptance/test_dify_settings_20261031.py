@@ -36,6 +36,8 @@ def application(tmp_path, monkeypatch):
     for key in tuple(os.environ):
         if key.startswith(('XUNJIA_', 'QB_')):
             monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("XUNJIA_DIFY_MAINTAINERS", 'synthetic-settings-owner')
+    monkeypatch.setenv("XUNJIA_DIFY_ALLOWED_BASES", 'https://new-dify.invalid/v1,https://reply.invalid/v1,https://saved.invalid/v1,https://synthetic-dify.invalid/v1')
     monkeypatch.setenv('XUNJIA_PREFIX', str(tmp_path))
     monkeypatch.setenv('XUNJIA_DIFY_URL', 'https://synthetic-dify.invalid/v1')
     monkeypatch.setenv('XUNJIA_DIFY_ANALYSIS_APP_KEY', ANALYSIS_KEY)
@@ -86,17 +88,33 @@ def test_inherited_keys_are_preserved_without_echoing_or_rewriting_other_stage(a
     assert all(item['app_key_set'] and item['configured'] for item in initial.values())
     assert all('app_key' not in item for item in initial.values())
     response = client.put('/api/dify/analysis/config', headers=headers,
-        json={'base_url': 'https://new-dify.invalid', 'app_key': '', 'expected_revision': initial['analysis']['revision']})
+        json={'base_url': 'https://synthetic-dify.invalid/v1', 'app_key': '', 'expected_revision': initial['analysis']['revision']})
     assert response.status_code == 200
-    assert response.json()['data']['base_url'] == 'https://new-dify.invalid/v1'
+    assert response.json()['data']['base_url'] == 'https://synthetic-dify.invalid/v1'
     saved = json.loads(application.path.read_text())
-    assert saved['analysis']['app_key'] == ANALYSIS_KEY and saved['reply']['app_key'] == REPLY_KEY
+    assert saved['analysis']['app_key'] == ANALYSIS_KEY and "reply" not in saved and initial["reply"]["app_key_set"]
     assert client.get('/api/dify/reply/config', headers=headers).json()['data'] == initial['reply']
     assert application.path.stat().st_mode & 0o777 == 0o600
     for value in (ANALYSIS_KEY, REPLY_KEY):
         assert value not in response.text
         assert value not in client.get('/api/dify/analysis/config', headers=headers).text
     assert application.calls == []
+
+
+def test_settings_readonly_identity_cannot_write_or_change_config(application):
+    from server.auth import AuthUser
+    fixture = application
+    token = fixture.app.state.auth.issue_token(AuthUser("read-only-audit", "QA"))
+    headers = {"Authorization": "Bearer " + token}
+    url = "/api/dify/analysis/config"
+    before = fixture.client.get(url, headers=headers).json()["data"]
+    assert before["can_manage"] is False
+    denied = fixture.client.put(url, headers=headers, json={
+        "base_url": before["base_url"], "app_key": "", "expected_revision": before["revision"],
+    })
+    assert denied.status_code == 403
+    assert fixture.client.get(url, headers=headers).json()["data"] == before
+
 
 
 def test_hot_configuration_changes_next_real_client_request_only(application):

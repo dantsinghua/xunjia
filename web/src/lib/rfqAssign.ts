@@ -1,29 +1,61 @@
+import type { BondRow } from './types'
 /** 开始询价的两行正文。与 imlink/rfq_assign.py 同一套空字段和换行规则。 */
 
 export const RFQ_MERGED_LIMIT = 1500
 export const RFQ_MERGED_LIMIT_HINT = '拼合后超过 1500 字，没有发送'
 
-export interface RfqFields {
-  price: string
-  side: string
-  tenor: string
-  name: string
-  placement: string
-  bid: string
-  ofr: string
-  bid_vol: string
-  ofr_vol: string
-  coupon: string
-  issuer_rating: string
-  bond_rating: string
-  cnbd: string
-  balance: string
-  maturity: string
-  broker: string
-  quoted_at: string
+// 详情与悬浮卡都按本方买、卖顺序展示；市场量和内部指令量来自不同字段。
+export const RFQ_SIDES = [
+  { order: 'BUY', label: '买', quote: 'bid', title: 'Bid', color: 'red', manager: 'buyMgr', intent: 'ib', volume: 'ibv', marketVolume: 'bidVol', marketSide: 'bidSide' },
+  { order: 'SELL', label: '卖', quote: 'ofr', title: 'Ofr', color: 'green', manager: 'sellMgr', intent: 'io', volume: 'iov', marketVolume: 'ofrVol', marketSide: 'ofrSide' },
+] as const
+
+const restartableRfqStatuses = new Set(['待询价', '已放弃', '已撤价', '未成交', '已成交'])
+
+// 新询价还须满足各入口的约束，包括有效意向以及对手是否仍在询价。
+export function canStartRfqFromStatus(status: string): boolean {
+  return restartableRfqStatuses.has(status)
 }
 
 const BLANK = new Set(['', '--', '—', '–', '-'])
+
+export function quoteFieldText(value: string | undefined): string {
+  const text = (value || '').trim()
+  return BLANK.has(text) ? '' : text
+}
+
+export function quoteBroker(value: string | undefined): string {
+  return quoteFieldText(value).replace(/^经纪商/, '').trim()
+}
+
+export function quoteFields(bond: BondRow) {
+  const ofr = quoteFieldText(bond.oo)
+  const bid = quoteFieldText(bond.ob)
+  const side = ofr ? 'ofr' : (bid ? 'bid' : '')
+  const place = bond.tags?.includes('私募') ? '私募' : (bond.tags?.includes('公募') ? '公募' : '')
+  const val = quoteFieldText(bond.val).split('/')[0]?.trim() || ''
+  return {
+    price: side === 'bid' ? bid : ofr,
+    side,
+    tenor: quoteFieldText(bond.term),
+    name: quoteFieldText(bond.name),
+    placement: place,
+    bid,
+    ofr,
+    bid_vol: quoteFieldText(bond.obv),
+    ofr_vol: quoteFieldText(bond.oov),
+    coupon: quoteFieldText(bond.coupon),
+    issuer_rating: quoteFieldText(bond.issuerRating),
+    bond_rating: '',
+    cnbd: val,
+    balance: '',
+    maturity: '',
+    broker: quoteBroker(side === 'bid' ? bond.obs : bond.oos),
+    quoted_at: bond.quotedAt ? new Date(bond.quotedAt).toLocaleString() : '',
+  }
+}
+
+export interface RfqFields extends ReturnType<typeof quoteFields> {}
 
 export function dash(value: unknown): string {
   const text = String(value ?? '').trim()
@@ -66,56 +98,35 @@ export interface RfqItem {
   uins: string[]
 }
 
-/** 同一 uin 只留一批，多只债的正文用换行接起来。uin 顺序按第一次出现。 */
-export function mergeByUin(items: RfqItem[]): { uin: string; text: string; codes: string[] }[] {
-  const order: string[] = []
-  const texts = new Map<string, string[]>()
-  const codes = new Map<string, string[]>()
+function groupByRecipient<T extends { uins: string[] }, Value>(items: T[], valueOf: (item: T) => Value) {
+  const groups = new Map<string, Value[]>()
   for (const item of items) {
-    const body = renderQuote(item.code, item.fields)
+    const value = valueOf(item)
     const seen = new Set<string>()
     for (const raw of item.uins || []) {
       const uin = String(raw ?? '').trim()
       if (!uin || seen.has(uin)) continue
       seen.add(uin)
-      if (!texts.has(uin)) {
-        order.push(uin)
-        texts.set(uin, [])
-        codes.set(uin, [])
-      }
-      texts.get(uin)!.push(body)
-      const list = codes.get(uin)!
-      if (!list.includes(item.code)) list.push(item.code)
+      const entries = groups.get(uin)
+      if (entries) entries.push(value)
+      else groups.set(uin, [value])
     }
   }
-  return order.map(uin => ({
-    uin,
-    text: (texts.get(uin) || []).join('\n'),
-    codes: codes.get(uin) || [],
+  return groups
+}
+
+/** 同一 uin 只留一批，多只债的正文用换行接起来。uin 顺序按第一次出现。 */
+export function mergeByUin(items: RfqItem[]): { uin: string; text: string; codes: string[] }[] {
+  const groups = groupByRecipient(items, item => ({ text: renderQuote(item.code, item.fields), code: item.code }))
+  return Array.from(groups, ([uin, entries]) => ({
+    uin, text: entries.map(entry => entry.text).join('\n'), codes: [...new Set(entries.map(entry => entry.code))],
   }))
 }
 
 /** 按将要发出的原文拼合同一收件人。超过 1500 字返回错误文案，调用方不得发送。 */
 export function mergedOverLimit(items: { code: string; text: string; uins: string[] }[]): string | null {
-  const order: string[] = []
-  const texts = new Map<string, string[]>()
-  for (const item of items) {
-    const body = String(item.text ?? '')
-    const seen = new Set<string>()
-    for (const raw of item.uins || []) {
-      const uin = String(raw ?? '').trim()
-      if (!uin || seen.has(uin)) continue
-      seen.add(uin)
-      if (!texts.has(uin)) {
-        order.push(uin)
-        texts.set(uin, [])
-      }
-      texts.get(uin)!.push(body)
-    }
-  }
-  for (const uin of order) {
-    const text = (texts.get(uin) || []).join('\n')
-    if ([...text].length > RFQ_MERGED_LIMIT) return RFQ_MERGED_LIMIT_HINT
+  for (const texts of groupByRecipient(items, item => String(item.text ?? '')).values()) {
+    if ([...texts.join('\n')].length > RFQ_MERGED_LIMIT) return RFQ_MERGED_LIMIT_HINT
   }
   return null
 }

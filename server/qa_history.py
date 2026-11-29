@@ -8,6 +8,7 @@ import sqlite3
 import time
 import uuid
 
+from .db import sqlite_rows
 
 class QAHistory:
     session_table = "qa_session"
@@ -36,12 +37,10 @@ class QAHistory:
 
     @contextmanager
     def db(self, *, write=True):
-        c=sqlite3.connect(self.path,timeout=15);c.row_factory=sqlite3.Row;c.execute('PRAGMA synchronous=FULL')
-        try:
-            with c:
-                if write:c.execute("BEGIN IMMEDIATE")
-                yield c
-        finally:c.close()
+        with sqlite_rows(self.path, timeout=15, full_sync=True) as db:
+            if write:
+                db.execute('BEGIN IMMEDIATE')
+            yield db
 
     def owner_lock(self,db,owner):
         # SQLite serializes writers with BEGIN IMMEDIATE.
@@ -192,10 +191,8 @@ class OceanBaseHistory(QAHistory):
         except Exception:
             raise ValueError('QA_HISTORY_SCHEMA_MIGRATION_REQUIRED_VERIFY_XUNJIA_BUSINESS') from None
 
-    @contextmanager
     def db(self, *, write=True):
-        with self.database.transaction(write=write) as tx:
-            yield tx
+        return self.database.transaction(write=write)
 
     def owner_lock(self, db, owner):
         if not isinstance(owner,str) or not owner or len(owner)>160:

@@ -36,9 +36,8 @@ def unit_quiescent(unit, status):
     if status.get('ControlGroup', '') not in ('', '/system.slice/' + unit):
         raise InstallerNotStopped('INSTALLER_CGROUP_UNREVIEWED')
     if status.get('LoadState') != 'not-found':
-        if status.get('ActiveState') not in ('inactive', 'failed') or status.get('MainPID') != '0':
-            return False
-        if status.get('ControlPID', '0') != '0':
+        if (status.get('ActiveState') not in ('inactive', 'failed')
+                or status.get('MainPID') != '0' or status.get('ControlPID', '0') != '0'):
             return False
     # A dead main PID is insufficient: installer grandchildren may still write.
     root = Path('/sys/fs/cgroup')

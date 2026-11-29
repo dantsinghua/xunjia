@@ -98,7 +98,7 @@ test('迟到旧SENT不清除新命令的pending或新草稿',async()=>{
   const {vm,scope}=setup(Monitor);vm.cps.value=[cp];vm.selCpId.value='peer';vm.chatInput.value='第一条';await vm.sendChat()
   vm.chatInput.value='第二条';await vm.sendChat();oldDone=true;await vm.pollReceipts()
   assert.equal(vm.sendPhase.value,'submitted');assert.equal(vm.chatInput.value,'第二条');assert.equal(vm.pendingReceipts.has('c2'),true)
-  assert.ok(vm.sendAttempt?.id);assert.equal(vm.sendAttempt.id,vm.pendingReceipts.get('c2')?.requestId);scope.stop()
+  assert.ok(vm.currentDraft.value?.attempt?.id);assert.equal(vm.currentDraft.value?.attempt.id,vm.pendingReceipts.get('c2')?.requestId);scope.stop()
 })
 
 test('新核心preview状态可确认且BP先加减完整估值再四舍五入',async()=>{

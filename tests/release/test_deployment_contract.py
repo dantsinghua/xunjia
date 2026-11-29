@@ -34,7 +34,7 @@ def bundle(root,label='one'):
     b=root/('bundle-'+label);b.mkdir()
     files={
       'VERSION.json':json.dumps({'deployment_layout':2,'build_id':label}),
-      'config/xunjia.env.example':CONFIG,
+      'config/xunjia.env.example':(Path(__file__).resolve().parents[2] / "config/xunjia.env.example").read_text(encoding="utf-8"),
       'config/xunjia.env':CONFIG,
       'app/server/app.py':"# XUNJIA_DATABASE_URL\nBUILD="+repr(label)+'\n',
       'app/server/__init__.py':'',
@@ -63,8 +63,15 @@ class FastManager(Manager):
     def prepare_release(self,txn,version):
         release=Path(txn['target']);release.mkdir(parents=True)
         shutil.copytree(self.bundle/'app',release/'app')
+        # A stopped-before-switch check now runs the target launcher from its own release.
+        launcher = release / 'app/deploy/runtime.py'
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_text("import os\nfrom pathlib import Path\n\ndef prepare_launch():\n    assert Path(os.environ['XUNJIA_CONFIG_FILE']).is_file()\n")
+        interpreter = release / 'venv/bin/python'
+        interpreter.parent.mkdir(parents=True, exist_ok=True)
+
         (release/'app/config').symlink_to(self.prefix/'config')
-        write(release/'venv/bin/python','# synthetic interpreter marker\n',0o755)
+        shutil.copy2(__import__('sys').executable, interpreter)
         self.phase(txn,'STAGED');return release
     def validate_release(self,release):
         if not release.is_relative_to(self.prefix):raise DeployError('ROLLBACK_TARGET_INVALID')
@@ -204,6 +211,13 @@ def test_legacy_full_config_migrates_and_old_version_uses_same_shared_config(set
     write(m.prefix/'app/config/xunjia.env',CONFIG,0o600)
     write(m.prefix/'app/config/transport.json','{"legacy":true}',0o600)
     write(m.prefix/'app/config/cert.crt','synthetic-cert',0o600)
+    launcher = m.prefix / "app/deploy/runtime.py"
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text("import os\nfrom pathlib import Path\n\ndef prepare_launch():\n    assert Path(os.environ['XUNJIA_CONFIG_FILE']).is_file()\n")
+    python = m.prefix / "venv/bin/python"
+    python.parent.mkdir(parents=True, exist_ok=True)
+    assert not python.is_symlink()
+    shutil.copy2(__import__("sys").executable, python)
     m.install()
     assert (m.prefix/'config/transport.json').read_text()=='{"legacy":true}'
     write(m.prefix/'config/transport.json','{"new-edit":true}',0o600)

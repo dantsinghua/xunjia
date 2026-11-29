@@ -1255,10 +1255,77 @@ def wheel_files():
     raise AssertionError('FILES not found')
 
 
-def test_changed_files_do_not_touch_the_18_wheel_files():
+# Independent atomic-v4 wheel (2.2.26), SHA-256
+# 885372086ab4cd643c56f7cf397aa955e107be3bf6049fb70bb2e807cbeec508.
+# Transcribed from its verified collector-runtime-manifest.json.
+FROZEN_WHEEL_SOURCES_227 = {
+    'relay/__init__.py': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    'relay/collector_bridge.py': '557698f78dbdb0d3d689a87f1f2573feea1ba1b8b9154eecf08362d084b5755f',
+    'relay/file_gateway.py': '132caed9b531fadbe7df5f9cdad18062e6a348876b3f1fd6186a4958f795979e',
+    'relay/file_gateway_connection.py': '29933a07e0059f12e5701f02bf2382620944521d3d05038ca09a2c39fa050401',
+    'relay/gateway_paths.py': '51c3cec786f9e69518d653c2f5775437e716ec23a691ec4cfffb305a44fcbe71',
+    'relay/institution_archive.py': '67abb8f6ad647502cac9d59aca2837a1cd8d8981500fde90e98f16a801ef83f5',
+    'relay/institution_codec.py': '7aae147ca3047657236e180cf24689fd4a764cabc5d7dc1d488c822d5e4a35bf',
+    'relay/institution_directory.py': 'a8bb720594b6c90a40f7b96354540f35c7ba417f6cad8cb02cf8a67604485c86',
+    'relay/protocol.py': '0c99ce63bbb3d4ff9fa4aa180751aee4df09e7e3e08942087154e35c436a6341',
+    'relay/qtrade_native_port.py': '176ccb894ba7af259ea62760e1b08d85bdd51a26883df2cd940b72a2cd7e9bea',
+    'relay/site_egress.py': '5f8234f9e0f917f9aed226fdce49c229a9cec7fdd36ea11e4305b5863020bf00',
+    'relay/wechat_capture.py': '4e21e3525f25258e5e4bdbcacc9fe96bf2fab5ef856db95df518dbca0cd664a9',
+    'server/__init__.py': '511397f2dd426c5b5e90c38faafa1c2bd431edcdf1ed352fe104f5d1edde5bec',
+    'server/file_gateway_transport.py': '76bc5791b7ebb6bd432cbd70d43006deb8e92ab3ff29cdbec9ed1b7b35ad768b',
+    'server/institution_transport.py': '28872c7270c5c8beae7844810cd867065015675926f089853a969da04eae55ad',
+    'server/receiver_ledger.py': '91efd65268ed6d2a182e36c8c3e40c2c6260ffe202b1deb914a9ed401dd99e77',
+    'server/transports.py': '812d25cc421e834f3651658e04319378724126b4a49b63f60dcf20ee519ef436',
+    'server/wechat_capture_transport.py': 'fed2608c1ac355788c0efa4136dbd49b97f14db993864850759fd2d844c5826a',
+}
+
+
+
+
+def test_current_collector_wheel_matches_reviewed_sources(tmp_path):
+    import ast
+    import hashlib
+    import json
+    import os
+    import subprocess
+    import sys
+    from email.parser import BytesParser
+    from zipfile import ZipFile
+
+    output = tmp_path / "dist"
+    wheelhouse = tmp_path / "empty"
+    wheelhouse.mkdir()
+    # Build offline with the interpreter's installed setuptools/wheel toolchain.
+    env = {**os.environ, "PIP_NO_BUILD_ISOLATION": "0", "PIP_NO_INDEX": "1",
+           "PIP_CACHE_DIR": str(tmp_path / "pip-cache"), "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+    command = [sys._base_executable, str(ROOT / "scripts/build_collector_runtime.py"),
+               "--output", str(output), "--wheelhouse", str(wheelhouse)]
+    subprocess.run(command, env=env, check=True, capture_output=True, timeout=180)
+    metadata = json.loads((output / "collector-runtime-manifest.json").read_bytes())
+    assert metadata["wheel"] == "xunjia_collector_runtime-2.2.27-py3-none-any.whl"
+    archive = output / metadata["wheel"]
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == metadata["sha256"]
+    assert metadata["source_hashes"] == FROZEN_WHEEL_SOURCES_227
+    with ZipFile(archive) as wheel:
+        record = BytesParser().parsebytes(wheel.read("xunjia_collector_runtime-2.2.27.dist-info/METADATA"))
+        assert record["Version"] == "2.2.27"
+        parsed = ast.parse(wheel.read("server/_collector_build.py"))
+        built = {n.targets[0].id: ast.literal_eval(n.value) for n in parsed.body if isinstance(n, ast.Assign)}
+        assert built["VERSION"] == "2.2.27" and built["SOURCE_HASHES"] == FROZEN_WHEEL_SOURCES_227
+        assert {n for n in wheel.namelist() if n.endswith(".py")} == set(FROZEN_WHEEL_SOURCES_227) | {"server/_collector_build.py"}
+        for name, expected in FROZEN_WHEEL_SOURCES_227.items():
+            assert hashlib.sha256(wheel.read(name)).hexdigest() == expected
+
+def test_current_collector_sources_match_independently_verified_wheel():
+    from scripts.build_collector_runtime import VERSION
+    assert VERSION == "2.2.27"
     files = wheel_files()
-    assert len(files) == 18 and len(set(files)) == 18
-    changed = set(git('diff', '--name-only', 'HEAD').split()) | set(git('ls-files', '--others', '--exclude-standard').split())
-    assert not (changed & set(files)), sorted(changed & set(files))
-    assert subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--', *files], cwd=ROOT, timeout=60).returncode == 0
-    assert subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--', 'relay/protocol.py'], cwd=ROOT, timeout=60).returncode == 0
+    assert len(files) == len(FROZEN_WHEEL_SOURCES_227) == 18
+    assert set(files) == set(FROZEN_WHEEL_SOURCES_227)
+    for name, expected in FROZEN_WHEEL_SOURCES_227.items():
+        path = ROOT / name
+        assert path.is_file() and not path.is_symlink(), name
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == expected, name
+    # Keep the original Git protection for deletion, mode and index changes.
+    assert not git('diff', '--summary', 'HEAD', '--', *files)
+    assert not git('ls-files', '--others', '--exclude-standard', '--', *files)

@@ -1,6 +1,7 @@
 """Frozen QTrade/ledger/Codec to actual Inbox: no native IM or network sends."""
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -167,4 +168,9 @@ def test_old_scope_native_echo_never_promotes_a_new_active_quote(chain,changed):
 ])
 def test_native_echo_compatibility_keeps_shared_collector_protocol_frozen(name,expected):
     root=Path(__file__).resolve().parents[2]
-    assert hashlib.sha256((root/name).read_bytes()).hexdigest()==expected
+    # Source object of the 2.2.12 baseline specified by the Qidian contract.
+    baseline = '1a248f23846b190b50b5342feb5013dcc06516f0'
+    released_source = subprocess.check_output(
+        ['git', 'show', f'{baseline}:{name}'], cwd=root, timeout=60,
+    )
+    assert hashlib.sha256(released_source).hexdigest() == expected

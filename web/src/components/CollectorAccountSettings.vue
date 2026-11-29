@@ -46,19 +46,22 @@ async function load(refresh = false, silent = false) {
     const response = await (refresh ? api.refreshImCatalog() : api.imCatalog())
     if (!response.ok || !response.data || !Array.isArray(response.data.workbenches)) throw Error(response.hint || '采集端目录读取失败')
     if (disposed || request !== catalogRequest) return
+    const previous = saved.value, selected = response.data.selected
+    if (previous && selected && (selected.version < previous.version
+      || (selected.version === previous.version && !samePair(previous, selected)))) return
+    const editing = !!workbenchId.value && !samePair(previous, {workbench_id:workbenchId.value, account_uid:accountUid.value})
     catalog.value = response.data
     if (response.data.contract === 'its-relay-path-v1') institutional.value = true
-    const previous = saved.value
-    saved.value = response.data.selected
+    saved.value = selected
+    const changed = !samePair(previous, saved.value)
     if (saved.value) {
-      const entry = response.data.workbenches.find(w => w.workbench_id === saved.value?.workbench_id)
-      const item = entry?.accounts.find(a => a.account_uid === saved.value?.account_uid)
+      const { wb: entry, account: item } = directorySaved.value
       if (item) savedNickname.value = item.account_nick || ''
-      else if (!samePair(previous, saved.value)) savedNickname.value = ''
-      if (!samePair(saved.value, imBoundAccount.value) || (saved.value.context_id != null && saved.value.context_id !== imBoundAccount.value?.context_id)) {
+      else if (changed) savedNickname.value = ''
+      if (!samePair(saved.value, imBoundAccount.value) || saved.value.version !== imBoundAccount.value?.version || (saved.value.context_id != null && saved.value.context_id !== imBoundAccount.value?.context_id)) {
         applyCollectorSelection(saved.value, { contacts: [], source: '', org: { departments: [], members: [] } })
       }
-      if (!silent || !samePair(previous, saved.value)) {
+      if (!silent || (changed && !editing)) {
         workbenchId.value = entry ? saved.value.workbench_id : ''
         accountUid.value = item ? saved.value.account_uid : ''
       }
@@ -66,13 +69,13 @@ async function load(refresh = false, silent = false) {
       if (!silent || previous) { workbenchId.value = ''; accountUid.value = '' }
       savedNickname.value = ''; clearImAccount()
     }
-    if (!silent || !samePair(previous, saved.value)) preview.value = null
+    if (!silent || changed) preview.value = null
     if (response.data.refresh_error) error.value = response.data.refresh_error
     if (refresh) notice.value = '采集端目录已重新读取，请核对工作台、企点号及更新时间。'
   } catch (e) {
     if (!disposed && request === catalogRequest) {
       error.value = e instanceof Error ? e.message : '采集端目录读取失败'
-      catalog.value = null; workbenchId.value = ''; accountUid.value = ''; preview.value = null
+      if (!silent) { catalog.value = null; workbenchId.value = ''; accountUid.value = ''; preview.value = null }
     }
   } finally { if (request === catalogRequest) { loading.value = false; catalogInFlight = false } }
 }
@@ -81,6 +84,8 @@ async function connect() {
   const pair = { workbench_id: workbenchId.value, account_uid: accountUid.value, version: saved.value?.version || 0 }
   const nickname = account.value.account_nick || ''
   const request = ++actionRequest
+  // 保存跨过的目录读取属于先前绑定，回包不能重设当前账号或释放后一次读取的锁。
+  catalogRequest++; catalogInFlight = false
   busy.value = true; error.value = ''; notice.value = ''; preview.value = null
   try {
     const response = await api.selectImBinding(pair)
@@ -95,7 +100,15 @@ async function connect() {
       : '已保存选择并读取对应通讯录，发送仍须单独授权。'
     emit('saved')
   } catch (e) { if (!disposed && request === actionRequest) error.value = e instanceof Error ? e.message : '连接所选企点号失败' }
-  finally { if (request === actionRequest) busy.value = false }
+  finally {
+    if (!disposed && request === actionRequest) { busy.value = false; void load(false, true) }
+  }
+}
+function showBook(pair: CollectorSelection, raw: unknown, mismatch: string): CollectorContacts {
+  const book = raw as CollectorContacts
+  if (!samePair(pair, book)) throw Error(mismatch)
+  preview.value = book
+  return book
 }
 async function readSaved() {
   if (busy.value || loading.value || !saved.value) return
@@ -105,9 +118,7 @@ async function readSaved() {
     const response = await api.imContacts()
     if (!response.ok || !response.data) throw Error(response.hint || '已选账号通讯录读取失败')
     if (disposed || request !== actionRequest || !samePair(pair, saved.value)) return
-    const contacts = response.data as unknown as CollectorContacts
-    if (!samePair(pair, contacts)) throw Error('通讯录不属于当前已选工作台与企点号，已忽略该响应')
-    preview.value = contacts
+    showBook(pair, response.data, '通讯录不属于当前已选工作台与企点号，已忽略该响应')
     notice.value = '已读取当前已选账号的通讯录，未更换绑定。'
   } catch (e) { if (!disposed && request === actionRequest) error.value = e instanceof Error ? e.message : '已选账号通讯录读取失败' }
   finally { if (request === actionRequest) busy.value = false }
@@ -120,9 +131,7 @@ async function refreshContacts() {
     const r = await api.imContacts(true)
     if (disposed || request !== actionRequest || !samePair(pair, saved.value)) return
     if (!r.ok || !r.data) throw Error(r.hint || '通讯录同步请求失败')
-    const book = r.data as unknown as CollectorContacts
-    if (!samePair(pair, book)) throw Error('通讯录归属不一致')
-    preview.value = book
+    const book = showBook(pair, r.data, '通讯录归属不一致')
     syncBaseline = { friends: book.friends_updated_at || 0, org: book.org_updated_at || 0 }
     syncDeadline = Date.now() + 65000; syncPending.value = true
     notice.value = '同步请求已提交，等待个人好友与机构组织架构的新版本；当前显示最近成功缓存。'
@@ -140,9 +149,7 @@ async function pollSync() {
     const r = await api.imContacts()
     if (disposed || generation !== actionRequest || !samePair(pair, saved.value) || !syncPending.value) return
     if (!r.ok) throw Error(r.hint || '读取同步结果失败')
-    const book = r.data as unknown as CollectorContacts
-    if (!samePair(pair, book)) throw Error('同步结果归属不一致')
-    preview.value = book
+    const book = showBook(pair, r.data, '同步结果归属不一致')
     if ((book.friends_updated_at || 0) > syncBaseline.friends && (book.org_updated_at || 0) > syncBaseline.org && ['ready', 'empty'].includes(book.org_state || '')) {
       syncPending.value = false; notice.value = '已收到新的个人好友与机构组织架构版本。'
     }
@@ -216,6 +223,7 @@ onBeforeUnmount(() => { disposed = true; catalogRequest++; actionRequest++; sync
 .collector-settings{margin:20px 0 24px;padding:18px;border:1px solid #e8e2dc;border-radius:10px}
 h3{margin:0 0 12px}h4{margin:0 0 10px}p{color:#70665e;line-height:1.7;overflow-wrap:anywhere}.summary{display:flex;flex-wrap:wrap;gap:12px;padding:12px;background:#faf8f5;border-radius:8px}.summary span{overflow-wrap:anywhere}
 fieldset{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;border:0;padding:0;margin:18px 0}label{min-width:0;display:flex;flex-direction:column;gap:8px;font-weight:600}select{box-sizing:border-box;width:100%;min-width:0;min-height:42px;padding:10px 12px;border:1px solid #d9d0c8;border-radius:7px;background:#fff;color:#2B2320;font:inherit;font-weight:400}select:focus{outline:2px solid #b01c24;outline-offset:1px}
-.controls,.people{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0}button{min-height:36px;padding:7px 14px;border-radius:8px;font:inherit;line-height:1.5;cursor:pointer}button:disabled{opacity:.5;cursor:not-allowed}.error{color:#a02e2e}.warning{color:#885600}.preview{padding:16px;border:1px solid #ded7cf;border-radius:8px}.preview h4{overflow-wrap:anywhere}.person{border:1px solid #dacfc6;background:#faf8f5;color:#5c5148}.person.chosen{background:#b01c24;color:#fff;border-color:#b01c24}
+.controls,.people{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0}.preview{padding:16px;border:1px solid #ded7cf;border-radius:8px}.preview h4{overflow-wrap:anywhere}.person{border:1px solid #dacfc6;background:#faf8f5;color:#5c5148}.person.chosen{background:#b01c24;color:#fff;border-color:#b01c24}
 @media(max-width:720px){fieldset{grid-template-columns:minmax(0,1fr)}}
 </style>
+<style scoped src="./settingsControls.css"></style>

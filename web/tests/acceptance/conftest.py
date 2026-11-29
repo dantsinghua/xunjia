@@ -229,7 +229,9 @@ def ui(browser, frontend_url):
                     "command_id": "cmd-synthetic-fixed", "peer_id": "910100", "status": state["rfq_status"],
                 }]}
         elif parsed.path == "/api/bond/000100.IB":
-            data["data"] = state["bond_detail"]
+            data['data'] = {"bond": dict(bond), **state['bond_detail']}
+            if parsed.path.rsplit("/", 1)[-1] != data['data']["bond"]["code"]:
+                data = {"ok": False, "hint": "Bond not found"}
         elif parsed.path == "/api/bonds/export":
             data = {"ok": False, "hint": "合成导出不可用"}
         request_route.fulfill(status=status, content_type="application/json", body=json.dumps(data, ensure_ascii=False))

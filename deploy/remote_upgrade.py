@@ -17,6 +17,7 @@ sys.path.insert(0, str(APP))
 from server.upgrade_control import UpgradeStore, load_channel, private_directory, RecoveryBusyError
 from server.upgrade_retention import register_artifact
 from server.upgrade_diagnostics import event
+from deploy.common import fsync_dir
 from deploy.upgrade_recovery import snapshot_baseline, recover_job
 from deploy.upgrade_supervisor import run_install, stop_installer, InstallerNotStopped
 
@@ -118,11 +119,7 @@ def atomic_bytes(path, blob):
         stream.flush()
         os.fsync(stream.fileno())
     temporary.replace(path)
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    fsync_dir(path.parent)
 
 
 def apply_capsule(stage, base, prefix, *, apply):
@@ -171,9 +168,6 @@ def apply_capsule(stage, base, prefix, *, apply):
             log.seek(max(0, output.stat().st_size - 4096))
             lines = log.read().decode('utf8', errors='replace').strip().splitlines()
         code = lines[-1] if lines else ''
-        if code in {'NO_INTACT_SUPPORTED_BASE_BUNDLE', 'NO_INTACT_CURRENT_BASE_BUNDLE',
-                    'INSTALLED_BUILD_NOT_SUPPORTED', 'INSTALLED_BUILD_UNPROVEN'}:
-            raise ValueError(code)
         if re.fullmatch(r'[A-Z][A-Z0-9_]{1,100}', code):
             raise ValueError(code)
         raise ValueError('UPGRADE_APPLY_FAILED_SEE_LOCAL_LOG' if apply else 'UPGRADE_PREFLIGHT_FAILED_SEE_LOCAL_LOG')

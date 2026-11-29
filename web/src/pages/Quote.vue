@@ -1,22 +1,26 @@
 <script setup lang="ts">
+import QuoteTipContents from '../components/QuoteTipContents.vue'
 /** 屏1 · 意向询价:左筛选栏 + 中行情主表(13 子列,sticky 首末列) +
  *  勾选浮条(开始/停止询价 + 底价统一调整 ±BP) + 债券详情弹窗 + 询价策略弹窗。
  *  还原设计稿 isQuote 屏。 */
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch, toRef } from 'vue'
 import { App } from 'ant-design-vue'
 import { useRouter } from 'vue-router'
 import { api, applyBondStatic, type Selection, type FilterSpec } from '../api'
+import { useQuoteViewport } from '../lib/useQuoteViewport'
+import { above, anchorShift, compareCursors, cursorOf, firstCursor, mergeHeadRows, quoteRowCursor, quoteRowId, rowsById, type Cursor } from '../lib/quotePageRows'
 import { imBoundAccount } from '../lib/imLink'
 import { authToken, authUserId } from '../lib/http'
 import { createQuoteClient } from '../lib/quoteClient'
 import type { QuoteDelta } from '../lib/quoteTypes'
 import PipelineStats, { type PipelineStat } from '../components/PipelineStats.vue'
-import { STATUS_COLOR } from '../theme'
+import { statusColors, tagStyle } from '../theme'
+import { canStartRfqFromStatus } from '../lib/rfqAssign'
 import type { BondRow, BondStatus, Strategy } from '../lib/types'
 import { STRATEGY_DEFAULT } from '../lib/types'
 import {
   FILTER_GROUPS, PRICE_KEYS, PRICE_ROWS,
-  emptyPrices, groupsFromChips, resetFilterState, rowMatchesQuoteFilter,
+  defaultFilterState, emptyPrices, groupsFromChips, resetFilterState, prepareQuoteFilter,
 } from '../lib/quoteFilter'
 import BondModal from '../components/BondModal.vue'
 import RfqAssignModal from '../components/RfqAssignModal.vue'
@@ -38,9 +42,9 @@ function freezeRows(list: BondRow[]): BondRow[] { return list.map(b => Object.fr
 /* 选择模型:几十万行下「全选」不能去写 N 个键。
    用 selectAll 标志 + 例外集:全选 O(1),取消某行只是往例外集加一个 code。 */
 const selectAll = ref(false)
-const picked = reactive(new Set<string>())   // selectAll=false 时:被选中的
-const except = reactive(new Set<string>())   // selectAll=true  时:被排除的
-function isPicked(code: string) { return selectAll.value ? !except.has(code) : picked.has(code) }
+// selectAll=false 时:被选中的；selectAll=true 时:被排除的。
+const selectionOverrides = reactive(new Set<string>())
+function isPicked(code: string) { return selectAll.value !== selectionOverrides.has(code) }
 const serverStatus = reactive<Record<string, BondStatus>>({})
 const sideOpen = ref(true)
 const intentMode = ref<'yield' | 'price' | 'bp'>('yield')
@@ -59,7 +63,6 @@ const SIX_BROKERS = [
 const brokerList = ref(SIX_BROKERS.map(b => ({ ...b })))
 const brokerMenu = ref<HTMLElement | null>(null)
 const channelNote = ref('')
-const beforeUni = ref<number | string>(0)
 const qtColumns = ref<QtColumn[]>([])
 const privateCombined = ref(false)
 let quoteConfigRevision: string | undefined
@@ -76,88 +79,89 @@ const total = ref(0)
 const hasMore = ref(true)
 const loading = ref(false)
 const feedHint = ref('正在读取公共行情…')
-const latestAvailable = ref(false)
+
 let lastMarketSuccess = 0
 let pageController: AbortController | undefined
 let headController: AbortController | undefined
 let businessController: AbortController | undefined
 let strategyController: AbortController | undefined
 let strategyGeneration = 0
-let nextBefore = 0       // keyset 游标:下一页取 seq < nextBefore 的
+let nextBefore = 0
+const beforeUni = ref<number | string>(0)
+function setHistoryCursor(cursor: Cursor) {
+  nextBefore = cursor.before
+  beforeUni.value = cursor.uni
+}
 const scroller = ref<HTMLElement | null>(null)
 
 const pageIndex = ref(0)
-const pageCursors: { before:number; uni:number | string }[] = [{ before:0, uni:0 }]
-const pageFrames = new Map<number, Awaited<ReturnType<typeof api.bonds>>>()
+type MarketPage = Awaited<ReturnType<typeof api.bonds>>
+// The history cursor belongs only to the last appended server page. Head scans
+// have their own continuation and stop at the previous head page's lower bound.
+let headFloor = firstCursor
+let gap: { cursor:Cursor; newFloor:Cursor } | undefined
+let unreadHistory = 0
+const livePrefix = new Set<string>()
+let compensatedTop: number | undefined
+const projectionReview = shallowRef<{ids:string[]; display:string[]; height:number} | null>(null)
+let feedEpoch = 0
 let generation = 0
-async function readPage(index: number, cursor = pageCursors[index], resetScroll = true): Promise<boolean> {
-  if (!cursor || feedStopped) return false
-  const request = ++generation
-  const key = scopeKey()
+function projectionChanged(page:Pick<MarketPage,'privateCombined'|'quoteConfigRevision'>) {
+  return privateCombined.value !== (page.privateCombined === true) ||
+    (quoteConfigRevision !== undefined && page.quoteConfigRevision !== quoteConfigRevision)
+}
+async function readPage(more:boolean): Promise<boolean> {
+  if (feedStopped) return false
+  const cursor = more ? { before: nextBefore, uni: beforeUni.value } : firstCursor
+  const request = ++generation, key = scopeKey()
+  if (!more) pendingOffset.value = undefined
   pageController?.abort()
   headController?.abort()
   headController = undefined
   const controller = new AbortController()
   pageController = controller
+  const started = rowsById(bonds.value, identity)
   loading.value = true
   try {
-    const cached = pageFrames.get(index)
-    let r = cached || await quoteBonds(cursor.before, cursor.uni, controller.signal)
+    const page = await quoteBonds(cursor.before, cursor.uni, controller.signal)
     if (request !== generation || key !== scopeKey() || feedStopped) return false
-    if (!r.ok) { feedHint.value = r.hint || '行情读取失败，保留上次成功内容'; return false }
-    if (!r.privateCombined) {
-      const live = new Map(bonds.value.map(row => [identity(row), row]))
-      r = { ...r, data:r.data.map(row => {
-        const current = live.get(identity(row))
-        return current ? mergeRestRow(current, row) : row
-      }) }
-    }
+    if (!page.ok) { marketFailure(page.hint); return false }
+    if (more && (projectionChanged(page) || projectionReview.value)) return revalidateProjection(page)
     if (feedTimer) { clearTimeout(feedTimer); feedTimer = null }
-    pageFrames.set(index, r)
-    pageIndex.value = index
-    pageCursors[index] = cursor
-    const previousHint = feedHint.value
-    takePage(r, 'replace')
-    if (cached && previousHint.startsWith('行情已过期：')) feedHint.value = previousHint
-    if (!cached) lastMarketSuccess = Date.now()
-    if (resetScroll && scroller.value) { scroller.value.scrollTop = 0; syncViewport() }
+    if (more && page.hasMore && !above(cursor,cursorOf(page))) {
+      marketFailure('历史行情游标未推进'); return false
+    }
+    const recovering = !!projectionReview.value
+    projectionReview.value = null
+    takePage(reconcilePage(page,started,!more), more ? 'more' : 'replace')
+    if (recovering) subscribeFeed()
+    pageIndex.value = more ? pageIndex.value+1 : 0
+    lastMarketSuccess = Date.now()
+    if (!more && scroller.value) { scroller.value.scrollTop = 0; syncViewport() }
     return true
   } finally { if (request === generation) loading.value = false }
 }
 async function loadMore() {
   if (loading.value || !hasMore.value || channelNote.value) return
-  await readPage(pageIndex.value + 1, { before:nextBefore, uni:beforeUni.value })
+  await readPage(true)
 }
-async function previousPage() { if (!loading.value && pageIndex.value > 0) await readPage(pageIndex.value - 1) }
 
-/* ---------------- 虚拟滚动 ----------------
- * 只渲染视口 ±OVERSCAN 行,DOM 与总行数脱钩:几十万行时渲染的仍是 ~40 行。
- * 行是 nowrap 单行等高,所以固定行高 + 上下占位行即可,表格结构不破坏,
- * sticky 表头/左右列照常工作。 */
-const ROW_H = 42
-const OVERSCAN = 10
-const scrollTop = ref(0)
-const viewH = ref(800)
-
-const winStart = computed(() => Math.max(0, Math.floor(scrollTop.value / ROW_H) - OVERSCAN))
-const winEnd = computed(() => Math.min(rows.value.length, Math.ceil((scrollTop.value + viewH.value) / ROW_H) + OVERSCAN))
-const visRows = computed(() => rows.value.slice(winStart.value, winEnd.value))
-const padTop = computed(() => winStart.value * ROW_H)
-const padBottom = computed(() => Math.max(0, (rows.value.length - winEnd.value) * ROW_H))
-const padTopStyle = computed(() => ({ height: padTop.value + 'px' }))
-const padBotStyle = computed(() => ({ height: padBottom.value + 'px' }))
-
-function syncViewport() {
-  const el = scroller.value
-  if (!el) return
-  scrollTop.value = el.scrollTop
-  viewH.value = el.clientHeight
-}
+const { overscan: OVERSCAN, qtRowHeight, rowHeight, scrollTop, viewH, winStart, winEnd, visRows, padTop, padBottom, padTopStyle, padBotStyle, syncViewport } =
+  useQuoteViewport(scroller, () => chanTab.value === 1, () => rows.value)
 
 function onScroll() {
+  if (projectionReview.value) { syncViewport(); return }
+  if (compensatedTop !== undefined) {
+    const compensated = scroller.value?.scrollTop === compensatedTop
+    compensatedTop = undefined
+    if (compensated) { syncViewport(); return }
+  }
+  if (pendingOffset.value && scroller.value?.scrollTop !== pendingOffset.value.dom) pendingOffset.value = undefined
+  const wasBelow = scrollTop.value > 0
   syncViewport()
+  if (wasBelow && scrollTop.value === 0) { void refreshLatest(); return }
   const el = scroller.value
-  if (el && el.scrollHeight > el.clientHeight && el.scrollTop + el.clientHeight >= el.scrollHeight - ROW_H) {
+  if (el && el.scrollHeight > el.clientHeight && el.scrollTop + el.clientHeight >= el.scrollHeight - rowHeight.value) {
     void loadMore()
   }
 }
@@ -167,8 +171,7 @@ function onScroll() {
  *   网关每组 200ms 成批并服务端去重 → SharedWorker 按组累积 → 主线程每 500ms 主动 pull
  * 后台标签不 pull,消息压根不进主线程。
  *
- * 关键设计:**更新在原位闪烁,不重排**。
- * 同一只券原位更新；未见身份提示刷新最新，不向历史分页插行。 */
+ * 公共增量更新字段与闪烁，完整成员与私有报价由当前筛选的服务端投影决定。 */
 let quote: ReturnType<typeof createQuoteClient> | null = null
 let unsub: (() => void) | null = null
 const idx = new Map<string, number>()            // bondUniCode -> bonds 数组下标
@@ -245,11 +248,10 @@ function e2eStat() {
 }
 
 function onBatch(b: Map<string, QuoteDelta[]>) {
-  if (!isAggregate()) return
+  if (projectionReview.value || !isAggregate()) return
   // Public worker deltas are not an owner-scoped combined best. Refresh the
   // server projection instead of overwriting a winning private QT side.
   if (privateCombined.value || activeChip['清算']) {
-    if ([...b.values()].some(deltas => deltas.some(d => !idx.has(d.u)))) latestAvailable.value = true
     scheduleHeadSync(); return
   }
   const t0 = performance.now()
@@ -264,7 +266,7 @@ function onBatch(b: Map<string, QuoteDelta[]>) {
       const i = idx.get(d.u)
       if (i === undefined) { unseen++; continue }  // 没见过的券:不凭空造行,交给 headSync 走 REST 拿完整行
       const cur = arr[i]
-      if ((cur as any).flowId != null && d.f < (cur as any).flowId) continue // 乱序旧版本丢弃
+      if (cur.flowId != null && d.f < cur.flowId) continue // 乱序旧版本丢弃
       if (d.c) e2eLat.push(Date.now() - d.c)
       const { row, chg } = applyDelta(cur, d)
       // 券名格也闪:价/量/报价方任一变化都算(价格列常在视口右侧,光闪价格格用户看不到「有更新」)
@@ -275,8 +277,11 @@ function onBatch(b: Map<string, QuoteDelta[]>) {
       mutated = true
     }
   }
-  if (mutated) { bonds.value = arr; cacheCurrentRows() }
-  if (unseen) latestAvailable.value = true
+  if (mutated) {
+    if (!scrollTop.value && !pageIndex.value) arr.sort(compareOrder)
+    bonds.value = arr
+    reindex()
+  }
   if (unseen || mutated) scheduleHeadSync()
 
   const s = quote?.stats()
@@ -302,93 +307,241 @@ async function headSync() {
   if (headController || loading.value || feedStopped) return
   const controller = new AbortController()
   headController = controller
-  const request = generation, index = pageIndex.value, key = scopeKey()
-  const current = bonds.value.slice()
-  const valid = () => !controller.signal.aborted && request === generation && index === pageIndex.value && key === scopeKey() && !feedStopped
+  const request = generation, key = scopeKey()
+  const valid = () => !controller.signal.aborted && request === generation && key === scopeKey() && !feedStopped
   try {
-    // Only an empty first page can acquire members automatically. Existing and
-    // historical pages keep their cursor; only an explicit action returns to latest.
-    if (!current.length && index === 0 && nextBefore === 0) {
-      const response = await quoteBonds(0, 0, controller.signal)
+    // Consume at most two pages per tick. A larger burst resumes from the
+    // server's exact composite cursor next tick, even if its boundary row moves.
+    for (let i=0; i<2; i++) {
+      const scan = gap
+      const cursor = scan?.cursor ?? firstCursor
+      const started = rowsById(bonds.value, identity)
+      const page = await quoteBonds(cursor.before,cursor.uni,controller.signal)
       if (!valid()) return
-      if (response.ok) {
-        pageFrames.set(0, response)
-        takePage(response, 'replace')
-        lastMarketSuccess = Date.now()
-        latestAvailable.value = false
-      } else marketFailure(response.hint)
-      await refreshBusiness()
-      return
-    }
-    if (!current.length) { latestAvailable.value = true; await refreshBusiness(); return }
-    const selected: Selection = chanTab.value === 1
-      ? { rowIds: current.map(row => row.rowId || '').filter(Boolean), filter: filterSpec() }
-      : { windcodes: [...new Set(current.map(row => row.code))], filter: filterSpec() }
-    const response = await api.resolveBonds(selected, controller.signal)
-    if (!valid()) return
-    if (response.ok) {
-      const modeChanged = typeof response.privateCombined === 'boolean' &&
-        (privateCombined.value !== response.privateCombined ||
-          (quoteConfigRevision !== undefined && response.quoteConfigRevision !== undefined && quoteConfigRevision !== response.quoteConfigRevision))
-      if (typeof response.privateCombined === 'boolean') {
-        privateCombined.value = response.privateCombined
-        quoteConfigRevision = response.quoteConfigRevision
+      if (!page.ok) { marketFailure(page.hint); return }
+      if (projectionReview.value || (projectionChanged(page) && (scan || pageIndex.value || scrollTop.value))) {
+        await revalidateProjection(page); return
       }
-      const updated = new Map(response.data.map(row => [identity(row), row]))
-      const started = new Map(current.map(row => [identity(row), row]))
-      bonds.value = freezeRows(bonds.value.flatMap(row => {
-        const incoming = updated.get(identity(row))
-        // A completed private-only projection clears expired public fields only
-        // when no WS update replaced this row while the REST request was in flight.
-        const publicCleared = incoming?.flowId === -1 && row === started.get(identity(row))
-        if (incoming) return [modeChanged || publicCleared ? incoming : mergeRestRow(row, incoming)]
-        // A filtered-out REST result cannot remove a row changed by WS while
-        // the request was in flight. The next bounded refresh settles membership.
-        return row !== started.get(identity(row)) ? [row] : []
-      }))
-      cacheCurrentRows()
-      reindex()
-      lastMarketSuccess = Date.now()
-      feedHint.value = bonds.value.length ? '' : '当前页已无符合条件的报价，可刷新最新'
-    } else marketFailure(response.hint)
+      const incoming = reconcilePage(page,started,!scan && !pageIndex.value && !scrollTop.value)
+      if ((page.emptyReason || !page.total) && (pageIndex.value || scrollTop.value)) {
+        applyPageMetadata(page)
+        clearSel()
+        updateAnchored([])
+        total.value = page.total
+        channelNote.value = page.emptyReason || ''
+        break
+      }
+      if (!scrollTop.value && !pageIndex.value) {
+        takePage(incoming,'replace')
+        pageIndex.value = 0
+        break
+      }
+      updateAnchored(mergeHeadRows(bonds.value, incoming.data.filter(hasRealName), headFloor, livePrefix, chanTab.value === 1))
+      total.value = page.total
+      feedHint.value = ''
+      const next = cursorOf(page)
+      const newFloor = scan?.newFloor ?? next
+      if (!page.hasMore || !above(next,headFloor)) {
+        // A previously unread row may move into an already scanned segment.
+        // Revisit the range from the head until its membership covers the
+        // server count less the untouched historical suffix.
+        if (bonds.value.length + unreadHistory >= page.total) headFloor = newFloor
+        gap = undefined
+        break
+      }
+      if (scan && !above(cursor,next)) { marketFailure('头部行情游标未推进'); return }
+      gap = {cursor:next,newFloor}
+    }
+    // Revalidate only visible historical identities against the owner's filter.
+    if (scrollTop.value || pageIndex.value) {
+      const visible = visRows.value.slice(0,PAGE)
+      if (visible.length) {
+        const selected = rowSelection(visible.map(identity))
+        const started = rowsById(bonds.value, identity)
+        const response = await api.resolveBonds(selected,controller.signal)
+        if (!valid()) return
+        if (!response.ok) { marketFailure(response.hint); return }
+        if (response.privateCombined !== undefined && projectionChanged(response)) {
+          await revalidateProjection(); return
+        }
+        const wanted = new Set(visible.map(identity))
+        const updates = rowsById(response.data, identity)
+        updateAnchored(bonds.value.flatMap(row => {
+          const id = identity(row), incoming = updates.get(id)
+          if (incoming) return [reconcileRow(row,incoming,started.get(id))]
+          return !wanted.has(id) || started.get(id) !== row ? [row] : []
+        }))
+      }
+    }
+    lastMarketSuccess = Date.now()
     await refreshBusiness()
   } catch (e) { if (valid()) marketFailure(e instanceof Error ? e.message : '') }
   finally { if (headController === controller) headController = undefined }
 }
-function identity(row: BondRow) { return chanTab.value === 1 ? row.rowId || row.code : row.code }
-function cacheCurrentRows() {
-  const frame = pageFrames.get(pageIndex.value)
-  if (frame) pageFrames.set(pageIndex.value, { ...frame, privateCombined:privateCombined.value, quoteConfigRevision, data:[...bonds.value] })
+function identity(row: BondRow) { return quoteRowId(row, chanTab.value === 1) }
+function rowOrder(row: BondRow) { return quoteRowCursor(row, chanTab.value === 1) }
+function compareOrder(a: BondRow, b: BondRow) { return compareCursors(rowOrder(a), rowOrder(b)) }
+function rowSelection(ids: string[]): Selection {
+  return chanTab.value === 1 ? { rowIds: ids, filter: filterSpec() } : { windcodes: ids, filter: filterSpec() }
+}
+function reconcileRow(current:BondRow, incoming:BondRow, started?:BondRow) {
+  if (incoming.flowId === -1 && current === started) return incoming
+  return mergeRestRow(current,incoming)
+}
+function reconcilePage(page:MarketPage, started:Map<string,BondRow>, latest:boolean): MarketPage {
+  if (projectionChanged(page) || page.privateCombined) return page
+  const live = rowsById(bonds.value, identity)
+  const data = page.data.map(row => {
+    const id = identity(row), current = live.get(id)
+    return current ? reconcileRow(current,row,started.get(id)) : row
+  })
+  if (latest && isAggregate() && !page.emptyReason && page.quoteConfigRevision === quoteConfigRevision) {
+    const returned = new Set(data.map(identity))
+    for (const [id,row] of live) {
+      const prior = started.get(id)
+      if (!prior || returned.has(id) || (row.flowId ?? -1) <= (prior.flowId ?? -1)) continue
+      // REST omitted this identity. Only its newer public observation is vouched for.
+      data.push({...row, ib:'—', io:'—', ibv:'—', iov:'—', buyMgr:'—', sellMgr:'—',
+        qtFields:undefined, qtStatus:undefined, hasActiveIntent:false, intentConflicts:undefined, status:'待核对'})
+    }
+    if (data.length !== page.data.length || data.some((row,i)=>row.flowId !== page.data[i].flowId)) data.sort(compareOrder)
+    const head = data.slice(0,PAGE)
+    return {...page,data:head,total:Math.max(page.total,head.length)}
+  }
+  return {...page,data}
+}
+// Vue batches DOM patches. Several merges can therefore see the same DOM
+// offset; accumulate their logical offsets and let only the last patch commit.
+const pendingOffset = shallowRef<{ el:HTMLElement; dom:number; target:number; scope:string }>()
+function updateAnchored(next:BondRow[]) {
+  const el = scroller.value
+  const dom = el?.scrollTop ?? 0
+  const top = pendingOffset.value && pendingOffset.value.el === el && pendingOffset.value.dom === dom ? pendingOffset.value.target : dom
+  const index = Math.floor(top / rowHeight.value)
+  const before = rows.value
+  bonds.value = next
+  reindex()
+  if (!el || top <= 0 || index >= before.length) return
+  const delta = anchorShift(index, before.length, i => identity(before[i]), rows.value, identity)
+  if (!delta) return
+  pendingOffset.value = { el, dom, target: Math.max(0, top + delta * rowHeight.value), scope: scopeKey() }
+  scrollTop.value = pendingOffset.value.target
+}
+
+// Commit the native position in the same Vue flush as the virtual spacer,
+// even when no component render is required for the pending adjustment.
+watch(pendingOffset, adjustment => {
+  if (!adjustment) return
+  pendingOffset.value = undefined
+  const { el, dom, target, scope } = adjustment
+  if (feedStopped || scroller.value !== el || scopeKey() !== scope) return
+  if (el.scrollTop === dom) {
+    el.scrollTop = target
+    compensatedTop = el.scrollTop === dom ? undefined : el.scrollTop
+  }
+  syncViewport()
+}, { flush: 'post' })
+function invalidateProjection() {
+  feedEpoch++
+  unsub?.(); unsub = null
+  // A worker pull can already be in flight for this port when the revision changes.
+  if (quote) {
+    quote.dispose()
+    quote = createQuoteClient({authToken:authToken(),userScope:authUserId()})
+  }
+  businessGeneration++; businessController?.abort(); clearBusiness()
+  qtColumns.value = []; sourceNotice.value = ''; modalBond.value = null
+  if (tip.value || tipTimer !== null) closeTipNow()
+  rfqOpen.value = false; rfqBonds.value = []; rfqOpeningGeneration++; rfqOpening.value = false
+  strategyOpen.value = false
+  blinking.clear(); blinkAt.clear()
+  clearSel()
+}
+function subscribeFeed() {
+  unsub?.(); unsub = null
+  if (!quote || feedStopped || projectionReview.value) return
+  const epoch = feedEpoch, key = scopeKey()
+  unsub = quote.subscribe(activeGroups.value, batch => {
+    if (epoch === feedEpoch && key === scopeKey()) onBatch(batch)
+  })
+}
+async function revalidateProjection(metadata?:MarketPage): Promise<boolean> {
+  const request = ++generation, key = scopeKey()
+  headController?.abort(); headController = undefined
+  pageController?.abort()
+  const controller = new AbortController()
+  pageController = controller
+  const valid = () => request === generation && key === scopeKey() && !controller.signal.aborted && !feedStopped
+  const el = scroller.value
+  const review = projectionReview.value ?? {
+    ids:bonds.value.map(identity), display:rows.value.map(identity),
+    height:el?.scrollHeight ?? rows.value.length*rowHeight.value,
+  }
+  projectionReview.value = review
+  invalidateProjection()
+  bonds.value = []; reindex(); gap = undefined; pendingOffset.value = undefined
+  loading.value = true
+  feedHint.value = '正在核对当前行情权限…'
+  try {
+    const page = metadata ?? await quoteBonds(0,0,controller.signal)
+    if (!valid()) return false
+    if (!page.ok) throw new Error(page.hint || '行情配置读取失败')
+    const visible = new Map<string,BondRow>()
+    for (let i=0; i<review.ids.length && !page.emptyReason; i+=PAGE) {
+      const ids = review.ids.slice(i,i+PAGE)
+      const selection = rowSelection(ids)
+      const result = await api.resolveBonds(selection,controller.signal)
+      if (!valid()) return false
+      if (!result.ok || result.privateCombined !== page.privateCombined || result.quoteConfigRevision !== page.quoteConfigRevision)
+        throw new Error(result.hint || '行情权限尚未核对完成')
+      for (const row of result.data) if (hasRealName(row) && ids.includes(identity(row))) visible.set(identity(row),row)
+    }
+    applyPageMetadata(page)
+    const top = el?.scrollTop ?? scrollTop.value
+    const index = Math.min(review.display.length-1,Math.floor(top/rowHeight.value))
+    bonds.value = freezeRows(review.ids.flatMap(id=>visible.has(id)?[visible.get(id)!]:[]))
+    reindex()
+    const delta = anchorShift(index, review.display.length, i => review.display[i], rows.value, identity)
+    const target = delta === undefined ? 0 : Math.max(0, top + delta * rowHeight.value)
+    total.value = page.total
+    unreadHistory = Math.max(0,page.total-bonds.value.length)
+    channelNote.value = page.emptyReason || ''
+    feedHint.value = ''
+    projectionReview.value = null
+    scrollTop.value = target
+    await nextTick()
+    if (!valid()) return false
+    if (el) { el.scrollTop = target; compensatedTop = el.scrollTop; syncViewport() }
+    subscribeFeed()
+    await refreshBusiness()
+    return valid()
+  } catch (e) {
+    if (valid()) marketFailure(e instanceof Error ? e.message : '')
+    return false
+  } finally { if (valid()) loading.value = false }
 }
 function mergeRestRow(current: BondRow, incoming: BondRow): BondRow {
   if (privateCombined.value || !isAggregate() || (current.flowId ?? 0) <= (incoming.flowId ?? 0)) return incoming
   // Public flowId says nothing about the owner's projection. Always take the
   // completed REST projection, while retaining newer public market/master data.
-  return { ...current, status:incoming.status, ib:incoming.ib, io:incoming.io,
-    ibv:incoming.ibv, iov:incoming.iov, buyMgr:incoming.buyMgr, sellMgr:incoming.sellMgr,
-    hasActiveIntent:incoming.hasActiveIntent, intentConflicts:incoming.intentConflicts }
+  return { ...incoming, flowId:current.flowId, quotedAt:current.quotedAt,
+    ob:current.ob, oo:current.oo, obv:current.obv, oov:current.oov, obs:current.obs, oos:current.oos,
+    firmness:current.firmness, clearing:current.clearing, name:current.name, term:current.term,
+    bondType:current.bondType, val:current.val, valDate:current.valDate, dur:current.dur, coupon:current.coupon,
+    issuer:current.issuer, issuerRating:current.issuerRating, implied:current.implied, tags:current.tags,
+    nature:current.nature, industry:current.industry, prov:current.prov }
 }
 function marketFailure(hint?: string) {
   const last = lastMarketSuccess ? `；最近成功读取 ${new Date(lastMarketSuccess).toLocaleTimeString('zh-CN', {hour12:false})}` : ''
   feedHint.value = `行情已过期：${hint || '刷新失败，保留上次成功内容'}${last}`
 }
-async function refreshLatest() {
-  const previous = pageFrames.get(0), request = generation + 1
-  pageFrames.delete(0)
-  clearSel()
-  if (await loadFirst()) {
-    const latest = pageFrames.get(0)!
-    pageFrames.clear(); pageFrames.set(0, latest)
-    pageCursors.splice(0, pageCursors.length, {before:0,uni:0})
-    latestAvailable.value = false
-  } else if (request === generation && previous) pageFrames.set(0, previous)
-}
+async function refreshLatest() { await loadFirst() }
 let marketTimer: ReturnType<typeof setInterval> | null = null
 
 let feedTimer: ReturnType<typeof setTimeout> | null = null
 let feedStopped = false
 /** 首屏只接受正式公共行情；未配置显示服务端空态，不补示例券。 */
-async function loadFirst(): Promise<boolean> { return readPage(0, { before:0, uni:0 }) }
+async function loadFirst(): Promise<boolean> { return readPage(false) }
 function scheduleFeedRetry() {
   if (feedStopped || feedTimer) return
   feedTimer = setTimeout(async () => {
@@ -409,7 +562,7 @@ onMounted(async () => {
   if (feedStopped) return
   document.addEventListener('click', onDocClick)
   quote = createQuoteClient({authToken:authToken(),userScope:authUserId()})
-  unsub = quote.subscribe(activeGroups.value, onBatch)
+  subscribeFeed()
 })
 onUnmounted(() => { feedStopped = true; generation++; pageController?.abort(); headController?.abort(); businessController?.abort(); strategyController?.abort(); if (marketTimer) clearInterval(marketTimer); if (filterTimer) clearTimeout(filterTimer); if (blinkTimer) clearTimeout(blinkTimer); document.removeEventListener('click', onDocClick); if (feedTimer) clearTimeout(feedTimer); unsub?.(); quote?.dispose(); if (headTimer) clearTimeout(headTimer) })
 
@@ -438,7 +591,8 @@ const brokerLabel = computed(() => {
  * 类型 / 期限 / 清算翻成订阅组,REST + WS 仍走 groups。
  * 所有条件共用完整 FilterSpec，由服务端对全量报价先筛选再分页。
  * 关键字和价格区间点「筛选行情」或搜索框回车后才生效;chip 一点就生效。 */
-const activeChip = reactive<Record<string, number>>(Object.fromEntries(FILTER_GROUPS.map(g => [g.title, 0])))
+const filterDraft = reactive(defaultFilterState())
+const activeChip = filterDraft.chips
 // 未接入入口暂不展示：方案没有来源字段；QB仅提供实盘/请示盘，
 // 未提供“可部分执行/意向价”；公募/私募尚未映射到筛选标签。
 // 保留FILTER_GROUPS与原索引，接入后恢复展示，不改变API及已生效条件。
@@ -447,9 +601,9 @@ const visibleFilterGroups = FILTER_GROUPS.filter(g => g.title !== '方案').map(
   chips: g.chips.map((label, index) => ({ label, index })).filter(c =>
     !(g.title === '报价类型' && c.index > 1) && !(g.title === '标签' && c.index > 2)),
 }))
-const keyword = ref('')
+const keyword = toRef(filterDraft, 'keyword')
 const appliedKeyword = ref('')
-const priceDraft = reactive(emptyPrices())
+const priceDraft = filterDraft.prices
 const priceApplied = reactive(emptyPrices())
 
 function isAggregate() {
@@ -464,29 +618,49 @@ function quoteBonds(before: number, uni: number | string = 0, signal?: AbortSign
   const filter = filterSpec()
   return api.bonds(before, PAGE, filter.groups, filter.channel, filter.broker, uni, filter, signal)
 }
-function takePage(r: Awaited<ReturnType<typeof api.bonds>>, mode: 'replace' | 'more') {
+function applyPageMetadata(r:MarketPage) {
   qtColumns.value = r.qtColumns || []
   privateCombined.value = r.privateCombined === true
   quoteConfigRevision = r.quoteConfigRevision
   sourceNotice.value = r.sourceNotice || ''
   if (chanTab.value === 1 && r.qtStatus?.state === 'input_error') sourceNotice.value += ' 接入日志异常，当前仅显示已保存记录。'
 
-  if (r.emptyReason) {
-    bonds.value = []
-    total.value = 0
-    hasMore.value = false
-    nextBefore = 0
-    beforeUni.value = 0
+}
+function resetMarketPages() {
+  gap = undefined; headFloor = firstCursor; livePrefix.clear(); unreadHistory = 0
+  bonds.value = []
+  total.value = 0
+  hasMore.value = false
+  setHistoryCursor(firstCursor)
+  reindex()
+}
+function takePage(r:MarketPage, mode:'replace' | 'more') {
+  if (projectionChanged(r)) {
+    invalidateProjection()
+    subscribeFeed()
+  }
+  applyPageMetadata(r)
+  if (r.emptyReason && (mode === 'replace' || !r.total)) {
+    resetMarketPages()
     channelNote.value = r.emptyReason
     feedHint.value = ''
-    reindex()
     return
   }
   channelNote.value = ''
   const rows = freezeRows(r.data).filter(hasRealName)
-  bonds.value = rows
-  nextBefore = r.nextBefore
-  beforeUni.value = r.nextUni ?? 0
+  if (mode === 'more') {
+    const existing = new Set(bonds.value.map(identity))
+    const additions = rows.filter(row => !existing.has(identity(row)))
+    bonds.value = [...bonds.value,...additions]
+    unreadHistory = r.hasMore ? Math.max(0,unreadHistory-additions.length) : 0
+  } else {
+    bonds.value = rows
+    unreadHistory = r.hasMore ? Math.max(0,r.total-rows.length) : 0
+    livePrefix.clear()
+    gap = undefined
+    headFloor = cursorOf(r)
+  }
+  setHistoryCursor(cursorOf(r))
   total.value = r.total
   hasMore.value = r.hasMore
   reindex()
@@ -501,20 +675,24 @@ function scheduleReload() {
   filterTimer = setTimeout(() => { filterTimer = null; void reloadByFilter() }, 300)
 }
 watch(scopeKey, () => {
-  generation++; loading.value = false
+  generation++; feedEpoch++; projectionReview.value = null; pendingOffset.value = undefined; loading.value = false
   pageController?.abort(); headController?.abort(); businessController?.abort()
   headController = undefined
-  lastMarketSuccess = 0; latestAvailable.value = false
-  feedHint.value = '正在读取行情…'; total.value = 0; hasMore.value = false
-  nextBefore = 0; beforeUni.value = 0; privateCombined.value = false
+  lastMarketSuccess = 0; compensatedTop = undefined
+  resetMarketPages()
+  feedHint.value = '正在读取行情…'; privateCombined.value = false
   quoteConfigRevision = undefined
-  bonds.value = []; qtColumns.value = []; sourceNotice.value = ''; channelNote.value = ''; reindex()
+  qtColumns.value = []; sourceNotice.value = ''; channelNote.value = ''
   if (hasChecked.value) message.info('筛选范围已变化，已清除原选择')
-  clearSel(); pageIndex.value = 0; pageCursors.splice(0, pageCursors.length, {before:0,uni:0})
-  pageFrames.clear()
+  clearSel(); pageIndex.value = 0
   scheduleReload()
 }, { flush:'sync' })
 watch(bindingScope, () => {
+  if (quote) {
+    unsub?.(); unsub = null
+    quote.dispose()
+    quote = createQuoteClient({authToken:authToken(),userScope:authUserId()})
+  }
   businessGeneration++
   businessController?.abort()
   clearBusiness()
@@ -549,22 +727,14 @@ function clearKeyword() {
   appliedKeyword.value = ''
 }
 function resetFilters() {
-  resetFilterState({ keyword: keyword.value, chips: activeChip, prices: priceDraft })
-  keyword.value = ''
-  appliedKeyword.value = ''
-  for (const k of PRICE_KEYS) {
-    priceApplied[k].lo = ''
-    priceApplied[k].hi = ''
-  }
-  return reloadNow()
+  resetFilterState(filterDraft)
+  return applyFilters()
 }
 
 async function reloadByFilter() {
-  pageFrames.clear()
   await loadFirst()
   blinking.clear()
-  const next = quote?.subscribe(activeGroups.value, onBatch)
-  unsub?.(); unsub = next ?? null
+  subscribeFeed()
 }
 const CHAN_TABS = [
   { key: 'best', label: '全部报价' },
@@ -574,20 +744,15 @@ const CHAN_TABS = [
 ]
 const INTENT_MODES: [string, 'yield' | 'price' | 'bp'][] = [['收益率', 'yield'], ['估值±BP', 'bp']]
 
-const BASE_SUBCOLS = [
+const SUBCOLS = [
   { label: '剩余期限', g: 0 }, { label: '中债推荐估值', g: 0 },
   { label: 'bid-vol', g: 1 }, { label: 'bid 底价', g: 1 }, { label: 'ofr 底价', g: 1 }, { label: 'ofr-vol', g: 1 },
   { label: '最优 bid 方', g: 2 }, { label: 'bid-vol', g: 2 }, { label: '最优 bid', g: 2 }, { label: '最优 ofr', g: 2 }, { label: 'ofr-vol', g: 2 }, { label: '最优 ofr 方', g: 2 },
 ]
-const SUBCOLS = BASE_SUBCOLS
 const tableColumns = 14
 function subColColor(g: number) { return g === 1 ? '#B01C24' : g === 2 ? '#7A5A2E' : '#6E6258' }
 function subColBl(i: number) { return (i === 2 || i === 6) ? '1px solid rgba(176, 28, 36,.18)' : 'none' }
 
-function tagStyle(t: string): [string, string] {
-  const M: Record<string, [string, string]> = { 绿: ['rgba(46,125,79,.14)', '#1F6B3E'], 科创: ['rgba(30,95,180,.12)', '#1E5FB4'], 公募: ['rgba(198,141,88,.2)', '#7A5A2E'], 私募: ['rgba(110,98,88,.14)', '#5C5148'] }
-  return M[t] || ['rgba(110,98,88,.14)', '#5C5148']
-}
 function sideColor(s: string): [string, string] {
   if (s.startsWith('经纪商')) return ['rgba(198,141,88,.18)', '#7A5A2E']
   if (s.startsWith('做市商')) return ['rgba(30,95,180,.1)', '#1E5FB4']
@@ -601,11 +766,11 @@ function hasRealName(b: BondRow): boolean {
   const code = (b.code || '').trim()
   return !!name && !name.startsWith('未入字典') && !!code && !code.startsWith('UNI') && code !== '—'
 }
-const rows = computed(() => bonds.value.filter(hasRealName).filter(b => rowMatchesQuoteFilter({
-  ...b, status: serverStatus[b.code] || b.status,
-}, {
-  keyword: appliedKeyword.value, chips: activeChip, prices: priceApplied,
-})).map(b => {
+const rows = computed(() => {
+  const matches = prepareQuoteFilter({ keyword: appliedKeyword.value, chips: activeChip, prices: priceApplied })
+  return bonds.value.filter(b => hasRealName(b) && matches(b, serverStatus[b.code] || b.status)).map(projectRow)
+})
+function projectRow(b: BondRow) {
   const status = serverStatus[b.code] || b.status
   const val = parseFloat(String(b.val || '').split('/')[0])
   const kind = b.hasActiveIntent ? undefined : floorKind[b.code]
@@ -630,44 +795,46 @@ const rows = computed(() => bonds.value.filter(hasRealName).filter(b => rowMatch
     return hasSaved && Number.isFinite(yieldValue) ? yieldValue.toFixed(4) : raw
   }
   const ib = displayIntent(b.ib, 1), io = displayIntent(b.io, -1)
-  const obc = sideColor(b.obs), ooc = sideColor(b.oos), stc = STATUS_COLOR[status] || STATUS_COLOR['待询价']
+  const obc = sideColor(b.obs), ooc = sideColor(b.oos), stc = statusColors(status)
   return { ...b, dispIb: ib, dispIo: io, status, obsBg: obc[0], obsColor: obc[1], oosBg: ooc[0], oosColor: ooc[1], stBg: stc[0], stColor: stc[1], stGlow: stc[2] }
-}))
+}
 
-const checkedCount = computed(() => selectAll.value ? Math.max(0, total.value - except.size) : picked.size)
+/** 选中数:全选时是"当前筛选命中数 − 例外",不枚举 */
+const checkedCount = computed(() => selectAll.value ? Math.max(0, total.value - selectionOverrides.size) : selectionOverrides.size)
 const hasChecked = computed(() => checkedCount.value > 0)
-const allChecked = computed(() => selectAll.value && except.size === 0)
+const allChecked = computed(() => selectAll.value && selectionOverrides.size === 0)
 
 function toggle(code: string) {
-  if (selectAll.value) { except.has(code) ? except.delete(code) : except.add(code) }
-  else { picked.has(code) ? picked.delete(code) : picked.add(code) }
+  if (!selectionOverrides.delete(code)) selectionOverrides.add(code)
 }
 /** O(1):不遍历任何行 */
-function toggleAll() {
-  const on = !allChecked.value
-  selectAll.value = on
-  picked.clear(); except.clear()
+function toggleAll() { resetSelection(!allChecked.value) }
+function clearSel() { resetSelection(false) }
+function resetSelection(all: boolean) {
+  selectAll.value = all
+  selectionOverrides.clear()
 }
-function clearSel() { selectAll.value = false; picked.clear(); except.clear() }
 
 /** 把当前选择打包成后端认的口径。全选发谓词(O(1)),否则发枚举。 */
 function selection(): Selection {
-  return selectAll.value
-    ? { selectAll: true, groups: activeGroups.value, filter:filterSpec(), except: [...except] }
-    : chanTab.value === 1 ? { rowIds: [...picked], filter:filterSpec() } : { windcodes: [...picked] }
+  const filter = filterSpec()
+  if (selectAll.value) return {selectAll:true, groups:filter.groups, filter, except:[...selectionOverrides]}
+  if (chanTab.value === 1) return {rowIds:[...selectionOverrides], filter}
+  const windcodes = [...selectionOverrides]
+  const filtered = filter.channel !== 'best' || filter.keyword || Object.values(filter.chips).some(Boolean) ||
+    Object.values(filter.prices).some(bounds => bounds.lo !== '' || bounds.hi !== '')
+  return filtered ? {windcodes,filter} : {windcodes}
 }
-/** 选中数:全选时是"当前筛选命中数 − 例外",不枚举 */
-function selCount() { return selectAll.value ? Math.max(0, total.value - except.size) : picked.size }
 
 const exporting = ref(false)
 async function exportCurrent() {
-  if (exporting.value) return
-  const scope = scopeKey()
+  if (exporting.value || projectionReview.value) return
+  const scope = scopeKey(), epoch = feedEpoch
   const filter = filterSpec()
   exporting.value = true
   try {
     const file = await api.exportBonds(filter)
-    if (feedStopped || scope !== scopeKey()) { message.info('筛选或账号已变化，请重新发起导出'); return }
+    if (feedStopped || scope !== scopeKey() || epoch !== feedEpoch) { message.info('行情权限或筛选已变化，请重新发起导出'); return }
     const url = URL.createObjectURL(file.blob)
     const anchor = document.createElement('a')
     anchor.href = url; anchor.download = file.filename
@@ -683,7 +850,6 @@ const rfqOpen = ref(false)
 const rfqBonds = ref<BondRow[]>([])
 const rfqOpening = ref(false)
 let rfqOpeningGeneration = 0
-const completedRfqStatuses = new Set(['待询价', '已放弃', '已撤价', '未成交', '已成交'])
 function requirePersonalBinding() {
   if (imBoundAccount.value) return true
   message.info('请先在系统设置中绑定本人消息账号，再使用询价和个人策略功能；公共行情不受影响。')
@@ -701,63 +867,74 @@ async function refreshStrategy() {
   if (sr.ok) strategy.value = sr.data
   else message.error(sr.hint || '策略读取失败')
 }
+function captureLiveScope() {
+  const key = scopeKey(), request = generation, epoch = feedEpoch
+  return () => !feedStopped && key === scopeKey() && request === generation && epoch === feedEpoch
+}
 // Detail and conversational callers share this entry; it opens the existing
 // authorized strategy/recipient/confirmation flow and never sends by itself.
 async function openRfqForBonds(requested: BondRow[]) {
   if (rfqOpening.value || rfqOpen.value || !requested.length) return
   if (!requirePersonalBinding()) return
-  const key = scopeKey(), request = generation
+  const current = captureLiveScope()
   const openingRequest = ++rfqOpeningGeneration
   rfqOpening.value = true
   try {
     const codes = [...new Set(requested.map(row => row.code))]
     const response = await api.resolveBonds({ windcodes: codes }, pageController?.signal)
-    if (feedStopped || key !== scopeKey() || request !== generation) return
+    if (!current()) return
     if (!response.ok || response.data.length !== codes.length) {
       message.error(response.hint || '债券当前资料不完整，请刷新后重试'); return
     }
-    if (response.data.some(row => row.hasActiveIntent || !completedRfqStatuses.has(row.status))) {
+    if (response.data.some(row => row.hasActiveIntent || !canStartRfqFromStatus(row.status))) {
       message.info('所选债券存在未结束询价，请处理当前会话，避免重复发起。'); return
     }
     await refreshBusiness()
-    if (feedStopped || key !== scopeKey() || request !== generation) return
+    if (!current()) return
     rfqBonds.value = response.data
     rfqOpen.value = true
-  } catch (e) { if (key === scopeKey() && request === generation && !feedStopped) message.error(e instanceof Error ? e.message : '无法读取询价准备信息') }
+  } catch (e) { if (current()) message.error(e instanceof Error ? e.message : '无法读取询价准备信息') }
   finally { if (openingRequest === rfqOpeningGeneration) rfqOpening.value = false }
 }
 defineExpose({ openRfqForBonds })
 async function resolveSelected(): Promise<BondRow[] | null> {
-  const key = scopeKey(), request = generation
+  const current = captureLiveScope()
   const frozenSelection = JSON.stringify(selection())
   try {
     const r = await api.resolveBonds(selection(), pageController?.signal)
-    if (key !== scopeKey() || request !== generation || frozenSelection !== JSON.stringify(selection()) || feedStopped) return null
+    if (!current() || frozenSelection !== JSON.stringify(selection())) return null
     if (!r.ok) { message.error(r.hint || '选择范围解析失败'); return null }
     return r.data
-  } catch (e) { if (key === scopeKey() && request === generation && !feedStopped) message.error(e instanceof Error ? e.message : '选择范围解析失败'); return null }
+  } catch (e) { if (current()) message.error(e instanceof Error ? e.message : '选择范围解析失败'); return null }
 }
 async function startRfq() {
   if (!requirePersonalBinding()) return
-  const key = scopeKey(), request = generation
+  const current = captureLiveScope()
+  const chosen = JSON.stringify(selection())
   const selected = await resolveSelected()
-  if (!selected?.length || key !== scopeKey() || request !== generation || feedStopped) return
+  if (!selected?.length || !current()) return
   await refreshBusiness()
-  if (key !== scopeKey() || request !== generation || feedStopped) return
+  if (!current() || chosen !== JSON.stringify(selection())) return
   rfqBonds.value = [...new Map(selected.map(row => [row.code, row])).values()]
   rfqOpen.value = true
 }
 function refreshDetailAfterRfq(codes: string[]) {
   if (modalBond.value && codes.includes(modalBond.value.code)) modalBond.value = { ...modalBond.value }
 }
-async function onRfqSent(codes: string[]) { rfqOpen.value = false; await refreshBusiness(); refreshDetailAfterRfq(codes) }
-async function onRfqPending(codes: string[]) { await refreshBusiness(); refreshDetailAfterRfq(codes) }
-async function onRfqFailed(codes: string[]) { await refreshBusiness(); refreshDetailAfterRfq(codes) }
+async function refreshAfterRfqResult(codes: string[]) {
+  await refreshBusiness()
+  refreshDetailAfterRfq(codes)
+}
+function onRfqSent(codes: string[]) {
+  // 确认整批已发送才关闭弹窗，待回执和失败仍留在原处供核对。
+  rfqOpen.value = false
+  return refreshAfterRfqResult(codes)
+}
 async function stopRfq() {
   if (!requirePersonalBinding()) return
   const r = await api.rfqStop(selection())
   if (!r.ok) { message.error(r.hint || '停止失败'); return }
-  message.success(`停止请求已确认，共 ${r.data.count ?? selCount()} 只债券`)
+  message.success(`停止请求已确认，共 ${r.data.count ?? checkedCount.value} 只债券`)
   await refreshBusiness()
 }
 const floorMode = ref<'bp' | 'yield'>('bp')
@@ -801,7 +978,8 @@ async function refreshBusiness() {
       const invalid: string[] = []
       for (const item of floors.data.items) {
         const raw: unknown = item.value
-        const value = typeof raw === 'number' ? raw : typeof raw === 'string' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw.trim()) ? Number(raw) : NaN
+        const numeric = typeof raw === 'number' || (typeof raw === 'string' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw.trim()))
+        const value = numeric ? Number(raw) : NaN
         if (!Number.isFinite(value) || !['bp', 'yield'].includes(item.kind)) { invalid.push(item.code); continue }
         floorKind[item.code] = item.kind; floorValue[item.code] = value
       }
@@ -813,17 +991,20 @@ async function refreshBusiness() {
       message.error(e instanceof Error ? e.message : '业务状态刷新失败')
   }
 }
+let floorEditRevision = 0
+watch([floorMode, yieldText, bpAdj, selectAll, selectionOverrides], () => { floorEditRevision++ }, { deep: true, flush: 'sync' })
 async function applyBp() {
   if (!requirePersonalBinding()) return
-  const key = scopeKey(), request = generation
+  const key = scopeKey(), request = generation, edit = ++floorEditRevision
+  const kind = floorMode.value
   if (!hasChecked.value) { message.warning('先勾选要改底价的债'); return }
-  if (floorMode.value === 'yield' && !yieldText.value.trim()) { message.error('绝对收益不能为空'); return }
-  const value = floorMode.value === 'yield' ? Number(yieldText.value) : bpAdj.value
-  if (!Number.isFinite(value)) { message.error('底价要写成数字'); return }
+  if (kind === 'yield' && !yieldText.value.trim()) { message.error('绝对收益不能为空'); return }
+  const value = kind === 'yield' ? yieldText.value.trim() : bpAdj.value
+  if (!Number.isFinite(Number(value))) { message.error('底价要写成数字'); return }
   const selected = await resolveSelected()
-  if (!selected?.length || key !== scopeKey() || request !== generation || feedStopped) return
+  if (!selected?.length || edit !== floorEditRevision || key !== scopeKey() || request !== generation || feedStopped) return
   try {
-    const r = await api.setFloor([...new Set(selected.map(b => b.code))], value, floorMode.value)
+    const r = await api.setFloor([...new Set(selected.map(b => b.code))], value, kind)
     if (key !== scopeKey() || request !== generation || feedStopped) return
     if (!r.ok) { message.error(r.hint || '底价没有写上'); return }
     await refreshBusiness()
@@ -894,33 +1075,7 @@ function showTip(e: MouseEvent, b: BondRow) {
   document.addEventListener('mousemove', onTipMove)
 }
 onUnmounted(closeTipNow)
-const DASH = '—'
-const or = (v: string | null | undefined) => (v && v !== 'undefined' ? v : DASH)
 
-/** 悬浮卡九宫格,顺序与配色照设计稿 现券询价机器人.dc.html(6 列一行,9 项排 2 行)。
- *  中证估值 v1.0 已取消估值双源,格子保留、取不到显示 —,便于口径回切。 */
-function tipMetrics(b: BondRow) {
-  const d = b.valDate ? ` ${b.valDate}` : ''
-  return [
-    { k: '剩余期限', v: or(b.term), c: '#2B2320' },
-    { k: '修正久期', v: or(b.dur), c: '#2B2320' },
-    { k: '票面利率', v: or(b.coupon), c: '#B01C24' },
-    { k: `中债估值${d}`, v: or(b.val), c: '#B01C24' },
-    { k: `中证估值${d}`, v: or(b.zz), c: '#B01C24' },
-    { k: '债项评级', v: or(b.issuerRating), c: '#2B2320' },
-    { k: '隐含评级', v: b.implied ? b.implied + ' 中债' : DASH, c: '#2B2320' },
-    { k: '内部担保额度', v: or(b.gLimit), c: '#1F6B3E' },
-    { k: '非担保额度', v: or(b.ngLimit), c: '#1F6B3E' },
-  ]
-}
-function tipIssuerMeta(b: BondRow) {
-  return [
-    { k: '主体评级', v: or(b.issuerRating) },
-    { k: '行业', v: or(b.industry) },
-    { k: '省', v: or(b.prov) },
-    { k: '性质', v: or(b.nature) },
-  ]
-}
 function onJump(cpId: string, bondName: string) {
   modalBond.value = null
   router.push({ path: '/monitor', query: { cp: cpId, bond: bondName } })
@@ -980,7 +1135,7 @@ function onJump(cpId: string, bondName: string) {
         <div class="toolbar">
           <div class="tb-l">
             <button class="strat-btn" type="button" data-testid="quote-export" :disabled="exporting" @click="exportCurrent">{{ exporting ? '正在导出…' : '导出当前筛选 XLSX' }}</button>
-            <button class="strat-btn" type="button" data-testid="quote-return-latest" :disabled="loading" title="返回第一页并重新读取最新行情，清除当前选择" @click="refreshLatest">返回最新</button>
+            <button class="strat-btn" type="button" v-if="scrollTop > 0 || pageIndex > 0" data-testid="quote-return-latest" title="返回顶部并重新读取最新行情" @click="refreshLatest">返回顶部</button>
             <button class="strat-btn" @click="openStrategy">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4" /></svg>
               询价策略
@@ -1010,7 +1165,8 @@ function onJump(cpId: string, bondName: string) {
         <div v-if="feedHint" class="feed-hint">{{ feedHint }}</div>
         <div v-if="sourceNotice" class="feed-hint" data-testid="quote-source-notice">{{ sourceNotice }}</div>
         <div ref="scroller" class="table-scroll" @scroll.passive="onScroll">
-          <QtQuoteTable v-if="chanTab === 1" :rows="rows" :columns="qtColumns" :is-picked="isPicked" :all-checked="allChecked" :empty-reason="channelNote" @toggle="toggle" @toggle-all="toggleAll" @open="openModal" />
+          <div v-if="projectionReview" aria-busy="true" :style="{height:projectionReview.height+'px'}" />
+          <QtQuoteTable v-else-if="chanTab === 1" :rows="visRows" :pad-top="padTop" :pad-bottom="padBottom" :columns="qtColumns" :is-picked="isPicked" :all-checked="allChecked" :empty-reason="channelNote" @toggle="toggle" @toggle-all="toggleAll" @open="openModal" />
           <table v-else class="mkt" data-testid="quote-common-table">
             <colgroup>
               <col style="width:260px"><col style="width:104px"><col style="width:150px">
@@ -1069,12 +1225,10 @@ function onJump(cpId: string, bondName: string) {
             <template v-if="loading"><span class="spin" />正在加载…</template>
             <template v-else-if="channelNote" />
             <template v-else-if="hasMore">
-              本页 <b>{{ bonds.length }}</b> / <b>{{ total }}</b> 只<template v-if="rows.length !== bonds.length"> · 筛选后 <b>{{ rows.length }}</b> 只</template>
+              已加载 <b>{{ bonds.length }}</b> / <b>{{ total }}</b> 只<template v-if="rows.length !== bonds.length"> · 筛选后 <b>{{ rows.length }}</b> 只</template>
             </template>
-            <template v-else>本页 <b>{{ bonds.length }}</b> / {{ total }} 只<template v-if="rows.length !== bonds.length"> · 筛选后 <b>{{ rows.length }}</b> 只</template></template>
-            <button class="btn-ghost" :disabled="loading || pageIndex === 0" @click="previousPage">上一页</button>
-            <span>第 {{ pageIndex + 1 }} 页 · 每页 {{ PAGE }} 行</span>
-            <button class="btn-ghost" :disabled="loading || !hasMore" @click="loadMore">下一页</button>
+            <template v-else>已加载 <b>{{ bonds.length }}</b> / {{ total }} 只<template v-if="rows.length !== bonds.length"> · 筛选后 <b>{{ rows.length }}</b> 只</template></template>
+            <button class="btn-ghost" :disabled="loading || !hasMore" @click="loadMore">加载更多</button>
           </div>
         </div>
       </section>
@@ -1105,46 +1259,14 @@ function onJump(cpId: string, bondName: string) {
     <!-- 悬浮详情卡 -->
     <Teleport to="body">
     <div v-if="tip" ref="tipEl" class="tip-card pop-in" :style="{ left: tip.x + 'px', top: tip.y + 'px' }">
-      <div class="tip-hd">
-        <b>{{ tip.bond.name }}</b>
-        <span v-for="t in tip.bond.tags" :key="t" class="mini-tag" :style="{ background: tagStyle(t)[0], color: tagStyle(t)[1] }">{{ t }}</span>
-      </div>
-      <div class="tip-metrics">
-        <div v-for="(m, i) in tipMetrics(tip.bond)" :key="i" class="tm">
-          <div class="tm-k">{{ m.k }}</div>
-          <div class="tm-v mono" :style="{ color: m.c }">{{ m.v }}</div>
-        </div>
-      </div>
-      <div class="tip-issuer">
-        <b>{{ tip.bond.issuer || '—' }}</b>
-        <span v-for="im in tipIssuerMeta(tip.bond)" :key="im.k" class="im"><span class="im-k">{{ im.k }}</span><b>{{ im.v }}</b></span>
-      </div>
-      <div class="tip-sec">当前内部意向指令</div>
-      <div class="tip-instr">
-        <div class="ti bid">
-          <div class="ti-hd">买方向 · BID</div>
-          <div class="ti-bd">
-            <div><div class="ti-k">投资经理</div><b>{{ or(tip.bond.buyMgr) }}</b></div>
-            <div><div class="ti-k">报 bid</div><b class="mono px">{{ or(tip.bond.ib) }}</b></div>
-            <div><div class="ti-k">bid 量(万)</div><b class="mono">{{ or(tip.bond.ibv) }}</b></div>
-          </div>
-        </div>
-        <div class="ti ofr">
-          <div class="ti-hd">卖方向 · OFR</div>
-          <div class="ti-bd">
-            <div><div class="ti-k">投资经理</div><b>{{ or(tip.bond.sellMgr) }}</b></div>
-            <div><div class="ti-k">报 ofr</div><b class="mono px">{{ or(tip.bond.io) }}</b></div>
-            <div><div class="ti-k">ofr 量(万)</div><b class="mono">{{ or(tip.bond.iov) }}</b></div>
-          </div>
-        </div>
-      </div>
+      <QuoteTipContents :bond="tip.bond" />
     </div>
     </Teleport>
 
     <PipelineStats :stat="stat" />
     <BondModal :bond="modalBond" :rfq-busy="rfqOpening" @close="modalBond = null" @jump="onJump" @configure-rfq="openRfqForBonds([$event])" />
     <StrategyModal :open="strategyOpen" :value="strategy" @close="strategyOpen = false" @saved="s => strategy = s" />
-    <RfqAssignModal :saved-floors="savedFloors" :strategy="strategy.templateId ? strategy : undefined" :floors="floorLabels" :open="rfqOpen" :bonds="rfqBonds" :picked-count="rfqBonds.length" @close="rfqOpen = false" @sent="onRfqSent" @pending="onRfqPending" @failed="onRfqFailed" />
+    <RfqAssignModal :saved-floors="savedFloors" :strategy="strategy.templateId ? strategy : undefined" :floors="floorLabels" :open="rfqOpen" :bonds="rfqBonds" :picked-count="rfqBonds.length" @close="rfqOpen = false" @sent="onRfqSent" @pending="refreshAfterRfqResult" @failed="refreshAfterRfqResult" />
   </div>
 </template>
 
@@ -1241,8 +1363,7 @@ function onJump(cpId: string, bondName: string) {
 .b { font-weight: 700; font-size: 13px; }
 .red { color: #B01C24; }
 .green { color: #1F6B3E; }
-.intent-bl { border-left: 1px solid rgba(176, 28, 36,.12); }
-.ext-bl { border-left: 1px solid rgba(176, 28, 36,.12); }
+.intent-bl, .ext-bl { border-left: 1px solid rgba(176, 28, 36,.12); }
 .side-pill { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; padding: 2px 8px; border-radius: 6px; font-size: 11.5px; font-weight: 600; }
 .status { padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
 
@@ -1305,30 +1426,5 @@ function onJump(cpId: string, bondName: string) {
 
 /* 悬浮卡 —— 逐值对照设计稿 现券询价机器人.dc.html 的 hasTip 块,勿随手改数值 */
 .tip-card { position: fixed; z-index: 150; width: 640px; pointer-events: none; border-radius: 16px; padding: 16px 18px; background: rgba(255,255,255,.9); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); border: 1px solid rgba(176, 28, 36,.22); box-shadow: 0 18px 50px rgba(43,35,32,.18), 0 0 28px rgba(176, 28, 36,.18); }
-.tip-hd { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.tip-hd b { font-size: 15px; color: #B01C24; }
-.tip-hd .mono { font-size: 12px; color: #8A7F76; }
-.tip-card .mini-tag { padding: 1px 7px; border-radius: 5px; font-size: 10.5px; font-weight: 700; }
-.tip-metrics { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px 14px; margin-top: 12px; }
-.tm-k { font-size: 11px; color: #8A7F76; white-space: nowrap; }
-.tm-v { font-size: 13.5px; font-weight: 700; margin-top: 3px; white-space: nowrap; }
-.tip-issuer { display: flex; align-items: center; gap: 14px; margin-top: 12px; padding-top: 10px; border-top: 1px dashed rgba(176, 28, 36,.18); font-size: 12px; color: #6E6258; flex-wrap: wrap; }
-.tip-issuer > b { color: #2B2320; font-size: 13px; }
-.tip-issuer .im-k { color: #A89C90; margin-right: 4px; }
-.tip-issuer .im b { color: #2B2320; }
-.tip-sec { margin-top: 12px; font-size: 11.5px; font-weight: 600; letter-spacing: 1px; color: #8A7F76; }
-.tip-instr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 6px; }
-.ti { border-radius: 10px; overflow: hidden; }
-.ti.bid { border: 1px solid rgba(176, 28, 36,.2); }
-.ti.ofr { border: 1px solid rgba(46,125,79,.3); }
-.ti-hd { color: #fff; text-align: center; font-weight: 700; padding: 5px; font-size: 12.5px; letter-spacing: 2px; }
-.ti.bid .ti-hd { background: linear-gradient(135deg, #C2333B, #8E1620); }
-.ti.ofr .ti-hd { background: linear-gradient(135deg, #2E8B57, #1F6B3E); }
-.ti-bd { display: grid; grid-template-columns: 1fr 1fr 1fr; text-align: center; padding: 8px 6px; font-size: 12px; }
-.ti.bid .ti-bd { background: rgba(176, 28, 36,.04); }
-.ti.ofr .ti-bd { background: rgba(46,125,79,.05); }
-.ti-k { color: #A89C90; font-size: 10.5px; }
-.ti.bid .px { color: #B01C24; }
-.ti.ofr .px { color: #1F6B3E; }
 
 </style>

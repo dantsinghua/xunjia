@@ -27,7 +27,7 @@ test('策略服务端模板显式转换并提交DTO', async () => {
 test('债券详情缺成交/曲线时不造值', async () => {
   const bond=buildBonds()[0]
   globalThis.fetch=async(url)=> response(String(url).includes('/api/bond/')?{ok:true,data:{bond,quotes:[]}}:{ok:true,data:[]})
-  const r=await api.bond(bond.code,bond)
+  const r=await api.bond(bond.code)
   assert.deepEqual(r.data.trades,[])
   assert.equal(r.data.hist.avg,'')
   assert.equal(r.data.intra.bid,'')
@@ -76,7 +76,43 @@ test('问答图表缺失值不能渲染为零',async()=>{
 test('监控导出可选peer明确传递，不携带任意owner',async()=>{
  let url=''
  globalThis.fetch=async(u)=>{url=String(u);return new Response('xlsx',{headers:{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}})}
- await api.exportMonitor('2026-10-01','2026-10-13','peer/a')
+ await api.exportMonitor('2026-10-01','2026-10-13',{scope:'single',peer:'peer/a'})
  const query=new URL(url,'https://local.test').searchParams
  assert.equal(query.get('peer'),'peer/a');assert.equal(query.has('owner'),false)
+})
+
+test('债券详情五个历史窗口各用同一时间轴投影真实成交与估值，空量不补零',async()=>{
+ const asOf=Date.parse('2026-11-27T12:00:00+08:00')/1000
+ const points=[1,9,20,60,120,200].map((days,i)=>({t:asOf-days*86400,y:2+i}))
+ globalThis.fetch=async()=>new Response(JSON.stringify({ok:true,data:{
+  bond:{name:'测试债',code:'TEST.IB'},hist:{as_of:asOf,avg_trade:points,cnbd_val:[{t:asOf,y:1.8}]},
+  intra:{bid:[{t:asOf,y:null}],ofr:[{t:asOf,y:2}],val:[]},
+  trades_total_today:78,trades:Array.from({length:64},()=>({yield:2,vol_wan:null}))
+ }}))
+ const {data}=await api.bond('TEST.IB')
+ assert.equal(data.tradesTotalToday,78)
+ assert.equal(data.trades.length,50)
+ assert.equal(data.trades[0].v,'—')
+ for (const [i,r] of ['7D','14D','1M','3M','6M'].entries()){
+  const curve=data.histByRange[r]
+  assert.equal(curve.avg.split(' ').length,i+1)
+  assert.equal(curve.max,Number(2+i).toFixed(4))
+  assert.equal(curve.min,'1.8000')
+  assert.equal(curve.zz,'550.00,140.00')
+  assert.equal(curve.zzSingleLabel,'2026-11-27 · 1.8000%')
+  if(r==='7D')assert.equal(curve.avgSingleLabel,'2026-11-26 · 2.0000%')
+ }
+ assert.equal(new Set(Object.values(data.histByRange).map(c=>c.d0)).size,5)
+ assert.equal(data.intra.bid,'')
+ assert.ok(data.intra.ofr)
+})
+
+test('详情今日零笔与未知总数可区分，仅有报价时历史成交保持空',async()=>{
+ for(const total of [0,null]){
+  globalThis.fetch=async()=>new Response(JSON.stringify({ok:true,data:{bond:{name:'测试债',code:'TEST.IB'},
+   trades:[],trades_total_today:total,intra:{bid:[{t:1000,y:2}]},hist:{as_of:1000,avg_trade:[],cnbd_val:[]}}}))
+  const {data}=await api.bond('TEST.IB')
+  assert.equal(data.tradesTotalToday,total)
+  assert.equal(data.histByRange['7D'].avg,'')
+ }
 })

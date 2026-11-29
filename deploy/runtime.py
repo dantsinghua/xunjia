@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from common import DeployError, effective_env, load_json, read_env, validate_config
-def main():
+def prepare_launch():
     app=Path(__file__).resolve().parents[1]
     meta=load_json(app/'.deployment.json') if (app/'.deployment.json').is_file() else {}
     prefix=Path(meta.get('prefix') or os.getenv('XUNJIA_PREFIX','/home/xunjia'))
@@ -14,10 +14,10 @@ def main():
     if meta and cfg.resolve()!=(prefix/'config/xunjia.env').resolve():
         raise DeployError('CONFIG_PATH_CONFLICT', 'managed releases must use shared configuration')
     values=effective_env(read_env(cfg),prefix,app)
-    missing=validate_config(values)
+    missing=validate_config(values,config_dir=cfg.parent)
     if 'XUNJIA_DATABASE_URL' in missing:
         raise DeployError('CONFIG_DATABASE_PASSWORD_MISSING')
-    if values.get('XUNJIA_RUN_BACKGROUND')=='1':validate_config(values,ready=True)
+    if values.get('XUNJIA_RUN_BACKGROUND')=='1':validate_config(values,ready=True,config_dir=cfg.parent)
     static=Path(values['XUNJIA_WEB_DIST'])
     if not (static/'index.html').is_file() or not (static/'assets').is_dir():
         raise DeployError('STATIC_ASSETS_MISSING')
@@ -31,6 +31,10 @@ def main():
     env.update(PYTHONPATH=str(app),PYTHONNOUSERSITE='1',PYTHONDONTWRITEBYTECODE='1')
     args=[str(python),'-m','uvicorn','server.app:create_app','--factory','--workers','1','--timeout-graceful-shutdown','20',
           '--host',values['XUNJIA_HOST'],'--port',values['XUNJIA_PORT']]
+    return app,python,args,env
+
+def main():
+    app,python,args,env=prepare_launch()
     os.chdir(app)
     os.execve(str(python),args,env)
 if __name__=='__main__':

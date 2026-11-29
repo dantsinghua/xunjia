@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import ModalShell from './ModalShell.vue'
+import ModalClose from './ModalClose.vue'
 import { newRequestId } from '../lib/requestId'
 /** 开始询价：左侧填每只债，右侧勾当前号的好友和组织架构。确认后才发。 */
 import { computed, nextTick, onScopeDispose, ref, watch } from 'vue'
@@ -7,27 +9,23 @@ import { api, type RfqPolicy, type RfqPreview, type RfqSubmission, type Counterp
 import type { BondRow, Strategy } from '../lib/types'
 import { useBodyScrollLock } from '../lib/useModal'
 import {
-  imContacts, imCurrent, imBoundAccount, imIdentityText, imOrg, imOrgStatus, orgEmptyLabel, orgReadNotice, orgTree, refreshImContacts, visibleOrgBranch,
-  type VisibleOrgNode,
+  imContacts, imCurrent, imBoundAccount, imIdentityText, imOrg, imOrgStatus, orgEmptyLabel, orgReadNotice, orgTree, refreshImContacts,
+  type OrgTreeNode, type VisibleOrgNode,
 } from '../lib/imLink'
-import { renderQuote, yieldAfterBp, type RfqFields } from '../lib/rfqAssign'
+import { quoteBroker, quoteFields, quoteFieldText, renderQuote, yieldAfterBp, RFQ_MERGED_LIMIT, type RfqFields } from '../lib/rfqAssign'
 import { isSubmitRejected } from '../lib/http'
 
 const props = defineProps<{ open: boolean; bonds: BondRow[]; pickedCount?: number; floors?: Record<string, string>; savedFloors?: Record<string, {kind:'bp'|'yield';value:number}>; strategy?: Strategy }>()
-const emit = defineEmits<{ (e: 'close'): void; (e: 'sent', codes: string[]): void; (e: 'pending', codes: string[]): void; (e: 'failed', codes: string[]): void }>()
+type SubmissionEvent = 'sent' | 'pending' | 'failed'
+const emit = defineEmits<{ (e: 'close'): void; (e: SubmissionEvent, codes: string[]): void }>()
 const { message } = App.useApp()
 useBodyScrollLock(() => props.open)
 
-interface Draft {
-  code: string
+interface Draft extends Pick<RfqPolicy, 'code' | 'volume_wan' | 'opening_yield_pct' | 'limit_yield_pct' | 'step_bp'> {
   uins: string[]
   fields: RfqFields
   text: string
   our_side: '' | 'BUY' | 'SELL'
-  volume_wan: string
-  opening_yield_pct: string
-  limit_yield_pct: string
-  step_bp: string
   pricing_basis: 'absolute' | 'bp'
   valuation_date: string
 }
@@ -36,32 +34,39 @@ const drafts = ref<Draft[]>([])
 const reading = ref(false)
 const active = ref(0)
 const query = ref('')
-const openIds = ref<string[]>([])
+const openIds = ref(new Set<string>())
 const sending = ref(false)
+let sendingGeneration = 0
 const previewBusy = ref(false)
 const preview = ref<RfqPreview | null>(null)
 const submission = ref<RfqSubmission | null>(null)
 const confirmationStarted = ref(false)
 let receiptTimer:ReturnType<typeof setInterval>|null=null
-let receiptBusy=false
+let pollingBatch: RfqSubmission | null = null
 function stopReceiptPolling(){if(receiptTimer)clearInterval(receiptTimer);receiptTimer=null}
 watch(()=>[props.open,submission.value?.batch_id],()=>{
   stopReceiptPolling()
   if(props.open&&submission.value)receiptTimer=setInterval(()=>void pollSubmission(),1500)
 })
-onScopeDispose(stopReceiptPolling)
+onScopeDispose(() => { stopReceiptPolling(); invalidatePreview() })
 const editingLocked = computed(() => sending.value || confirmationStarted.value)
 const formError = ref('')
 const previewNotice = ref('')
 let generation = 0
 let previewAttempt: { fingerprint: string; id: string } | null = null
 let confirmRequestId = ''
-let directAttempt: { account: string; id: string; items: (RfqPolicy & {peer_ids:string[]})[] } | null = null
+interface DirectAttempt { account: string; id: string; items: (RfqPolicy & {peer_ids:string[]})[] }
+let directAttempt: DirectAttempt | null = null
 function accountKey() { const b = imBoundAccount.value; return JSON.stringify([b?.workbench_id || '', b?.account_uid || '', b?.version ?? 0, b?.context_id || '']) }
 function invalidatePreview() {
   generation++
+  previewBusy.value = false
   if (preview.value) previewNotice.value = '参数、收件人或账号已变化，请重新生成预览并核对。'
   preview.value = null; submission.value = null; confirmationStarted.value = false; confirmRequestId = ''; previewAttempt = null; directAttempt = null
+}
+function resetSession() {
+  invalidatePreview()
+  sending.value = false
 }
 function releaseRejectedSubmission(error: unknown): boolean {
   if (!isSubmitRejected(error)) return false
@@ -74,47 +79,16 @@ function releaseRejectedSubmission(error: unknown): boolean {
 watch(drafts, () => { invalidatePreview(); formError.value = '' }, {deep:true,flush:'sync'})
 watch(()=>props.strategy?.strict,invalidatePreview,{flush:'sync'})
 watch(accountKey, () => {
-  invalidatePreview()
+  resetSession()
   drafts.value.forEach(d => { d.uins = [] })
   previewNotice.value = '当前账号已变化，请重新选择收件人并生成预览。'
 }, {flush:'sync'})
 
 
-function clean(value: string | undefined): string {
-  const text = (value || '').trim()
-  if (!text || text === '—' || text === '–' || text === '-' || text === '--') return ''
-  return text
-}
-
-function brokerOf(raw: string | undefined): string {
-  return clean(raw).replace(/^经纪商/, '').trim()
-}
-
+// Keep the original component method names linked to the production quote projection.
+const clean = quoteFieldText, brokerOf = quoteBroker
 function seed(bond: BondRow): Draft {
-  const ofr = clean(bond.oo)
-  const bid = clean(bond.ob)
-  const side = ofr ? 'ofr' : (bid ? 'bid' : '')
-  const place = bond.tags?.includes('私募') ? '私募' : (bond.tags?.includes('公募') ? '公募' : '')
-  const val = clean(bond.val).split('/')[0]?.trim() || ''
-  const fields: RfqFields = {
-      price: side === 'bid' ? bid : ofr,
-      side,
-      tenor: clean(bond.term),
-      name: clean(bond.name),
-      placement: place,
-      bid,
-      ofr,
-      bid_vol: clean(bond.obv),
-      ofr_vol: clean(bond.oov),
-      coupon: clean(bond.coupon),
-      issuer_rating: clean(bond.issuerRating),
-      bond_rating: '',
-      cnbd: val,
-      balance: '',
-      maturity: '',
-      broker: brokerOf(side === 'bid' ? bond.obs : bond.oos),
-      quoted_at: bond.quotedAt ? new Date(bond.quotedAt).toLocaleString() : '',
-  }
+  const fields = quoteFields(bond)
   const code = clean(bond.code)
   const floor = props.savedFloors?.[code]
   return { code, uins: [], fields, text: renderQuote(code, fields), our_side:'', volume_wan:'', opening_yield_pct:'',
@@ -124,15 +98,13 @@ function seed(bond: BondRow): Draft {
 }
 
 watch(() => props.open, (on) => {
-  invalidatePreview()
+  resetSession()
   formError.value = ''; previewNotice.value = ''
   if (!on) return
   active.value = 0
   query.value = ''
-  openIds.value = []
-  sending.value = false
+  openIds.value.clear()
   drafts.value = props.bonds.map(seed)
-  if (bookEmpty.value) readBook()
 })
 
 const activeDraft = computed(() => drafts.value[active.value] || null)
@@ -163,6 +135,9 @@ function valuationReady(d: Draft): boolean {
   // Public display values are arithmetic references, never trusted authorization evidence.
   return numeric(d.fields.cnbd)
 }
+function referenceYield(d: Draft, bp: number): string {
+  return yieldAfterBp(d.fields.cnbd.trim(), String((d.our_side === 'BUY' ? 1 : -1) * bp))
+}
 function fillSavedBpBoundary(d: Draft) {
   if (editingLocked.value || !d.our_side || d.pricing_basis !== 'bp') return
   const floor = props.savedFloors?.[d.code]
@@ -173,7 +148,7 @@ function fillSavedBpBoundary(d: Draft) {
   }
   if (!valuationReady(d)) return
   try {
-    d.limit_yield_pct = yieldAfterBp(d.fields.cnbd.trim(), String((d.our_side === 'BUY' ? 1 : -1) * floor.value))
+    d.limit_yield_pct = referenceYield(d, floor.value)
     previewNotice.value = '已按明确方向返显保存BP的边界参考；未改变授权口径，服务端将按当前中债估值重算。'
   } catch { previewNotice.value = '保存BP无法按页面参考估值换算，请填写本批边界并交由服务端按当前中债估值重算。' }
 }
@@ -192,17 +167,21 @@ function draftIssues(d: Draft): DraftIssue[] {
   }
   return issues
 }
-const blockedDrafts = computed(() => drafts.value.map((draft,index) => ({index,code:draft.code,label:draft.fields.name || draft.code,issues:draftIssues(draft)})).filter(row => row.issues.length))
-const globalReasons = computed(() => {
-  const reasons: string[] = []
-  if (!imBoundAccount.value?.account_uid) reasons.push('本人尚未绑定企点账号，不能预览授权')
-  if (!drafts.value.length) reasons.push('没有可询价的债券')
-  if (outgoingCount.value > 50) reasons.push('同一企点账号最多同时与50个不同对手询价，请减少收件人；同一对手多券只计一人。')
-  return reasons
-})
-function validationError(): string {
+const draftChecks = computed(() => drafts.value.map((draft, index) => ({
+  index, code: draft.code, label: draft.fields.name || draft.code, issues: draftIssues(draft),
+})))
+const blockedDrafts = computed(() => draftChecks.value.filter(row => row.issues.length))
+// 未绑定的提示单独显示；提交入口仍分别使用预览和直接提交的原提示。
+const selectionError = computed(() => {
   if (outgoingCount.value > 50) return '同一企点账号最多同时与50个不同对手询价，请减少收件人；同一对手多券只计一人。'
-  if (!drafts.value.length) return '没有可询价的债券'
+  return drafts.value.length ? '' : '没有可询价的债券'
+})
+const globalReasons = computed(() => [
+  imBoundAccount.value?.account_uid ? '' : '本人尚未绑定企点账号，不能预览授权',
+  selectionError.value,
+].filter(Boolean))
+function validationError(): string {
+  if (selectionError.value) return selectionError.value
   const first = blockedDrafts.value[0]
   return first ? `${first.label}：${first.issues[0]!.reason}` : ''
 }
@@ -233,15 +212,14 @@ function prefillFromSaved(d: Draft) {
   const floor = props.savedFloors?.[d.code]
   const hasValuation = valuationReady(d)
   const strategy = props.strategy?.configured ? props.strategy : null
-  const sign = d.our_side === 'BUY' ? 1 : -1
   try {
     // The explicit click fills blanks only, and never changes the chosen pricing basis.
     if (!d.limit_yield_pct.trim() && floor && Number.isFinite(floor.value)) {
       if (floor.kind === 'yield') d.limit_yield_pct = String(floor.value)
-      else if (hasValuation) d.limit_yield_pct = yieldAfterBp(d.fields.cnbd.trim(),String(sign*floor.value))
+      else if (hasValuation) d.limit_yield_pct = referenceYield(d, floor.value)
     }
     if (!d.opening_yield_pct.trim() && strategy && hasValuation && Number.isFinite(strategy.startDev)) {
-      d.opening_yield_pct = yieldAfterBp(d.fields.cnbd.trim(),String(sign*strategy.startDev))
+      d.opening_yield_pct = referenceYield(d, strategy.startDev)
     }
     if (!d.step_bp.trim() && strategy && Number.isFinite(strategy.step)) d.step_bp = String(strategy.step)
     previewNotice.value = d.pricing_basis === 'bp'
@@ -262,45 +240,32 @@ const friends = computed(() => {
 })
 const bookEmpty = computed(() => imContacts.value.length === 0 && imOrg.value.departments.length === 0 && imOrg.value.members.length === 0)
 
-interface FlatRow {
-  kind: 'dept' | 'person'
-  id: string
-  depth: number
-  name: string
-  uin?: string
-  opened?: boolean
-  childCount?: number
-  memberCount?: number
-}
+type FlatRow =
+  | (Pick<VisibleOrgNode, 'id' | 'name' | 'opened' | 'childCount' | 'memberCount'> & { kind: 'dept'; depth: number })
+  | { kind: 'person'; id: string; depth: number; name: string; uin: string }
 
-function walk(nodes: VisibleOrgNode[], depth: number): FlatRow[] {
+function walk(nodes: (OrgTreeNode | VisibleOrgNode)[], depth: number): FlatRow[] {
   const rows: FlatRow[] = []
-  for (const node of nodes) {
-    rows.push({
-      kind: 'dept',
-      id: node.id,
-      depth,
-      name: node.name,
-      opened: node.opened,
-      childCount: node.childCount,
-      memberCount: node.memberCount,
-    })
-    if (!node.opened) continue
-    for (const member of node.members) {
-      rows.push({
-        kind: 'person',
-        id: node.id + ':' + member.uin + ':' + member.order,
-        depth: depth + 1,
-        name: member.name,
-        uin: member.uin,
-      })
+  // 只遍历展开的部门，直接构建显示行；同人在不同部门各占一行。
+  function append(branch: typeof nodes, level: number) {
+    for (const node of branch) {
+      const { id, name, children, members } = node
+      const { opened, childCount, memberCount } = 'opened' in node ? node :
+        { opened: openIds.value.has(id), childCount: children.length, memberCount: members.length }
+      rows.push({ kind: 'dept', id, depth: level, name, opened, childCount, memberCount })
+      if (!opened) continue
+      for (const member of members) {
+        rows.push({ kind: 'person', id: id + ':' + member.uin + ':' + member.order,
+          depth: level + 1, name: member.name, uin: member.uin })
+      }
+      append(children, level + 1)
     }
-    rows.push(...walk(node.children, depth + 1))
   }
+  append(nodes, depth)
   return rows
 }
 
-const orgRows = computed(() => walk(visibleOrgBranch(orgTree.value, openIds.value), 0))
+const orgRows = computed(() => walk(orgTree.value, 0))
 const orgHits = computed(() => {
   const n = needle.value
   if (!n) return []
@@ -328,21 +293,72 @@ function checked(uin: string): boolean {
   return !!activeDraft.value?.uins.includes(uin)
 }
 
-async function readBook() {
-  if (reading.value) return
+// The collector republishes organization snapshots daily, independently of friend updates.
+function hasCurrentOrg() {
+  const { org_state: state, org_updated_at: stamp } = imOrgStatus.value
+  if (state === 'error' || state === 'unreported') return false
+  if (state !== 'empty' && state !== 'ready' && !imOrg.value.departments.length && !imOrg.value.members.length) return false
+  return stamp == null || Date.now() / 1000 - stamp < 86400
+}
+const retryBook = ref(false)
+let bookRun: AbortController | undefined
+let bookTimer: ReturnType<typeof setTimeout> | undefined
+
+function stopBook() {
+  clearTimeout(bookTimer)
+  bookRun?.abort()
+  bookRun = undefined
+  reading.value = false
+}
+
+async function readBook(manual = true) {
+  if (reading.value || !props.open || !imBoundAccount.value?.account_uid) return
+  const run = new AbortController()
+  bookRun = run
   reading.value = true
+  retryBook.value = false
+  const deadline = setTimeout(() => run.abort(), 45000)
+  run.signal.addEventListener('abort', () => clearTimeout(deadline), {once:true})
   try {
-    const got = await refreshImContacts()
-    if (got.org_state === 'error') message.warning(orgReadNotice(imOrg.value, got))
-    else if (!got.org.departments.length && !got.org.members.length && !got.contacts.length) {
-      message.warning(orgEmptyLabel(got.org, got) || '当前账号暂无可读联系人')
+    await refreshImContacts(false, run.signal)
+    if (run.signal.aborted) return
+    if (hasCurrentOrg() || (!manual && imOrgStatus.value.org_state === 'error')) return
+    await refreshImContacts(true, run.signal)
+    for (let attempt = 0; attempt < 15 && !hasCurrentOrg() && !run.signal.aborted; attempt++) {
+      await new Promise<void>(resolve => {
+        run.signal.addEventListener('abort', resolveWait, {once:true})
+        function resolveWait() {
+          run.signal.removeEventListener('abort', resolveWait)
+          resolve()
+        }
+        bookTimer = setTimeout(resolveWait, 2000)
+      })
+      if (run.signal.aborted) return
+      await refreshImContacts(false, run.signal)
     }
   } catch (err) {
-    message.error(err instanceof Error ? err.message : '读通讯录失败')
+    if (bookRun === run && !run.signal.aborted) {
+      retryBook.value = true
+      message.warning(err instanceof Error ? err.message : '读通讯录失败')
+    }
   } finally {
-    reading.value = false
+    clearTimeout(deadline)
+    if (bookRun === run) {
+      retryBook.value ||= !hasCurrentOrg() || run.signal.aborted
+      reading.value = false
+    }
   }
 }
+
+watch([() => props.open, accountKey], async (_, __, onCleanup) => {
+  let current = true
+  onCleanup(() => { current = false })
+  stopBook()
+  retryBook.value = false
+  await nextTick()
+  if (current && props.open) void readBook(false)
+}, { immediate:true, flush:'sync' })
+onScopeDispose(stopBook)
 
 function assignSamePerson() {
   if (editingLocked.value) return
@@ -364,10 +380,15 @@ function togglePerson(uin: string) {
   else draft.uins.push(uin)
 }
 
+function recipientControl(uin: string) {
+  return {
+    type: 'button' as const, class: ['person', { on: checked(uin) }],
+    'data-uin': uin, disabled: editingLocked.value, onClick: () => togglePerson(uin),
+  }
+}
+
 function toggleDept(id: string) {
-  openIds.value = openIds.value.includes(id)
-    ? openIds.value.filter(item => item !== id)
-    : [...openIds.value, id]
+  if (!openIds.value.delete(id)) openIds.value.add(id)
 }
 
 async function requestPreview() {
@@ -390,14 +411,32 @@ async function requestPreview() {
     if (!data?.batch_id || !Number.isInteger(data.version) || !['DRAFT','PREVIEW'].includes(data.status.toUpperCase()) || !Array.isArray(data.commands_preview) || !data.commands_preview.length) {
       formError.value = '服务端未返回可确认的草稿预览'; return
     }
-    if (data.commands_preview.some(c => !c.peer_id || !c.text || [...c.text].length > 1500)) {
+    if (data.commands_preview.some(c => !c.peer_id || !c.text || [...c.text].length > RFQ_MERGED_LIMIT)) {
       formError.value = '服务端逐收件人首句为空或超过1500字，不能确认'; return
     }
     preview.value = data
     confirmRequestId = newRequestId()
   } catch (e) {
     if (request === generation) formError.value = e instanceof Error ? e.message : '预览请求失败'
-  } finally { previewBusy.value = false }
+  } finally { if (request === generation) previewBusy.value = false }
+}
+const stopStates = ['failed', 'cancelled', 'expired']
+const terminalStates = ['sent', ...stopStates]
+const receiptStates = ['queued', 'pending', 'unknown', ...terminalStates]
+const failureStates = { direct: stopStates, confirm: ['failed', 'cancelled'], receipt: terminalStates }
+function bondCodes(items: {code: string}[]) { return [...new Set(items.map(item => item.code))] }
+
+function showSubmission(batch: RfqSubmission, codes: string[], source: 'direct' | 'confirm' | 'receipt') {
+  // 首次确认的 expired 仍显示待回执；轮询结束时，部分成功的整批也须提示核对失败项。
+  if (source !== 'receipt') submission.value = batch
+  let event: SubmissionEvent = 'pending'
+  if (batch.commands.every(c => c.status === 'sent')) event = 'sent'
+  else if (batch.commands.every(c => failureStates[source].includes(c.status))) event = 'failed'
+  if (source === 'receipt') {
+    if (event === 'pending') return
+    stopReceiptPolling()
+  } else if (event === 'sent') message.success('服务端确认本批已发送')
+  emit(event, codes)
 }
 async function sendDirect() {
   if (sending.value || previewBusy.value || preview.value) return
@@ -415,80 +454,69 @@ async function sendDirect() {
     return
   }
   if (directAttempt.account !== account) { formError.value = '当前账号已变化，请重新核对收件人'; return }
-  const attempt = directAttempt
-  const codes = [...new Set(attempt.items.map(item => item.code))]
-  confirmationStarted.value = true
-  sending.value = true; formError.value = ''; previewNotice.value = ''
-  try {
-    const response = await api.imRfqSendDirect(attempt.items, attempt.id)
-    if (request !== generation || !props.open || account !== accountKey()) return
-    if (!response.ok) {
-      if (!releaseRejectedSubmission(response)) formError.value = `${response.hint || '发送请求未被接受'}；提交结果未确认，请沿用本次请求重试`
-      return
-    }
-    const data = response.data
-    if (!data?.batch_id || !Array.isArray(data.commands) || !data.commands.length
-        || data.commands.some(command => !command.command_id || !command.peer_id)) {
-      formError.value = '尚未取得本次提交结果，请沿用本次请求重试核对'; return
-    }
-    submission.value = data
-    if (data.commands.every(command => command.status === 'sent')) {
-      message.success('服务端确认本批已发送'); emit('sent', codes)
-    } else if (data.commands.every(command => ['failed','cancelled','expired'].includes(command.status))) emit('failed', codes)
-    else emit('pending', codes)
-  } catch (error) {
-    if (request === generation && props.open && account === accountKey() && !releaseRejectedSubmission(error))
-      formError.value = `${error instanceof Error ? error.message : '发送请求失败'}；提交结果未确认，请沿用本次请求重试，不会重复创建指令`
-  } finally { sending.value = false }
+  return submitAttempt(directAttempt, bondCodes(directAttempt.items), request)
 }
 async function confirm() {
   if (sending.value || !preview.value || !confirmRequestId) return
-  const batch = preview.value
-  const request = generation
-  const requestId = confirmRequestId
-  const codes = [...new Set(drafts.value.map(d => d.code))]
+  const attempt = { batch: preview.value, id: confirmRequestId }
+  return submitAttempt(attempt, bondCodes(drafts.value), generation)
+}
+
+type SubmissionAttempt = DirectAttempt | { batch: RfqPreview; id: string }
+async function submitAttempt(attempt: SubmissionAttempt, codes: string[], request: number) {
+  const direct = 'items' in attempt
+  const current = () => request === generation && props.open && (!direct || attempt.account === accountKey())
+  const retry = direct ? '；提交结果未确认，请沿用本次请求重试' : '；提交结果未确认，请沿用本次确认重试'
   confirmationStarted.value = true
+  // 草稿失效时继续等这次提交结束；切换账号或重开后，只允许新请求释放自己的锁。
+  sendingGeneration = request
   sending.value = true; formError.value = ''
+  if (direct) previewNotice.value = ''
   try {
-    const r = await api.imRfqSend(batch.batch_id, batch.version, requestId)
-    if (request !== generation || !props.open) return
+    const r = direct ? await api.imRfqSendDirect(attempt.items, attempt.id)
+      : await api.imRfqSend(attempt.batch.batch_id, attempt.batch.version, attempt.id)
+    if (!current()) return
     if (!r.ok) {
-      if (!releaseRejectedSubmission(r)) formError.value = `${r.hint || '确认失败，未证明已发送'}；提交结果未确认，请沿用本次确认重试`
+      if (!releaseRejectedSubmission(r)) formError.value = (r.hint || (direct ? '发送请求未被接受' : '确认失败，未证明已发送')) + retry
       return
     }
-    if (r.data?.batch_id !== batch.batch_id || !Array.isArray(r.data.commands) || !r.data.commands.length) {
-      formError.value = '未得到本批确认结果，请用同一请求重试核对'; return
+    const data = r.data
+    const invalidBatch = direct ? !data?.batch_id : data?.batch_id !== attempt.batch.batch_id
+    if (invalidBatch || !Array.isArray(data.commands) || !data.commands.length ||
+        (direct && data.commands.some(command => !command.command_id || !command.peer_id))) {
+      formError.value = direct ? '尚未取得本次提交结果，请沿用本次请求重试核对' : '未得到本批确认结果，请用同一请求重试核对'
+      return
     }
-    submission.value = r.data
-    if (r.data.commands.every(c => c.status === 'sent')) { message.success('服务端确认本批已发送'); emit('sent',codes) }
-    else if (r.data.commands.every(c => c.status === 'failed' || c.status === 'cancelled')) emit('failed',codes)
-    else emit('pending',codes)
+    showSubmission(data, codes, direct ? 'direct' : 'confirm')
   } catch (e) {
-    if (request === generation && props.open && !releaseRejectedSubmission(e)) formError.value = `${e instanceof Error ? e.message : '确认请求失败'}；提交结果未确认，请沿用本次确认重试`
-  } finally { sending.value = false }
+    if (current() && !releaseRejectedSubmission(e)) {
+      const fallback = direct ? '发送请求失败' : '确认请求失败'
+      const reason = e instanceof Error ? e.message : fallback
+      formError.value = reason + retry + (direct ? '，不会重复创建指令' : '')
+    }
+  } finally { if (sendingGeneration === request) sending.value = false }
 }
 async function pollSubmission(){
   const batch=submission.value
-  if(!batch||receiptBusy)return
-  receiptBusy=true
-  const request=generation,account=accountKey()
+  if(!batch||pollingBatch===batch)return
+  pollingBatch=batch
+  const request=generation
+  const current=()=>request===generation&&submission.value===batch
   try {
     for(const command of batch.commands){
-      if(['sent','failed','cancelled','expired'].includes(command.status))continue
+      if(terminalStates.includes(command.status))continue
       const receipt=await api.imReceipt(command.command_id)
-      if(request!==generation||account!==accountKey()||submission.value?.batch_id!==batch.batch_id)return
+      if(!current())return
       if(!receipt.ok||receipt.data.cmd_id!==command.command_id)continue
       const status=receipt.data.status==='delivered'?'sent':receipt.data.status
-      if(['queued','pending','unknown','sent','failed','cancelled','expired'].includes(status)){
+      if(receiptStates.includes(status)){
         command.status=status as typeof command.status
         command.reason=receipt.data.reason
       }
     }
-    const codes=[...new Set(drafts.value.map(d=>d.code))]
-    if(batch.commands.every(c=>c.status==='sent')){stopReceiptPolling();emit('sent',codes)}
-    else if(batch.commands.every(c=>['sent','failed','cancelled','expired'].includes(c.status))){stopReceiptPolling();emit('failed',codes)}
-  } catch(error){formError.value=error instanceof Error?error.message:'回执暂不可读，保留未决状态'}
-  finally {receiptBusy=false}
+    showSubmission(batch, bondCodes(drafts.value), 'receipt')
+  } catch(error){if(current())formError.value=error instanceof Error?error.message:'回执暂不可读，保留未决状态'}
+  finally {if(pollingBatch===batch)pollingBatch=null}
 }
 function commandStatus(status: string): string {
   return ({queued:'已入队，尚未发送',pending:'已提交，等待回执',unknown:'结果未知，等待对账',sent:'服务端确认已发送',failed:'发送失败',cancelled:'已取消',expired:'已过期'} as Record<string,string>)[status] || '状态未知'
@@ -496,15 +524,11 @@ function commandStatus(status: string): string {
 </script>
 
 <template>
-  <Teleport to="body">
-    <div v-if="open" class="ov" @click="!sending && emit('close')">
-      <div class="mdl pop-in rfq-mdl" data-testid="rfq-modal" @click.stop>
+  <ModalShell :open="open" kind="rfq" data-testid="rfq-modal" @close="!sending && emit('close')">
         <div class="mdl-hd">
           <div class="head">
             <h2 class="serif">开始询价</h2>
-            <button class="x" type="button" :disabled="sending" @click="emit('close')">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg>
-            </button>
+            <ModalClose type="button" :disabled="sending" @click="emit('close')" />
           </div>
           <p class="sub">明确本方方向、询价量、起始收益率、边界、步幅和收件人后，可直接发送，也可先预览再确认。直接发送即提交本批询价；行情原文仅供复制或人工发送。</p>
           <p class="sub" data-testid="rfq-counterparty-capacity">
@@ -543,7 +567,7 @@ function commandStatus(status: string): string {
                   <b>{{ draft.fields.name || '未填简称' }}</b>
                   <em :class="{ missing: !(floors || {})[draft.code] }">{{ (floors || {})[draft.code] ? '已保存参考：' + (floors || {})[draft.code] : '未保存底价参考，可填写本批边界' }}</em>
                   <em>{{ draft.uins.length }} 人</em>
-                  <span v-if="draftIssues(draft).length" class="bond-issue-count">待补 {{ draftIssues(draft).length }} 项</span>
+                  <span v-if="draftChecks[index].issues.length" class="bond-issue-count">待补 {{ draftChecks[index].issues.length }} 项</span>
                 </div>
                 <div v-if="index === active" class="bond-bd" @click.stop>
                   <label class="fld">本方方向（必选）
@@ -579,32 +603,22 @@ function commandStatus(status: string): string {
               </div>
               <input v-model="query" class="ny-input" placeholder="按姓名或号码筛选" />
               <p v-if="bookEmpty" class="muted">这个号的通讯录还没读到。</p>
-              <button v-if="bookEmpty" class="btn-ghost read-book" type="button" data-testid="rfq-read-book" :disabled="reading" @click="readBook">{{ reading ? '正在读取…' : '读取通讯录' }}</button>
-              <template v-else>
+              <button v-if="bookEmpty || retryBook || reading" class="btn-ghost read-book" type="button" data-testid="rfq-read-book" :disabled="reading" @click="readBook()">{{ reading ? '正在读取…' : retryBook ? '重试读取通讯录' : '读取通讯录' }}</button>
+              <template v-if="!bookEmpty">
                 <div class="book-k">私人好友 {{ friends.length }}</div>
                 <button
                   v-for="person in friends"
                   :key="'f:' + person.uin"
-                  type="button"
-                  class="person"
-                  :class="{ on: checked(person.uin) }"
-                  :data-uin="person.uin"
-                  :disabled="editingLocked"
-                  @click="togglePerson(person.uin)"
+                  v-bind="recipientControl(person.uin)"
                 >{{ person.name || person.uin }} · <em class="mono">{{ person.uin }}</em></button>
                 <div class="book-k">组织架构</div>
-                <p v-if="imOrgStatus.org_state === 'error' && orgRows.length" class="warn">{{ orgReadNotice(imOrg, imOrgStatus) }}</p>
+                <p v-if="(imOrgStatus.org_state === 'error' || imOrgStatus.org_state === 'unreported') && orgRows.length" class="warn">{{ orgReadNotice(imOrg, imOrgStatus) }}</p>
                 <template v-if="needle">
                   <p v-if="!orgHits.length" class="muted">没有匹配的人</p>
                   <button
                     v-for="member in orgHits"
                     :key="'h:' + member.uin"
-                    type="button"
-                    class="person"
-                    :class="{ on: checked(member.uin) }"
-                    :data-uin="member.uin"
-                    :disabled="editingLocked"
-                    @click="togglePerson(member.uin)"
+                    v-bind="recipientControl(member.uin)"
                   >{{ member.name }} · <em class="mono">{{ member.uin }}</em><span v-if="member.dept" class="dept">{{ member.dept }}</span></button>
                 </template>
                 <template v-else>
@@ -623,13 +637,8 @@ function commandStatus(status: string): string {
                     </button>
                     <button
                       v-else
-                      type="button"
-                      class="person"
-                      :class="{ on: checked(row.uin || '') }"
-                      :data-uin="row.uin"
-                      :disabled="editingLocked"
+                      v-bind="recipientControl(row.uin)"
                       :style="{ marginLeft: (row.depth * 14) + 'px' }"
-                      @click="togglePerson(row.uin || '')"
                     >{{ row.name }} · <em class="mono">{{ row.uin }}</em></button>
                   </template>
                 </template>
@@ -671,13 +680,10 @@ function commandStatus(status: string): string {
             <button v-show="!!preview" class="btn-primary send" type="button" data-testid="rfq-confirm" :disabled="sending || !preview" @click="confirm">{{ sending ? '正在确认…' : submission ? '刷新本批确认结果' : '核对无误，确认授权发送' }}</button>
           </span>
         </div>
-      </div>
-    </div>
-  </Teleport>
+  </ModalShell>
 </template>
 
 <style scoped>
-.rfq-mdl { width: min(1120px, 100%); max-width: 1120px; }
 .head { display: flex; align-items: center; justify-content: space-between; }
 .head h2 { margin: 0; font-weight: 900; font-size: 20px; color: #B01C24; }
 .x { border: 0; background: transparent; cursor: pointer; color: #6E6258; }

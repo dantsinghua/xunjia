@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import calendar
 import datetime as dt
 import json
 import math
@@ -26,6 +27,7 @@ import re
 import threading
 import time
 from functools import wraps
+from zoneinfo import ZoneInfo
 
 import pymysql
 
@@ -58,6 +60,12 @@ _COLS = ("id", "bond_uni_code", "broker_id", "seq_ns", "tenor", "remain_days", "
 
 
 _POLICY = ("国开", "农发", "进出", "口行")
+# 首个命中的券种优先，例如政金债简称中也可能包含资本债标记。
+_TYPE_MARKERS = (
+    ("国债", ("国债",)), ("政金债", _POLICY), ("次级债", ("二级资本", "永续", "资本债", "TLAC")),
+    ("ABS", ("ABN", "ABS", "优先", "次级")), ("PPN", ("PPN",)), ("短融", ("CP",)),
+    ("中票", ("MTN",)), ("存单", ("NCD", "存单")),
+)
 
 
 def _locked(method):
@@ -71,23 +79,10 @@ def _locked(method):
 def guess_type(code: str, name: str) -> str:
     """QB 行里没有券种,按简称/代码粗判,仅供筛选分组用(与 FILTER_GROUPS 的类型 chip 对齐)。"""
     n = name or ""
-    if "国债" in n:
-        return "国债"
-    if any(k in n for k in _POLICY):
-        return "政金债"
-    if any(k in n for k in ("二级资本", "永续", "资本债", "TLAC")):
-        return "次级债"
-    if "ABN" in n or "ABS" in n or "优先" in n or "次级" in n:
-        return "ABS"
-    if "PPN" in n:
-        return "PPN"
-    if "SCP" in n or "CP" in n:
-        return "短融"
-    if "MTN" in n:
-        return "中票"
-    if "NCD" in n or "存单" in n:
-        return "存单"
-    if n.endswith("债") or "债" in n[-4:]:
+    for label, markers in _TYPE_MARKERS:
+        if any(marker in n for marker in markers):
+            return label
+    if "债" in n[-4:]:
         return "地方债"
     if (code or "").endswith((".SH", ".SZ")):
         return "公司债"
@@ -96,13 +91,37 @@ def guess_type(code: str, name: str) -> str:
     return "其他"
 
 
+_MARKET_ZONE = ZoneInfo("Asia/Shanghai")
+
+
+def _market_stamp(value):
+    # QB DATETIME columns are local business times without an offset.
+    return value.replace(tzinfo=_MARKET_ZONE).timestamp() if value.tzinfo is None else value.timestamp()
+
+
+def _market_now():
+    # 源表 DATETIME 使用上海墙钟，查询参数保持无时区类型。
+    return dt.datetime.now(_MARKET_ZONE).replace(tzinfo=None)
+
+
+def _market_day(value):
+    return value.astimezone(_MARKET_ZONE).date() if value.tzinfo else value.date()
+
+
+def _history_start(day):
+    month_index = day.year * 12 + day.month - 1 - 6
+    year, month = divmod(month_index, 12)
+    anniversary = dt.date(year, month + 1, min(day.day, calendar.monthrange(year, month + 1)[1]))
+    return anniversary + dt.timedelta(days=1)
+
+
 class QBSource:
     def __init__(self, connection_options=None):
         self.connection_options = dict(MYSQL if connection_options is None else connection_options)
         self.connection_options.update(connect_timeout=5, read_timeout=8, write_timeout=8)
         self._lock = threading.RLock()
         self.book_day: dt.date | None = None
-        self._wall_day = dt.date.today()
+        self._wall_day = _market_now().date()
         self._restored = False
         self.conn: pymysql.connections.Connection | None = None
         self.last_id = 0
@@ -142,11 +161,8 @@ class QBSource:
 
     def _fetch_replay(self, limit: int) -> list[dict]:
         if not hasattr(self, "_rp"):
-            today = dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-            with self._c().cursor() as c:
-                c.execute(f"SELECT {','.join(_COLS)} FROM qb_live_best_quote WHERE update_time >= %s "
-                          "ORDER BY update_time, id", (today,))
-                self._rp = [dict(zip(_COLS, r)) for r in c.fetchall()]
+            today = _market_now().replace(hour=0, minute=0, second=0, microsecond=0)
+            self._rp = self._read_quotes("WHERE update_time >= %s ORDER BY update_time, id", (today,))
             # 录制有空档(浏览器没开/午休):把 >5s 的空档压成 1s,回放不空转
             shift = dt.timedelta(0)
             for i in range(1, len(self._rp)):
@@ -156,7 +172,7 @@ class QBSource:
                 self._rp[i]["update_time"] -= shift
             self._rp_i = 0
             self._rp_t0 = time.time()
-            self._rp_d0 = self._rp[0]["update_time"] if self._rp else dt.datetime.now()
+            self._rp_d0 = self._rp[0]["update_time"] if self._rp else _market_now()
             self.stats["replay"] = {"speed": REPLAY, "total": len(self._rp)}
         if self._rp_i >= len(self._rp) and self._rp:
             self._rp_i, self._rp_t0 = 0, time.time()
@@ -166,7 +182,7 @@ class QBSource:
         out = []
         while self._rp_i < len(self._rp) and len(out) < limit and self._rp[self._rp_i]["update_time"] <= clock:
             r = dict(self._rp[self._rp_i])
-            r["update_time"] = dt.datetime.now()        # 重放时刻当作报价时刻,延迟统计才有意义
+            r["update_time"] = _market_now()        # 重放时刻当作报价时刻,延迟统计才有意义
             out.append(r)
             self._rp_i += 1
         self.stats["replay"]["pos"] = self._rp_i
@@ -174,13 +190,14 @@ class QBSource:
         return out
 
     def _fetch_live(self, limit=5000) -> list[dict]:
-        today = dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        today = _market_now().replace(hour=0, minute=0, second=0, microsecond=0)
+        return self._read_quotes("WHERE id > %s AND update_time >= %s ORDER BY id LIMIT %s",
+                                 (self.last_id, today, limit))
+
+    def _read_quotes(self, clause, parameters):
         with self._c().cursor() as c:
-            c.execute(f"SELECT {','.join(_COLS)} FROM qb_live_best_quote "
-                      "WHERE id > %s AND update_time >= %s ORDER BY id LIMIT %s",
-                      (self.last_id, today, limit))
-            rows = [dict(zip(_COLS, r)) for r in c.fetchall()]
-        return rows
+            c.execute(f"SELECT {','.join(_COLS)} FROM qb_live_best_quote " + clause, parameters)
+            return [dict(zip(_COLS, row)) for row in c.fetchall()]
 
     # ------------------------------------------------------------ 计算
     def broker_name(self, bid: int) -> str:
@@ -198,8 +215,8 @@ class QBSource:
         多家同价(中诚/国利/信唐各 2000)时量是 6000,报价方把这些中介都列上。
         """
         parsed = []
+        kind = yield_key.replace("yield", "quote_type")
         for r in rows:
-            kind = yield_key.replace("yield", "quote_type")
             if kind in r and r[kind] not in (1, 3):
                 continue
             y = r.get(yield_key)
@@ -220,14 +237,10 @@ class QBSource:
         named = sized or at
         named.sort(key=lambda p: (
             -p[1],
-            -(p[2]["update_time"].timestamp() if p[2].get("update_time") else 0),
+            -(_market_stamp(p[2]["update_time"]) if p[2].get("update_time") else 0),
             p[2]["broker_id"],
         ))
-        names = []
-        for _, _, r in named:
-            n = self.broker_name(r["broker_id"])
-            if n not in names:
-                names.append(n)
+        names = dict.fromkeys(self.broker_name(r["broker_id"]) for _, _, r in named)
         vol = int(round(sum(p[1] for p in sized))) if sized else None
         row = named[0][2] if sized else fallback_row
         return {"yield": target, "vol": vol, "side": "/".join(names), "row": row}
@@ -245,17 +258,17 @@ class QBSource:
     def _best_of(self, rows: list[dict]) -> dict | None:
         # Keep each side in its native settlement bucket before any price or
         # size aggregation. The table remains one bond/one selected settlement.
-        clearings = list(dict.fromkeys(self._clearing(r.get(side+'_vol_str'))
-                                      for r in rows for side in ('bid', 'ofr')))
-        times = [r['update_time'] for r in rows if r.get('update_time')]
-        issue = max(times) if times else None
-        issue_ms = int(issue.timestamp()*1000) if issue else int(time.time()*1000)
+        buckets = {}
+        for row in rows:
+            for side in ('bid', 'ofr'):
+                clearing = self._clearing(row.get(side + '_vol_str'))
+                buckets.setdefault(clearing, {}).setdefault(side, []).append(row)
+        issue = max((_market_stamp(r['update_time']) for r in rows if r.get('update_time')), default=None)
+        issue_ms = int((issue if issue is not None else time.time())*1000)
         groups = []
-        for clearing in clearings:
-            bb = self._best_side([r for r in rows if self._clearing(r.get('bid_vol_str')) == clearing],
-                                 'bid_yield', 'bid_vol', pick_max=False)
-            bo = self._best_side([r for r in rows if self._clearing(r.get('ofr_vol_str')) == clearing],
-                                 'ofr_yield', 'ofr_vol', pick_max=True)
+        for clearing, sides in buckets.items():
+            bb = self._best_side(sides.get('bid', ()), 'bid_yield', 'bid_vol', pick_max=False)
+            bo = self._best_side(sides.get('ofr', ()), 'ofr_yield', 'ofr_vol', pick_max=True)
             if bb is None and bo is None:
                 continue
             groups.append({
@@ -285,25 +298,29 @@ class QBSource:
         from server.quote_channel import BROKERS
         return [{"id": i, "name": self.brokers.get(i) or name} for i, name in BROKERS]
 
+    def _group_matcher(self, groups):
+        choices = {}
+        for group in groups:
+            if group and group != 'bond-all':
+                choices.setdefault(group.partition('_')[0], set()).add(group)
+
+        def matches(uni, clearing):
+            if not choices:
+                return True
+            owned = db.groups_of(self.static_row(uni), clearing)
+            return all(not owned.isdisjoint(allowed) for allowed in choices.values())
+
+        return matches
+
     def _matches_groups(self, uni: int, clearing: str, groups: list[str]) -> bool:
-        wanted = [g for g in groups if g and g != "bond-all"]
-        if not wanted:
-            return True
-        static = self.static_row(uni)
-        if isinstance(static.get("tags"), str):
-            static = {**static, "tags": []}
-        owned = set(db.static_groups(static)) | {db.clearing_group(clearing)}
-        by_dim: dict[str, list[str]] = {}
-        for g in wanted:
-            dim = g.split("_", 1)[0]
-            by_dim.setdefault(dim, []).append(g)
-        return all(any(opt in owned for opt in opts) for opts in by_dim.values())
+        return self._group_matcher(groups)(uni, clearing)
 
     @_locked
     def page_one_broker(self, broker_id: int, before_ms: int, before_uni: int,
                         limit: int, groups: list[str]) -> tuple[list[dict], int, bool, int, int]:
         """只看一家经纪商。买卖价、量、报价方都是这一家，不是跨经纪商最优。"""
         items: list[tuple[int, int, dict]] = []
+        matches = None
         for uni, by_broker in self.book.items():
             row = by_broker.get(broker_id)
             if row is None or not self.named(uni):
@@ -311,8 +328,11 @@ class QBSource:
             best = self._best_of([row])
             if not best:
                 continue
-            best = db.project_settlement(best, db.requested_clearings({'chips': {}, 'groups': groups}))
-            if not self._matches_groups(uni, best.get("clearing"), groups):
+            if matches is None:
+                clearings = db.requested_clearings({'chips': {}, 'groups': groups})
+                matches = self._group_matcher(groups)
+            best = db.project_settlement(best, clearings)
+            if not matches(uni, best.get("clearing")):
                 continue
             items.append((int(best["issue_time"]), int(uni), best))
         items.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -331,8 +351,7 @@ class QBSource:
                 except json.JSONDecodeError:
                     static = {**static, "tags": []}
             out.append({"static": static, "best": best, "uni": uni})
-        next_ms = picked[-1][0] if picked else 0
-        next_uni = picked[-1][1] if picked else 0
+        next_ms, next_uni = picked[-1][:2] if picked else (0, 0)
         return out, total, has_more, next_ms, next_uni
 
     def named(self, uni: int) -> tuple[str, str] | None:
@@ -349,18 +368,13 @@ class QBSource:
     @_locked
     def static_row(self, uni: int) -> dict:
         any_row = max(self.book.get(uni, {}).values(),
-                      key=lambda r: (r.get("update_time") or dt.datetime.min, r.get("seq_ns") or 0), default={})
-        named = self.named(uni)
-        code, name = named if named else ("", "")
-        return {
+                      key=lambda r: (_market_stamp(r["update_time"]) if r.get("update_time") else float("-inf"), r.get("seq_ns") or 0), default={})
+        code, name = self.named(uni) or ("", "")
+        return {**dict.fromkeys(db.STATIC_COLS),
             "bond_uni_code": str(uni), "windcode": code, "sec_name": name,
             "bond_type": guess_type(code, name), "residual_maturity": any_row.get("tenor"),
             "residual_days": any_row.get("remain_days"),
             "coupon": self._f(any_row.get("coupon_rate")),
-            "bond_rating": None, "issuer_rating": None, "implied_rating": None,
-            "issuer": None, "nature": None, "industry": None, "prov": None,
-            "is_public": None, "is_guaranteed": None, "is_subordinated": None,
-            "is_perpetual": None, "is_udic": None, "embedded_option": None,
             "tags": json.dumps([], ensure_ascii=False),
             "val_yield": self._f(any_row.get("cnbd_yield_mat")),
             "net_price": self._f(any_row.get("cnbd_net_price")),
@@ -421,6 +435,7 @@ class QBSource:
                     previous = self.last_best.get(uni)
                     best = self._best(uni)
                     if previous and best and (len(previous) != len(db.DYN_COLS)+5
+                            or best.get('issue_time') != previous[len(db.DYN_COLS)]
                             or best.get('settlement_quotes') != previous[db.DYN_COLS.index('settlement_quotes')]
                             or any(best.get(k) != previous[db.DYN_COLS.index(k)] for k in source_columns)):
                         force.add(uni)
@@ -455,16 +470,15 @@ class QBSource:
             self._purged_unnamed = True
         self.stats["rows_read"] += len(rows)
         if rows and not REPLAY:   # 入库 → 本轮读到 的滞后(诊断延迟用)
-            now = dt.datetime.now()
-            lags = sorted((now - r["capture_time"]).total_seconds() * 1000 for r in rows if r.get("capture_time"))
+            now = time.time()
+            lags = sorted((now - _market_stamp(r["capture_time"])) * 1000 for r in rows if r.get("capture_time"))
             if lags:
                 self._lags = (getattr(self, "_lags", []) + lags)[-2000:]
                 sl = sorted(self._lags)
                 self.stats["read_lag_ms"] = {"p50": int(sl[len(sl) // 2]), "p95": int(sl[int(len(sl) * .95) - 1]), "n": len(sl)}
-        touched: set[int] = set()
-        touched |= force
-        today = dt.date.today()
-        row_days = [r["update_time"].date() for r in rows if r.get("update_time")]
+        touched = set(force)
+        today = _market_now().date()
+        row_days = [_market_day(r["update_time"]) for r in rows if r.get("update_time")]
         next_day = max(row_days, default=self.book_day)
         if today > self._wall_day:
             next_day = max(next_day or today, today)
@@ -475,11 +489,11 @@ class QBSource:
         self._wall_day = today
         cap: dict[int, int] = {}          # uni -> 本轮触发它的行的入库时刻(ms),用于端到端延迟埋点
         for r in rows:
-            if self.book_day and (not r.get("update_time") or r["update_time"].date() < self.book_day):
+            if self.book_day and (not r.get("update_time") or _market_day(r["update_time"]) < self.book_day):
                 continue
             u = int(r["bond_uni_code"])
             if r.get("capture_time") and not REPLAY:
-                cap[u] = max(cap.get(u, 0), int(r["capture_time"].timestamp() * 1000))
+                cap[u] = max(cap.get(u, 0), int(_market_stamp(r["capture_time"]) * 1000))
             b = self.book.setdefault(u, {})
             cur = b.get(r["broker_id"])
             if cur is None or (r.get("seq_ns") or 0) > (cur.get("seq_ns") or 0):
@@ -502,9 +516,9 @@ class QBSource:
             it = INTENT.get(u, {})
             if best is None:
                 times = [r["update_time"] for r in self.book.get(u, {}).values() if r.get("update_time")]
-                issue = max(times) if times else dt.datetime.now()
+                issue = max(times, key=_market_stamp) if times else _market_now()
                 best = {k: None for k in db.DYN_COLS if k.startswith("best_") or k == "firmness"}
-                best.update(clearing=None, settlement_quotes='{}', issue_time=int(issue.timestamp() * 1000))
+                best.update(clearing=None, settlement_quotes='{}', issue_time=int(_market_stamp(issue) * 1000))
             key = tuple(best.get(k) for k in db.DYN_COLS) + (best["issue_time"], it.get("ib"), it.get("ibv"), it.get("io"), it.get("iov"))
             if u not in force and self.last_best.get(u) == key:
                 continue
@@ -519,8 +533,7 @@ class QBSource:
             ids = db.upsert_quotes(quotes)
             now = time.time() * 1000
             self.stats["lag_ms"] = int(now - max(q["issue_time"] for q in quotes))
-            for fid, q in zip(ids, quotes):
-                out.append((fid, q))
+            out.extend(zip(ids, quotes))
             self.stats["flows"] += len(ids)
         self.stats["bonds"] = len(self.book)
         return out
@@ -535,44 +548,71 @@ class QBSource:
                 u = int(key[3:] if key.startswith("UNI") else key)
             except ValueError:
                 return None
-        if u not in self.book:
+        if u not in self.book and not self.named(u):
             return None
+        book = self.book.get(u, {})
         quotes = []
-        for bid, r in sorted(self.book[u].items()):
+        for bid, r in sorted(book.items()):
             best = self._best_of([r]) or {}
             for best in (db.settlement_quotes(best.get('settlement_quotes')).values() or [best]):
                 quotes.append({
                     "channel": self.broker_name(bid)+" · "+(best.get("clearing") or "清算未知"),
-                    "best_bid": best.get("best_bid"), "best_bid_vol": best.get("best_bid_vol"),
-                    "best_bid_side": best.get("best_bid_side"),
-                    "best_ofr": best.get("best_ofr"), "best_ofr_vol": best.get("best_ofr_vol"),
-                    "best_ofr_side": best.get("best_ofr_side"),
-                    "firmness": best.get("firmness"),
-                    "clearing": best.get("clearing"),
+                    **{column: best.get(column) for column in db.PUBLIC_QUOTE_FIELDS},
                     "settlement_quotes": db.settlement_quotes(best.get('settlement_quotes')),
                     "bid_clearing": self._clearing(r.get('bid_vol_str')),
                     "ofr_clearing": self._clearing(r.get('ofr_vol_str')),
                     "raw_bid_yield": self._f(r.get('bid_yield')), "raw_ofr_yield": self._f(r.get('ofr_yield')),
                     "raw_bid_vol": self._f(r.get('bid_vol')), "raw_ofr_vol": self._f(r.get('ofr_vol')),
-                    "updated_at": r["update_time"].timestamp() if r.get("update_time") else None,
+                    "updated_at": _market_stamp(r["update_time"]) if r.get("update_time") else None,
                     "bid_vol_str": r.get("bid_vol_str"), "ofr_vol_str": r.get("ofr_vol_str"),
                     "bid_quote_type": r.get("bid_quote_type"), "ofr_quote_type": r.get("ofr_quote_type"),
                     "bid_net_price": self._f(r.get("bid_net_price")), "ofr_net_price": self._f(r.get("ofr_net_price")),
                 })
         trades, intra_bid, intra_ofr, intra_val = [], [], [], []
-        today = dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        as_of = dt.datetime.fromtimestamp(time.time(), _MARKET_ZONE)
+        today = as_of.date()
+        midnight = dt.datetime.combine(today, dt.time())
+        cutoff = as_of.replace(tzinfo=None)
+        start = _history_start(today)
+        hist = {"as_of": as_of.timestamp(), "avg_trade": [], "cnbd_val": []}
+        trades_total_today = 0
         with self._c().cursor() as c:
+            c.execute("SELECT DATE(trade_time), COUNT(*), AVG(trade_yield) FROM qb_live_trade "
+                      "WHERE bond_uni_code=%s AND trade_time >= %s AND trade_time <= %s "
+                      "GROUP BY DATE(trade_time) ORDER BY DATE(trade_time)", (u, start, cutoff))
+            for day, count, avg in c.fetchall():
+                if isinstance(day, str):
+                    day = dt.date.fromisoformat(day)
+                if day == today:
+                    trades_total_today = int(count)
+                if avg is not None:
+                    hist["avg_trade"].append({"t": _market_stamp(dt.datetime.combine(day, dt.time())), "y": float(avg)})
+
+            # Only a source-dated ChinaBond yield can represent a valuation day.
+            # Resolve corrections by quote time, then by ingestion id for ties.
+            c.execute("SELECT cnbd_date, cnbd_yield_mat FROM ("
+                      "SELECT cnbd_date, cnbd_yield_mat, ROW_NUMBER() OVER ("
+                      "PARTITION BY cnbd_date ORDER BY update_time DESC, id DESC) AS rn "
+                      "FROM qb_live_best_quote WHERE bond_uni_code=%s AND update_time <= %s "
+                      "AND cnbd_date >= %s AND cnbd_date <= %s AND cnbd_yield_mat IS NOT NULL"
+                      ") dated WHERE rn=1 ORDER BY cnbd_date", (u, cutoff, start, today))
+            for day, valuation in c.fetchall():
+                if isinstance(day, str):
+                    day = dt.date.fromisoformat(day)
+                hist["cnbd_val"].append({"t": _market_stamp(dt.datetime.combine(day, dt.time())), "y": float(valuation)})
+
             c.execute("SELECT trade_time, broker_id, deal_type, trade_yield FROM qb_live_trade "
-                      "WHERE bond_uni_code=%s AND trade_time >= %s ORDER BY trade_time DESC LIMIT 50", (u, today))
+                      "WHERE bond_uni_code=%s AND trade_time >= %s AND trade_time <= %s "
+                      "ORDER BY trade_time DESC, id DESC LIMIT 50", (u, midnight, cutoff))
             for t, bid, dtp, y in c.fetchall():
-                trades.append({"time": t.timestamp(), "channel": self.broker_name(bid),
+                trades.append({"time": _market_stamp(t), "channel": self.broker_name(bid),
                                "mark": "TRD", "deal_type": dtp,  # Native direction code is not yet verified.
                                "yield": self._f(y), "vol_wan": None})
             # 盘中:该券各经纪商报价流水(今日),按时间取 bid/ofr 与中债估值
             c.execute("SELECT update_time, bid_yield, ofr_yield, cnbd_yield_mat, bid_quote_type, ofr_quote_type, bid_vol_str, ofr_vol_str FROM qb_live_best_quote "
-                      "WHERE bond_uni_code=%s AND update_time >= %s ORDER BY update_time DESC,id DESC LIMIT 2000", (u, today))
+                      "WHERE bond_uni_code=%s AND update_time >= %s AND update_time <= %s ORDER BY update_time DESC,id DESC LIMIT 2000", (u, midnight, cutoff))
             for t, by, oy, vy, bt, ot, bc, oc in reversed(c.fetchall()):
-                ts = t.timestamp()
+                ts = _market_stamp(t)
                 if by is not None and bt in (1, 3):
                     intra_bid.append({"t": ts, "y": float(by), "clearing": self._clearing(bc)})
                 if oy is not None and ot in (1, 3):
@@ -581,4 +621,4 @@ class QBSource:
                     intra_val.append({"t": ts, "y": float(vy)})
         return {"uni": u, "quotes": quotes, "trades": trades,
                 "intra": {"bid": intra_bid, "ofr": intra_ofr, "val": intra_val},
-                "hist": {"cnbd_val": [], "avg_trade": []}}
+                "hist": hist, "trades_total_today": trades_total_today}

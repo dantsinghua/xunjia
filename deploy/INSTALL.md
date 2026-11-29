@@ -91,8 +91,8 @@ CREATE TABLE IF NOT EXISTS 不是旧表迁移，数据库升级另行审查。
 - `XUNJIA_DIFY_TIMEOUT_SECONDS` 为每次HTTP调用超时（模板90秒、范围1–300秒），`XUNJIA_DIFY_STAGE_BUDGET_SECONDS` 为包含工具/历史补取的阶段总预算（模板150秒、最大540秒）。实际HTTP超时还受当前剩余阶段预算限制；租约为阶段预算加30秒。部署时须显式沿用所选模型报告的HTTP/阶段预算，不能把默认值冒充已验证配置。
 - `config/aggregation-profile.measured.json` 提供本轮已测 qwen-max/shim 链路的四字段聚合配置：1463ms静默窗、4389ms累计上限；溯源及字节摘要位于 `config/aggregation-measurement.json`。应用的 `XUNJIA_AGGREGATION_PROFILE` 指向前者。首次安装带入配置目录；升级保留现场文件，运维可另存新测量配置并显式选择。该配置来自46对真实清洁实耗与固定合成到达实验；其他模型/运行环境按对应链路重新测量，累计上限不包含忙时排队。后台任务使用统一生命周期配置。
 - 标准部署默认 `XUNJIA_RUN_BACKGROUND=1`，启动入站、分析、派发和对账；有效授权指令通过用户暂停状态、有效期、水位和去重检查后派发，不另设真实发送开关。需要暂停时使用工作台现有暂停功能。
-- 构建共享包执行 `python3 scripts/build_collector_runtime.py --output <fresh-dir> --wheelhouse <local-build-wheels>`；主包使用 `deploy/build_offline.py` 的 `--collector-wheel <fresh-dir>/xunjia_collector_runtime-2.2.12-py3-none-any.whl`。输出目录必须为本次新目录，构建依赖来自指定本地 wheelhouse；打包会核 wheel 与本版18个共享源码逐文件一致。
-- QTrade必须部署匹配的完整冻结应用，在其**专用Python环境**离线安装精确版本 `xunjia_collector_runtime-2.2.12-py3-none-any.whl`；安装前检查 `pip show xunjia-collector-runtime`，安装后检查 `pip check` 和模块路径。不能在其他服务的共用Python环境中覆盖同名 server/relay 包。该 wheel 不含Web服务、现场密钥或运行数据。
+- 构建共享包执行 `python3 scripts/build_collector_runtime.py --output <fresh-dir> --wheelhouse <local-build-wheels>`；完整包和增量构建均可传入 `--collector-wheel <本次生成的wheel路径>`，文件名见同目录 `collector-runtime-manifest.json` 的 `wheel` 字段。增量构建省略此参数时会核对保留版本的 wheel 与当前源码是否一致。输出目录必须为本次新目录，构建依赖来自指定本地 wheelhouse；打包会核 wheel 与本版清单内的共享源码逐文件一致。
+- QTrade必须部署匹配的完整冻结应用，在其**专用Python环境**离线安装发行包 `VERSION.json` 的 `collector_runtime` 字段指定的 wheel；安装前检查 `pip show xunjia-collector-runtime`，安装后检查 `pip check` 和模块路径。不能在其他服务的共用Python环境中覆盖同名 server/relay 包。该 wheel 不含Web服务、现场密钥或运行数据。
 - 当前宿主由采集端自有 `CollectorReportingSettings` 自动装配唯一 `InstitutionCollectorHost`，有效授权指令经原生守卫交给绑定账号；不得以旧环境开关启用另一套 factory。参考闭包及精确文件 hash 见 `deploy/collector-qtrade-v22/README.md`、`deploy/collector-qtrade-v22/manifest.json`，其中 `deploy/collector-qtrade-v22/source/src/qtrade_agent/app.py`、`deploy/collector-qtrade-v22/source/src/qtrade_agent/ossbox/collector_settings.py`、`deploy/collector-qtrade-v22/source/src/qtrade_agent/ossbox/institution.py` 展示现役接线；该子集不能覆盖安装为完整应用。
 - 机构目录/组织及按工作台、channel、UID派生的账号队列 path 均内置；采集端和询价端不填写远端文件路径或两方向 URL。询价UI只选择企点，微信目录/消息交由南银采集消费。
 - wheel离线安装及合成跨仓通过不等于完整QTrade安装EXE、真实文件通道或IM已验收。上线前仍需在指定测试对手范围核真实native ACK；传输 accepted/pending 始终不算已发。
@@ -145,3 +145,9 @@ CREATE TABLE IF NOT EXISTS 不是旧表迁移，数据库升级另行审查。
 不补列时原有消息继续处理，但不保存新的引用上下文，健康接口带
 `OPTIONAL_COLUMN_MISSING:xj2_message.reply_json` 警告，不能宣称该功能已经完整启用。
 引用报价不是对手当轮新报价，不得将引用原文直接升级为新价格/数量授权。
+
+## Dify 配置维护
+
+在现场私有的 `config/xunjia.env` 中，用 `XUNJIA_DIFY_MAINTAINERS` 指定可写工作流设置的 SSO 用户 ID，多人用英文逗号分隔。空值保留业务读取并关闭页面写入。首次配置新 Dify 服务根路径和问答回调地址时，分别设置 `XUNJIA_DIFY_ALLOWED_BASES` 与 `XUNJIA_QA_ALLOWED_TOOL_BASES`。根路径包含代理或租户前缀，例如 `https://model.example/tenant/v1`。显式清单替代旧的受信目的地，变更目的地时填写与之匹配的新密钥。按服务管理流程重新加载环境配置，并以维护账号和普通账号分别验证写入权限。
+
+A/B 两阶段分别组合文件覆盖与环境默认值。只编辑一个阶段时，另一阶段仍沿用自己的覆盖或继承环境轮换。托管启动和站点验收读取同一组有效地址及密钥。回退预检使用目标启动器的 `prepare_launch()` 接口，在停止服务前检查目标版本的配置与运行条件。增量发行只接受显式指定、通过本代控制程序校验的基线；配置模板取自当前发布源码。

@@ -6,14 +6,13 @@ import threading
 from dataclasses import asdict
 from datetime import datetime
 from zoneinfo import ZoneInfo
-import hashlib
 import json
 from ..diagnostics import Diagnostics
 from .application_store import ApplicationStore
 from .commands import Commands
 from .prices import InvalidFact, LimitPolicy, Price, Valuation, iso_day, number
-from .store import encoded, identity, new_id
-def digest(value):return hashlib.sha256(encoded(value).encode()).hexdigest()
+from .store import json_digest, encoded, identity, new_id
+def digest(value):return json_digest(value)
 def pricing_preferences(value):
     # Directory freshness is runtime evidence, not a price authorization input.
     # Keep every other preference in the fence, including future policy keys.
@@ -109,7 +108,7 @@ class Inquiry:
                 rows=[b for b in snapshot.bonds if b.get('code',b.get('bond_id'))==code]
                 if len(rows)!=1:raise InvalidFact('No unique ChinaBond valuation for this bond')
                 row=rows[0]
-                value=Valuation(code,row.get('valuation_date',snapshot.as_of),
+                value=Valuation(code,row.get('valuation_date'),
                     str(row.get('valuation_yield_pct',row.get('val_yield',''))),snapshot.snapshot_id)
                 return value,expected
             except Exception as exc:failures.append(type(exc).__name__)
@@ -225,8 +224,7 @@ class Inquiry:
     def preview(self,owner,request_id,items):
         identity(request_id,'preview request')
         prefs,normalized,lines,previews=self._prepare_batch(owner,items)
-        codes=[r['plan']['code'] for r in normalized]
-        per_peer={p['peer_id']:p for p in previews}
+        per_peer={p['peer_id'] for p in previews}
         content_hash=digest(items)
         with self.repo.write(owner) as tx:
             binding=self.repo.require_binding(tx,owner)
@@ -241,7 +239,7 @@ class Inquiry:
             public={'batch_id':bid,'version':1,'status':'preview','engine':'v22','items':lines,'commands_preview':previews}
             payload={'public':public,'items':normalized,'preferences_hash':digest(pricing_preferences(prefs)),'preferences_scope':'pricing-v1','account_epoch':epoch}
             tx.execute("INSERT INTO xj2_batch(batch_id,owner_id,request_id,content_hash,version,state,binding_version,preview_json,result_json,created_at) VALUES(?,?,?,?,1,'PREVIEW',?,?,'{}',?)",(bid,owner,request_id,content_hash,binding['version'],encoded(payload),self.clock()))
-            self.repo.audit(tx,owner,'rfq_preview',bid,{'bond_count':len(codes),'peers':len(per_peer)})
+            self.repo.audit(tx,owner,'rfq_preview',bid,{'bond_count':len(normalized),'peers':len(per_peer)})
         return public
     def _require_batch_scope(self,tx,owner,row):
         binding=self.repo.require_binding(tx,owner)
@@ -314,13 +312,20 @@ class Inquiry:
                   'scope_prices':{m:Price('YIELD',p['opening_yield_pct']).dump() for m,_t,p in values},
                   'scope_bases':{m:self.commands_core._basis(tx,owner,m,False) for m in mids}}
             body=self.commands_core._body(body)
-            basis=self.commands_core._basis(tx,owner,primary,False)
+            basis=body['scope_bases'][primary]
             cid=self.commands_core._insert(tx,owner,primary,basis,'initial:'+batch_id+':'+peer,body,self.clock()+120)
             commands.append({'command_id':cid,'cmd_id':cid,'status':'queued','peer_id':peer,'text':body['text'],'session_ids':mids})
         result={'batch_id':batch_id,'engine':'v22','group_ids':group_ids,'commands':commands}
         tx.execute("UPDATE xj2_batch SET state='CONFIRMED',result_json=? WHERE batch_id=?",(encoded(result),batch_id))
         self.repo.audit(tx,owner,'rfq_confirm',batch_id,{'group_ids':group_ids,'command_ids':[c['command_id'] for c in commands]})
         return result
+
+    def _direct_batch(self, tx, owner, request_key, content_hash):
+        row=tx.execute('SELECT * FROM xj2_batch WHERE owner_id=? AND request_id=?',(owner,request_key)).fetchone()
+        if row:
+            self._require_batch_scope(tx,owner,row)
+            if row['content_hash']!=content_hash:raise InvalidFact('同一发送请求的参数已变化，请勿重复使用请求编号')
+        return row
 
     def send_direct(self,owner,request_id,items):
         """Prepare once, then atomically commit the batch and its commands."""
@@ -332,11 +337,8 @@ class Inquiry:
             try:content_hash=digest(items)
             except (ValueError,TypeError) as exc:raise InvalidFact('直接发送参数格式无效') from exc
             with self.repo.db.transaction(write=False) as tx:
-                old=tx.execute('SELECT * FROM xj2_batch WHERE owner_id=? AND request_id=?',(owner,request_key)).fetchone()
-                if old:
-                    self._require_batch_scope(tx,owner,old)
-                    if old['content_hash']!=content_hash:raise InvalidFact('同一发送请求的参数已变化，请勿重复使用请求编号')
-                    if old['state']=='CONFIRMED':return json.loads(old['result_json'])
+                old=self._direct_batch(tx,owner,request_key,content_hash)
+                if old and old['state']=='CONFIRMED':return json.loads(old['result_json'])
                 before=self.repo.require_binding(tx,owner)
                 epoch=self.repo.account_epoch(tx,owner,before['account_uid'],require_complete=True)
                 if old:
@@ -347,11 +349,8 @@ class Inquiry:
             prefs,normalized,lines,previews=self._prepare_batch(owner,items)
             preferences_hash=digest(pricing_preferences(prefs))
             with self.repo.write(owner) as tx:
-                row=tx.execute('SELECT * FROM xj2_batch WHERE owner_id=? AND request_id=?',(owner,request_key)).fetchone()
-                if row:
-                    self._require_batch_scope(tx,owner,row)
-                    if row['content_hash']!=content_hash:raise InvalidFact('同一发送请求的参数已变化，请勿重复使用请求编号')
-                    if row['state']=='CONFIRMED':return json.loads(row['result_json'])
+                row=self._direct_batch(tx,owner,request_key,content_hash)
+                if row and row['state']=='CONFIRMED':return json.loads(row['result_json'])
                 b=self.repo.require_binding(tx,owner)
                 if any(b[k]!=before[k] for k in ('account_uid','workbench_id','version')):
                     raise InvalidFact('发送准备期间账号已变化，请重新核对后提交')
@@ -362,7 +361,7 @@ class Inquiry:
                     old_prefs=pricing_preferences(prefs) if previous.get('preferences_scope')=='pricing-v1' else prefs
                     if row['binding_version']!=b['version'] or previous.get('account_epoch',0)!=epoch or digest(old_prefs)!=previous['preferences_hash']:
                         raise InvalidFact('原发送请求的账号或价格授权已变化，请重新核对后提交')
-                self.repo._ensure_peer_capacity(tx,owner,b['account_uid'],{p['peer_id']:p for p in previews})
+                self.repo._ensure_peer_capacity(tx,owner,b['account_uid'],{p['peer_id'] for p in previews})
                 bid=row['batch_id'] if row else new_id()
                 public={'batch_id':bid,'version':1,'status':'preview','engine':'v22','items':lines,'commands_preview':previews}
                 prepared={'public':public,'items':normalized,'preferences_hash':preferences_hash,'preferences_scope':'pricing-v1','account_epoch':epoch}
@@ -413,6 +412,8 @@ class Inquiry:
                 if any(b[k]!=before[k] for k in ('account_uid','workbench_id','version')):
                     raise InvalidFact('发送准备期间账号已变化，请重新核对后提交')
                 self.repo.account_epoch(tx,owner,b['account_uid'],require_complete=True)
+                if (json.loads(b['config_json']).get('manual_fence_sync') or {}).get('peer_id')==peer:
+                    raise InvalidFact('MANUAL_FENCE_SYNC_IN_PROGRESS')
                 rows=tx.execute('SELECT p.member_id,p.thread_id FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id JOIN xj2_group g ON g.group_id=p.group_id WHERE t.owner_id=? AND t.workbench_id=? AND t.account_uid=? AND t.peer_uid=? AND g.archived=0 ORDER BY p.member_id',(owner,b['workbench_id'],b['account_uid'],peer)).fetchall()
                 if not rows:raise InvalidFact('Select an existing bond/counterparty conversation before human sending')
                 for p in rows:
@@ -421,7 +422,7 @@ class Inquiry:
                 mids=[r['member_id'] for r in rows];mid=mids[0]
                 body={'kind':'MANUAL','text':text,'scope_members':mids,'scope_prices':{},
                       'scope_bases':{m:self.commands_core._basis(tx,owner,m,False) for m in mids}}
-                cid=self.commands_core._insert(tx,owner,mid,self.commands_core._basis(tx,owner,mid,False),request_id,body,self.clock()+120)
+                cid=self.commands_core._insert(tx,owner,mid,body['scope_bases'][mid],request_id,body,self.clock()+120)
                 return {'cmd_id':cid,'command_id':cid,'status':'queued','analysis_enabled':True}
 
     def sessions(self,owner):

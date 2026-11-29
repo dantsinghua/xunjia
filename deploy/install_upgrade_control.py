@@ -8,16 +8,15 @@ from pathlib import Path
 import platform
 import re
 import shutil
-import stat
 import sys
 import time
 import urllib.error
 import urllib.request
-from contextlib import ExitStack
+from contextlib import contextmanager, ExitStack
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import DeployError, atomic_json, fsync_dir, safe_prefix, safe_service, sha256, verify_bundle
-from manager import Manager, run
+from manager import Manager, install_offline_dependencies, lock_private_file, process_owns_listener, run
 import mount_xunjia
 
 UNIT = 'xunjia-upgrade-control.service'
@@ -79,16 +78,8 @@ def stop_existing_control(prefix, *, unit_dir=None):
         if before is None:
             return {'present': False, 'stopped': True}
         with ExitStack() as locks:
-            for path in (prefix / 'control/activation.lock',):
-                if path.parent.resolve() != path.parent:
-                    raise DeployError('CONTROL_PATH_SYMLINK')
-                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-                locks.callback(os.close, fd)
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-                    raise DeployError('CONTROL_LOCK_UNPROVEN')
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_private_file(locks, prefix / 'control/activation.lock',
+                              unsafe_parent='CONTROL_PATH_SYMLINK', unsafe_file='CONTROL_LOCK_UNPROVEN')
             current = _existing_control(prefix, unit_dir)
             identity_fields = ('Id','Names','FragmentPath','DropInPaths','ExecStart','MainPID','ControlPID',
                                'ActiveState','ControlGroup','InvocationID','ExecMainStartTimestampMonotonic')
@@ -161,20 +152,7 @@ def probe(prefix, build):
 def owns_listener(pid):
     if not pid or not pid.isdigit() or pid == '0':
         return False
-    sockets = set()
-    for entry in (Path('/proc') / pid / 'fd').iterdir():
-        try:
-            link = os.readlink(entry)
-        except FileNotFoundError:
-            continue
-        if link.startswith('socket:['):
-            sockets.add(link[8:-1])
-    for name in ('tcp', 'tcp6'):
-        for line in (Path('/proc/net') / name).read_text().splitlines()[1:]:
-            fields = line.split()
-            if len(fields) > 9 and fields[3] == '0A' and int(fields[1].split(':')[-1], 16) == 18771 and fields[9] in sockets:
-                return True
-    return False
+    return process_owns_listener(pid, 18771)
 
 
 def owns_child_listener(pid, runtime):
@@ -185,13 +163,20 @@ def owns_child_listener(pid, runtime):
     return False
 
 
-def prepare_runtime(bundle, prefix, build):
-    root = private_root(prefix / 'control')
-    fd = os.open(root / 'preparation.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+@contextmanager
+def control_lock(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def prepare_runtime(bundle, prefix, build):
+    root = private_root(prefix / 'control')
+    with control_lock(root / 'preparation.lock') as fd:
         return _prepare_runtime(bundle, prefix, build, fd)
-    finally:os.close(fd)
 
 
 def _prepare_runtime(bundle, prefix, build, lock_fd):
@@ -203,12 +188,9 @@ def _prepare_runtime(bundle, prefix, build, lock_fd):
     releases = private_root(root / 'releases')
     runtime = releases / build
     files = {Path('VERSION.json'): bundle / 'VERSION.json'}
-    for path in (bundle / 'deploy').iterdir():
-        if path.is_file():
-            files[Path('deploy') / path.name] = path
-    for path in (bundle / 'app/relay').rglob('*'):
-        if path.is_file():
-            files[Path('relay') / path.relative_to(bundle / 'app/relay')] = path
+    files.update({Path('deploy') / p.name: p for p in (bundle / 'deploy').iterdir() if p.is_file()})
+    relay = bundle / 'app/relay'
+    files.update({Path('relay') / p.relative_to(relay): p for p in relay.rglob('*') if p.is_file()})
     for path in (bundle / 'app/server').iterdir():
         if path.is_file() and (path.name in ('__init__.py', 'auth.py', 'quote_credentials.py', 'quote_deployment.py') or path.name.startswith('upgrade_')):
             files[Path('server') / path.name] = path
@@ -281,19 +263,7 @@ def _prepare_runtime(bundle, prefix, build, lock_fd):
         prepare_run([str(base), '-m', 'venv', str(root / 'venv')])
         env = {k: v for k, v in os.environ.items() if not k.startswith(('XUNJIA_', 'QB_', 'PIP_', 'PYTHON'))}
         env.update(PIP_NO_INDEX='1', PIP_DISABLE_PIP_VERSION_CHECK='1', PYTHONNOUSERSITE='1')
-        try:
-            prepare_run([str(python), '-m', 'pip', '--version'], env=env)
-        except DeployError:
-            wheels = list((bundle / 'wheels/common').glob('pip-*.whl'))
-            if len(wheels) != 1:
-                raise DeployError('PIP_BOOTSTRAP_MISSING')
-            env['PYTHONPATH'] = str(wheels[0])
-            prepare_run([str(python), '-m', 'pip', 'install', '--no-index', '--no-deps', str(wheels[0])], env=env)
-            env.pop('PYTHONPATH', None)
-        prepare_run([str(python), '-m', 'pip', 'install', '--no-index', '--no-deps',
-             '--find-links=' + str(bundle / 'wheels' / platform.machine()),
-             '--find-links=' + str(bundle / 'wheels/common'), '-r', str(bundle / 'requirements.lock')], env=env, timeout=900)
-        prepare_run([str(python), '-m', 'pip', 'check'], env=env)
+        install_offline_dependencies(bundle, python, env, prepare_run, timeout=900)
         atomic_json(ready, {'requirements_sha256': sha256(bundle / 'requirements.lock'), 'base': str(base.resolve())})
     else:
         saved = json.loads(ready.read_text())
@@ -308,27 +278,27 @@ def _prepare_runtime(bundle, prefix, build, lock_fd):
     return root, runtime
 
 
+def validate_install_mode(mode, business_service):
+    if mode not in ('running', 'full') or mode == 'full' and business_service is None:
+        raise DeployError('CONTROL_INSTALL_MODE_INVALID')
+    if mode == 'full':
+        safe_service(business_service)
+
+
 def install(bundle, prefix, *, config_dir=Path('/etc/nginx'), unit_dir=Path('/etc/systemd/system'),
             mode='running', business_service=None):
-    if mode not in ('running','full') or mode == 'full' and business_service is None:
-        raise DeployError('CONTROL_INSTALL_MODE_INVALID')
-    if mode == 'full':safe_service(business_service)
+    validate_install_mode(mode, business_service)
     prefix=safe_prefix(prefix);root=private_root(prefix/'control')
-    fd=os.open(root/'activation.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
-    try:
-        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    with control_lock(root / 'activation.lock'):
         return _install(bundle,prefix,config_dir=config_dir,unit_dir=unit_dir,mode=mode,business_service=business_service)
-    finally:os.close(fd)
 
 
 def _install(bundle, prefix, *, config_dir=Path('/etc/nginx'), unit_dir=Path('/etc/systemd/system'),
              mode='running', business_service=None):
-    if mode not in ('running','full') or mode == 'full' and business_service is None:
-        raise DeployError('CONTROL_INSTALL_MODE_INVALID')
-    if mode == 'full':safe_service(business_service)
+    validate_install_mode(mode, business_service)
     bundle, prefix = Path(bundle), safe_prefix(prefix)
     version = verify_bundle(bundle)
-    from control_contract import check_installed
+    from control_contract import FROZEN, check_installed
     try:
         check_installed(bundle, prefix)
     except ValueError as exc:
@@ -348,8 +318,7 @@ def _install(bundle, prefix, *, config_dir=Path('/etc/nginx'), unit_dir=Path('/e
     root, runtime = prepare_runtime(bundle, prefix, build)
     # Frozen bootstrap is deliberately outside the selectable candidate tree.
     from control_bootstrap import owner_identity
-    for name, source in {'bootstrap.py': 'control_bootstrap.py', 'bootstrap_lib/common.py': 'common.py',
-                         'bootstrap_lib/mount_xunjia.py': 'mount_xunjia.py'}.items():
+    for name, source in FROZEN.items():
         destination=root/name;data=(bundle/'deploy'/source).read_bytes()
         if destination.parent.resolve()!=destination.parent or destination.is_symlink() or destination.exists() and destination.read_bytes()!=data:
             raise DeployError('CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED')
@@ -458,23 +427,25 @@ def rollback_activation(prefix, root, unit, desired, record):
     run(['/usr/bin/systemctl', 'daemon-reload'], timeout=30)
     if record['active']:
         run(['/usr/bin/systemctl', 'start', UNIT], timeout=45)
-        deadline = time.monotonic() + 30
-        while True:
-            try:
-                probe(prefix, record['installed']['build_id'])
-                break
-            except (OSError, ValueError, DeployError) as exc:
-                if isinstance(exc, DeployError) and exc.code == 'CONTROL_HEALTH_IDENTITY_MISMATCH':
-                    raise
-                if time.monotonic() >= deadline:
-                    raise DeployError('CONTROL_PREVIOUS_HEALTH_UNCONFIRMED') from None
-                time.sleep(.5)
+        await_control(lambda: probe(prefix, record['installed']['build_id']), 'CONTROL_PREVIOUS_HEALTH_UNCONFIRMED')
+
+
+def await_control(check, timeout_code):
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            check()
+            return
+        except (OSError, ValueError, DeployError) as exc:
+            if isinstance(exc, DeployError) and exc.code == 'CONTROL_HEALTH_IDENTITY_MISMATCH':
+                raise
+            if time.monotonic() >= deadline:
+                raise DeployError(timeout_code) from None
+            time.sleep(.5)
 
 
 def activate(bundle, prefix, root, runtime, build, config_dir, unit_dir, *, mode='running', business_service=None):
-    if mode not in ('running','full') or mode == 'full' and business_service is None:
-        raise DeployError('CONTROL_INSTALL_MODE_INVALID')
-    if mode == 'full':safe_service(business_service)
+    validate_install_mode(mode, business_service)
     desired = unit_text(prefix)
     unit = Path(unit_dir) / UNIT
     if unit.is_symlink() or (unit.exists() and unit.read_bytes() != desired):
@@ -496,24 +467,16 @@ def activate(bundle, prefix, root, runtime, build, config_dir, unit_dir, *, mode
     run(['/usr/bin/systemctl', 'daemon-reload'], timeout=30)
     run(['/usr/bin/systemctl', 'enable', UNIT], timeout=30)
     run(['/usr/bin/systemctl', 'restart' if changed else 'start', UNIT], timeout=45)
-    deadline = time.monotonic() + 30
-    while True:
-        try:
-            status = run(['/usr/bin/systemctl', 'show', UNIT], timeout=10)
-            fields = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
-            if (fields.get('Id') != UNIT or fields.get('FragmentPath') != str(unit)
-                    or fields.get('ActiveState') != 'active'
-                    or str(root / 'bootstrap.py') not in fields.get('ExecStart', '')
-                    or not (owns_listener(fields.get('MainPID', '')) or owns_child_listener(fields.get('MainPID', ''), runtime))):
-                raise DeployError('CONTROL_SERVICE_IDENTITY_UNPROVEN')
-            probe(prefix, build)
-            break
-        except (OSError, ValueError, DeployError) as exc:
-            if isinstance(exc, DeployError) and exc.code == 'CONTROL_HEALTH_IDENTITY_MISMATCH':
-                raise
-            if time.monotonic() >= deadline:
-                raise DeployError('CONTROL_SERVICE_NOT_READY') from None
-            time.sleep(.5)
+    def check_running_control():
+        status = run(['/usr/bin/systemctl', 'show', UNIT], timeout=10)
+        fields = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
+        if (fields.get('Id') != UNIT or fields.get('FragmentPath') != str(unit)
+                or fields.get('ActiveState') != 'active'
+                or str(root / 'bootstrap.py') not in fields.get('ExecStart', '')
+                or not (owns_listener(fields.get('MainPID', '')) or owns_child_listener(fields.get('MainPID', ''), runtime))):
+            raise DeployError('CONTROL_SERVICE_IDENTITY_UNPROVEN')
+        probe(prefix, build)
+    await_control(check_running_control, 'CONTROL_SERVICE_NOT_READY')
     binary = mount_xunjia.running_nginx(config_dir)
     root_hash = entry_hash = None
     entry_status = 200; entry_proof = 'available'

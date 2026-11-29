@@ -21,6 +21,7 @@ sys.path.insert(0,str(ROOT))
 from dify.negotiation_v22.cases import cases,review_cases,snapshot,reference_snapshot,FixtureClock
 from dify.negotiation_v22.measurement import (summarize,distribution,analysis_repair_summary,reply_repair_summary,
     calibration_exclusion_reasons,calibration_summary,path_distributions)
+from dify.negotiation_v22.build import contract_sources
 from dify.negotiation_v22.node_code import validate_result
 from server.bond_tools import BondTools
 from server.negotiation.chatflow import ChatflowClient,FlowUnavailable
@@ -67,7 +68,7 @@ def run_case(case,config,timeout,*,stage_budget_seconds=150):
     record.update(policy_revision=policy,previous_expected=case.get('previous_expected'),
                   expected_reference_confirmation=pending)
     try:
-        clients={stage:ChatflowClient(config['source']['base_url'],config['apps'][stage]['key'],stage=stage,timeout=timeout) for stage in ('analysis','reply')}
+        clients={stage:ChatflowClient(config['apps'][stage].get('base_url') or config['source']['base_url'],config['apps'][stage]['key'],stage=stage,timeout=timeout) for stage in ('analysis','reply')}
         class Flows:
             error=None
             def call(self,stage,context):
@@ -272,10 +273,12 @@ def main():
         if case.get('required_history') and args.policy_revision=='latest_quote_confirmation_v1':
             case.update(previous_expected=deepcopy(case['expected']),expected_reference_confirmation=True,reply_kind='CLARIFY')
     args.output.mkdir(parents=True,exist_ok=True)
+    package = ROOT / 'dify/negotiation_v22'
+    contract_files = [package/'prompts.py', package/'build.py', *contract_sources(ROOT)]
     source={**config['source'],'kind':'real_model_with_synthetic_counterparty_cases','concurrency':args.workers,'timeout_seconds':args.timeout,
             'stage_budget_seconds':args.stage_budget_seconds,'lease_seconds':args.stage_budget_seconds+30,
             'apps':{stage:{k:v for k,v in app.items() if k!='key'} for stage,app in config['apps'].items()},
-            'contract_sha256':hashlib.sha256((ROOT/'dify/negotiation_v22/prompts.py').read_bytes()+(ROOT/'dify/negotiation_v22/node_code.py').read_bytes()).hexdigest(),
+            'contract_sha256':hashlib.sha256(b''.join(path.read_bytes() for path in contract_files)).hexdigest(),
             'reference_data':'explicit synthetic public master data, valuation and publication calendar; no customer source connected','external_im_sending':False}
     source['source_manifest_sha256']=manifest['manifest_sha256']
     source['policy_revision']=args.policy_revision

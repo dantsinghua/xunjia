@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import time
 from typing import Any, Callable
-from contextlib import suppress
+from collector import qb_ws, qb_apollo
+from collector.qb_gateway import QuoteAuthenticationError, merge_sid as _merge_sid, validated_token
+from collector.qb_ws import QuoteProtocolError, checked_packet, market_connect, quote_message, subscription_packet
+from server.quote_credentials import resolve_device_id
+from server.quote_io import run_quote_io
 
 
 def _auth_note(exc: BaseException) -> str:
@@ -23,60 +26,6 @@ def _auth_note(exc: BaseException) -> str:
         return "连不上行情认证服务。请检查到 rest.innodealing.com:443 的网络。"
     return "换令牌失败，请检查 Cookie、SID 和设备标识"
 
-
-from collector.qb_gateway import merge_sid as _merge_sid
-from server.quote_credentials import resolve_device_id
-from collector import qb_ws, qb_apollo
-from collector.qb_gateway import QuoteAuthenticationError
-
-
-def validated_token(payload: Any) -> tuple[str, float | None]:
-    """One token contract for the probe and collector; ea is epoch milliseconds."""
-    token = (payload.get('t') or payload.get('token')) if isinstance(payload, dict) else None
-    if not isinstance(token, str) or not token.strip():
-        raise QuoteAuthenticationError('QUOTE_TOKEN_MISSING')
-    expiration = payload.get('ea')
-    if expiration is None:
-        return token, None
-    try:
-        if isinstance(expiration, bool): raise ValueError()
-        deadline = float(expiration) / 1000 - 60
-        if not math.isfinite(deadline): raise ValueError()
-    except (ValueError, TypeError, OverflowError):
-        raise QuoteAuthenticationError('QUOTE_TOKEN_EXPIRY_INVALID') from None
-    if deadline <= time.time():
-        raise QuoteAuthenticationError('QUOTE_TOKEN_EXPIRED')
-    return token, deadline
-
-
-class QuoteProtocolError(ConnectionError):
-    """Sanitized protocol stage, never the remote packet body."""
-    def __init__(self, code):
-        self.code=code
-        super().__init__(code)
-
-
-def subscription_packet() -> bytes:
-    groups = [f'{kind}_{broker}' for kind in (1, 5) for broker in (1, 2, 3, 6, 7, 8, 9)]
-    return qb_ws.encode_packet(qb_ws.PT_EVENT, qb_ws.EV_JOIN_GROUP,
-                               qb_ws.encode_join_group(groups), ack_id=1)
-
-
-def checked_packet(raw: bytes) -> dict:
-    packet = qb_ws.decode_packet(raw)
-    if packet['type'] == 6: raise QuoteProtocolError('QUOTE_PROTOCOL_ERROR')
-    if packet['type'] == 3: raise QuoteProtocolError('QUOTE_PROTOCOL_DISCONNECT')
-    return packet
-
-
-def quote_message(packet: dict) -> tuple[int, dict] | None:
-    if packet['type'] != qb_ws.PT_EVENT or packet['eventType'] != qb_ws.EV_GROUP_MESSAGE_NOTIFICATION:
-        return None
-    group = qb_ws.decode_group_message(packet['data'])
-    payload, kind = group['messageContent'], group['messageType']
-    if not payload or kind not in (1, 5): return None
-    row = qb_apollo.parse_push_quote(payload) if kind == 1 else qb_apollo.parse_push_trade(payload)
-    return (kind, row) if row else None
 
 async def probe_quote(
     *,
@@ -97,15 +46,7 @@ async def probe_quote(
     if not cookie or not device_id.strip():
         return {"ok": False, "wss_open": False, "code": "QUOTE_CONFIG_INCOMPLETE", "note": "请先填写 Cookie 和设备标识"}
     try:
-        auth_task = asyncio.create_task(asyncio.to_thread(authenticate, cookie, device_id.strip()))
-        try: tok = await asyncio.shield(auth_task)
-        except asyncio.CancelledError:
-            while not auth_task.done():
-                try: await asyncio.shield(auth_task)
-                except asyncio.CancelledError: continue
-                except Exception: break
-            with suppress(Exception, asyncio.CancelledError): auth_task.result()
-            raise
+        tok = await run_quote_io(authenticate, cookie, device_id.strip())
     except Exception as exc:
         import httpx
         network = isinstance(exc,(httpx.TransportError,TimeoutError,ConnectionError)) or (
@@ -140,7 +81,7 @@ async def probe_quote(
                     received = quote_message(packet) is not None
                 except (ValueError, TypeError, IndexError, KeyError, OverflowError):
                     continue
-                if received or (packet['type'] == 5 and packet['ackId'] == 1):
+                if received or (packet['type'] == qb_ws.PT_ACK and packet['ackId'] == 1):
                     return {"ok": True, "wss_open": True, "subscribed": True,
                             "data_received": received, "code": "QUOTE_DATA_RECEIVED" if received else "QUOTE_SUBSCRIBED",
                             "note": "已收到有效行情推送；测试不入库" if received else "订阅已确认，尚未收到行情数据"}
@@ -152,32 +93,3 @@ async def probe_quote(
         if opened:
             return {"ok": False, "wss_open": False, "code": "QUOTE_WS_DISCONNECTED", "note": "行情 WebSocket 握手后已断开，未通过测试"}
         return {"ok": False, "wss_open": False, "code": "QUOTE_WS_CONNECT_FAILED", "note": "WebSocket 没有连上"}
-
-
-def market_connect(url: str, cookie: str, token: str, open_timeout: float):
-    """按采集器同一套请求头去连。调用方负责退出上下文，测试连接不会常驻。"""
-    import os
-    import urllib.parse
-
-    import websockets
-    from relay.site_egress import websocket_options
-
-    subproto = urllib.parse.quote(token, safe="")
-    options = dict(
-        subprotocols=[subproto],
-        open_timeout=open_timeout,
-        ping_interval=None,
-        max_size=None,
-        additional_headers={
-            "Origin": "https://web.innodealing.com",
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"
-            ),
-            "Cookie": cookie,
-            "Accept-Language": "zh-CN,zh;q=0.9",
-        },
-    )
-    proxy = os.environ.get("QB_WS_PROXY")
-    options.update(websocket_options(url, proxy))
-    return websockets.connect(url, **options)

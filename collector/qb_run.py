@@ -16,11 +16,8 @@ import websockets
 
 from collector import qb_apollo, qb_ws
 from collector.qb_gateway import WS, authenticate, load_creds
+from collector.qb_ws import UA as _UA
 from collector.store import Store
-
-_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-       "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36")
-
 
 async def run(seconds: float | None, brokers: list[int], use_db: bool) -> None:
     cookie, dev = load_creds()
@@ -29,27 +26,21 @@ async def run(seconds: float | None, brokers: list[int], use_db: bool) -> None:
     print(f"[auth] token ok(len {len(token)}), ea={tok.get('ea')}")
     url = qb_ws.ws_url(WS, token)
     store = Store(use_db)
-    groups = [f"1_{b}" for b in brokers] + [f"5_{b}" for b in brokers]
+    groups = qb_ws.quote_groups(brokers)
     stat = {"connect_notif": 0, "group_msg": 0, "quotes": 0, "trades": 0, "other_ev": {}}
     last_log = [time.time()]
 
     # subprotocol = encodeURIComponent(token)
     import os
-    import urllib.parse
-    subproto = urllib.parse.quote(token, safe="")
     # ws 默认直连 innodealing(WSL 可达,实测通);仅 QB_WS_PROXY 显式设置时走代理(需 websockets≥17)
     proxy = os.environ.get("QB_WS_PROXY")
-    kw = dict(subprotocols=[subproto], open_timeout=20, ping_interval=None, max_size=None,
-              additional_headers={
-                  "Origin": "https://web.innodealing.com", "User-Agent": _UA,
-                  "Cookie": cookie, "Accept-Language": "zh-CN,zh;q=0.9"})
+    kw = qb_ws.ws_connect_options(cookie, token, 20, user_agent=_UA)
     if proxy:
         kw["proxy"] = proxy
     print(f"[ws] connecting {WS.split('?')[0]} {'via '+proxy if proxy else '直连'} …")
     async with websockets.connect(url, **kw) as ws:
         print("[ws] open")
-        await ws.send(qb_ws.encode_packet(qb_ws.PT_EVENT, qb_ws.EV_JOIN_GROUP,
-                                          qb_ws.encode_join_group(groups), ack_id=1))
+        await ws.send(qb_ws.join_packet(groups))
         print(f"[ws] JOIN_GROUP 订阅 {len(groups)} 组: {groups}")
 
         async def _hb():
@@ -86,13 +77,12 @@ async def run(seconds: float | None, brokers: list[int], use_db: bool) -> None:
                     if not mc:
                         continue
                     try:
+                        row = qb_apollo.parse_group_payload(mt, mc)
                         if mt == 1:
-                            store.save(qb_apollo.BEST_QUOTES, [qb_apollo.parse_push_quote(mc)])
+                            store.save(qb_apollo.BEST_QUOTES, [row])
                             stat["quotes"] += 1
-                        elif mt == 5:
-                            row = qb_apollo.parse_push_trade(mc)
-                            if row:
-                                store.save(qb_apollo.TRADES, [row]); stat["trades"] += 1
+                        elif mt == 5 and row:
+                            store.save(qb_apollo.TRADES, [row]); stat["trades"] += 1
                     except Exception as e:  # noqa: BLE001
                         print(f"[decode] {gm['groupName']}/{mt} 失败: {type(e).__name__}: {e}")
                 else:
@@ -128,7 +118,7 @@ async def supervise(brokers: list[int], use_db: bool) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=None)
-    ap.add_argument("--brokers", default="1,2,3,6,7,8,9")
+    ap.add_argument("--brokers", default=",".join(map(str, qb_ws.DEFAULT_BROKERS)))
     ap.add_argument("--no-db", action="store_true")
     a = ap.parse_args()
     brokers = [int(x) for x in a.brokers.split(",") if x.strip()]

@@ -6,13 +6,13 @@ import asyncio
 import base64
 from datetime import datetime,timedelta
 from zoneinfo import ZoneInfo
+from typing import Literal
 import io
 import json
 from contextlib import nullcontext
 from fastapi import APIRouter,Body,Query,Request,HTTPException
 from fastapi.responses import Response,StreamingResponse
-from .prices import InvalidFact,number,comparison
-from .service import digest
+from .prices import InvalidFact,Price,number,comparison
 from .store import encoded, native_sent_at
 from .application_store import status_label as label
 from ..market import parse_filter
@@ -95,16 +95,17 @@ def router(service,market,tools,transport,*,collector_selection=None):
     def correct_association(request:Request,message_id:str,body:dict=Body(default_factory=dict)):
         return {'ok':True,'data':store.correct_association(owner(request),body.get('thread_id'),message_id,
             body.get('member_ids'),body.get('expected_revision'),body.get('reason'))}
+    def set_sending(request, allowed, **scope):
+        store.set_sending(owner(request), allowed, **scope)
+        return {'ok': True, 'data': {**scope, 'analysis_enabled': True}}
     @r.post('/negotiation/groups/{group_id}/sending')
     def group_sending(request:Request,group_id:str,body:dict=Body(default_factory=dict)):
         if body.get("allowed") is True:require_online(request)
-        store.set_sending(owner(request),body.get('allowed'),group_id=group_id)
-        return {'ok':True,'data':{'group_id':group_id,'analysis_enabled':True}}
+        return set_sending(request, body.get('allowed'), group_id=group_id)
     @r.post('/negotiation/members/{member_id}/sending')
     def member_sending(request:Request,member_id:str,body:dict=Body(default_factory=dict)):
         if body.get("allowed") is True:require_online(request)
-        store.set_sending(owner(request),body.get('allowed'),member_id=member_id)
-        return {'ok':True,'data':{'member_id':member_id,'analysis_enabled':True}}
+        return set_sending(request, body.get('allowed'), member_id=member_id)
     @r.get('/negotiation/members/{member_id}/context')
     def context(request:Request,member_id:str):return {'ok':True,'data':store.context(owner(request),member_id)}
     @r.get('/negotiation/members/{member_id}/decisions')
@@ -187,9 +188,10 @@ def router(service,market,tools,transport,*,collector_selection=None):
             for p in g['peers']:
                 cp=peers.setdefault(p['thread_id'],{'cp_id':p['peer_uid'],'name':p['peer_uid'],'thread_id':p['thread_id'],'channel':'qidian','bonds':[]})
                 side='ofr' if g['our_side']=='BUY' else 'bid';q=p['quotes'][side];price=q.get('price')
-                compared=comparison(__import__('server.negotiation.prices',fromlist=['Price']).Price.load(price),g['boundary'],our_side=g['our_side']) if price and g['boundary'] else None
+                compared=comparison(Price.load(price),g['boundary'],our_side=g['our_side']) if price and g['boundary'] else None
+                stage = label(g, p)
                 cp['bonds'].append({'session_id':p['member_id'],'group_id':g['group_id'],'code':g['bond_code'],'name':g['plan'].get('name',g['bond_code']),
-                    'state':g['state'],'stage':label(g,p),'quote':label(g,p),'phase':label(g,p),'own_side':g['our_side'],
+                    'state':g['state'],'stage':stage,'quote':stage,'phase':stage,'own_side':g['our_side'],
                     'own_limit':g['boundary']['value'] if g['boundary'] else None,'peer_quote':price.get('value') if price else None,
                     'gap_bp':compared['raw_gap'] if compared and compared['unit']=='BP' else None,'quotes':p['quotes'],
                     'peer_volume_wan':q['volume_wan'],'analysis_pending':p['analysis_pending'],'summary':g['summary'],
@@ -212,7 +214,8 @@ def router(service,market,tools,transport,*,collector_selection=None):
         if cursor:
             try:before=int(base64.urlsafe_b64decode(cursor+'='*(-len(cursor)%4)).decode())
             except Exception:raise InvalidFact('聊天游标无效') from None
-        data=store.raw_page(owner(request),tid,limit=500)
+        # 空页也返回当前修订号。选定游标后再读取正文，保留前后两次账号归属校验。
+        data=store.raw_page(owner(request),tid,limit=0)
         # Pagination is stable on receive sequence; UI ordering stays by native time.
         with store.db.transaction(write=False) as tx:
             query='SELECT ingest_revision FROM xj2_message WHERE thread_id=?';args=[tid]
@@ -250,21 +253,18 @@ def router(service,market,tools,transport,*,collector_selection=None):
         return submission(request,lambda:service.manual_send(owner(request),body.get('uin'),body.get('text'),body.get('request_id')))
     @r.post('/session/{session_id}/takeover')
     def takeover(request:Request,session_id:str):
-        store.set_sending(owner(request),False,member_id=session_id)
-        return {'ok':True,'data':{'member_id':session_id,'analysis_enabled':True}}
+        return set_sending(request, False, member_id=session_id)
     @r.post('/im/inquiry/session/pause')
     def pause(request:Request,body:dict=Body(default_factory=dict)):
         mid=body.get('member_id') or body.get('session_id')
         if not mid:raise InvalidFact('请选择单券对手子会话，不能隐式暂停整个线程')
-        store.set_sending(owner(request),False,member_id=mid)
-        return {'ok':True,'data':{'member_id':mid,'analysis_enabled':True}}
+        return set_sending(request, False, member_id=mid)
     @r.post('/im/inquiry/session/resume')
     def resume(request:Request,body:dict=Body(default_factory=dict)):
         require_online(request)
         mid=body.get('member_id') or body.get('session_id')
         if not mid:raise InvalidFact('请选择需要恢复的单券对手子会话')
-        store.set_sending(owner(request),True,member_id=mid)
-        return {'ok':True,'data':{'member_id':mid,'analysis_enabled':True}}
+        return set_sending(request, True, member_id=mid)
     @r.post('/im/inquiry/status')
     def stop_bond(request:Request,body:dict=Body(default_factory=dict)):
         if body.get('status') not in ('已撤价','已放弃'):raise InvalidFact('不能通过按钮伪造成交或对方报价')
@@ -409,12 +409,17 @@ def router(service,market,tools,transport,*,collector_selection=None):
         who=owner(request);has_binding=store.binding_for(who) is not None
         values=store.preferences(who).get('floors',{}) if has_binding else {}
         return {'ok':True,'data':{'items':[{'code':k,**v} for k,v in values.items()],'bound':has_binding}}
-    def save_floor(who,codes,kind,value):
+    def save_floor(request,codes,kind,value):
+        who=owner(request)
         if kind not in ('bp','yield'):raise InvalidFact('未知底价口径')
         n=number(str(value));codes=list(dict.fromkeys(codes))
         if not 1<=len(codes)<=500:raise InvalidFact('请选择1到500只明确债券')
         with store.write(who) as tx:
-            b=store.require_binding(tx,who);prefs=json.loads(b['config_json']);values=prefs.setdefault('floors',{})
+            b=store.require_binding(tx,who);prefs=json.loads(b['config_json'])
+            # 同一个 owner 的换绑与底价写入串行；等待选券期间过时的请求必须由原账号重新确认。
+            if (request.headers.get('X-Xunjia-Context') or '') != (prefs.get('context_id') or ''):
+                raise HTTPException(409,'底价保存前绑定账号已变化，请刷新后重新选择')
+            values=prefs.setdefault('floors',{})
             for code in codes:
                 values[code]={'kind':kind,'value':str(n),'revision':values.get(code,{}).get('revision',0)+1}
             tx.execute('UPDATE xj2_binding SET config_json=? WHERE owner_id=?',(encoded(prefs),who))
@@ -422,10 +427,10 @@ def router(service,market,tools,transport,*,collector_selection=None):
         return {'ok':True,'data':{'applied':codes,'count':len(codes),'kind':kind,'value':str(n),'active_groups_unchanged':True}}
     @r.post('/im/inquiry/floor')
     def floor(request:Request,body:dict=Body(default_factory=dict)):
-        kind=body.get('kind','bp');return save_floor(owner(request),body.get('codes',[]),kind,body.get('bp') if kind=='bp' else body.get('value'))
+        kind=body.get('kind','bp');return save_floor(request,body.get('codes',[]),kind,body.get('bp') if kind=='bp' else body.get('value'))
     @r.post('/instruction/floor')
     def instruction(request:Request,body:dict=Body(default_factory=dict)):
-        return save_floor(owner(request),list(dict.fromkeys(v['code'] for v in market.resolve(owner(request),body))),'bp',body.get('bp'))
+        return save_floor(request,list(dict.fromkeys(v['code'] for v in market.resolve(owner(request),body))),'bp',body.get('bp'))
     def strategy_view(prefs):
         value=prefs.get('strategy')
         return {'templates':[value] if value else [],'active_template_id':value.get('template_id') if value else None,'system':value.get('system',{}) if value else {},'configured':bool(value)}
@@ -475,7 +480,13 @@ def router(service,market,tools,transport,*,collector_selection=None):
                      ('oo','最优ofr'),('oov','ofr vol（万）'),('oos','最优ofr方'),('val_yield','中债估值')]
         return spreadsheet(rows,columns)
     @r.get('/monitor/export')
-    def export_messages(request:Request,start:str='',end:str='',peer:str=''):
+    def export_messages(request:Request,start:str='',end:str='',peer:str|None=None,scope:Literal['single','all']=Query(...)):
+        # 范围必须来自明确选择，缺少对手不能扩大为导出全部。
+        if any(len(request.query_params.getlist(k)) > 1 for k in ('scope','peer')):
+            raise InvalidFact('请指定唯一导出范围与对手')
+        single = scope == 'single' and peer and peer.strip() == peer
+        if not single and not (scope == 'all' and peer is None):
+            raise InvalidFact('请选择明确的导出对手或全部对手')
         if not start or not end:raise InvalidFact('请选择明确起止日期')
         def stamp(value,last=False):
             d=datetime.fromisoformat(value.replace('Z','+00:00'))
@@ -486,6 +497,9 @@ def router(service,market,tools,transport,*,collector_selection=None):
         if hi<lo:raise InvalidFact('日期范围错误')
         from ..db import stream_rows
         selected=bound(request)
+        requested_context=request.headers.get('X-Xunjia-Context')
+        if requested_context and requested_context != selected.get('context_id'):
+            raise HTTPException(409,'导出前绑定账号已变化，请刷新后重新选择')
         with store.db.transaction(write=False) as tx:
             cuts={}
             for row in tx.execute("SELECT entity_id,data_json FROM xj2_audit WHERE owner_id=? AND kind='workspace_thread_retired'",(owner(request),)).fetchall():
@@ -497,5 +511,9 @@ def router(service,market,tools,transport,*,collector_selection=None):
         rows=stream_rows(store.db,query+' ORDER BY m.occurred_at,m.message_id'+('' if cuts else ' LIMIT 100001'),tuple(params))
         visible=(row for row in rows if row['thread_id'] not in cuts or
             row['ingest_revision']>cuts[row['thread_id']] and not row['historical'])
-        return spreadsheet(islice(visible,100001),[('occurred_at','时间'),('direction','方向'),('text','原文')])
+        response=spreadsheet(islice(visible,100001),[('occurred_at','时间'),('direction','方向'),('text','原文')])
+        current=bound(request)
+        if any(current.get(k) != selected.get(k) for k in ('account_uid','workbench_id','context_id','version')):
+            raise HTTPException(409,'生成导出文件期间绑定账号已变化，请重新导出')
+        return response
     return r

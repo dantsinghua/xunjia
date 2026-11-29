@@ -5,7 +5,7 @@ transport cursors. A submission is never evidence that the native IM sent it.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -15,7 +15,7 @@ import sqlite3
 import stat
 import time
 
-from .receiver_ledger import account_lock, _ReplicaBodies, _ReplicaIdentity, _replica_locked, ReplicaExpired
+from .receiver_ledger import account_lock, _ledger_transaction, _ReplicaBodies, _ReplicaIdentity, _replica_locked, ReplicaExpired
 from relay.protocol import (Binding, Codec, EnvelopeNotReady, EnvelopeRejected, ProtocolError, canonical, digest, envelope,
                             result, token, validate_command, validate_session_reset)
 
@@ -66,13 +66,26 @@ def _retained_ledger(path, owner_scope, file_identity, now, limit):
         replicas=_ReplicaBodies(path,identity,scope)
         replicas.validate_scope(owner_scope,now,limit)
         if 'replica_policy' in tables:
-            policy=db.execute('SELECT identity FROM replica_policy WHERE scope=? AND owner=?',
-                              (scope,identity.owner_user_id)).fetchone()
-            if policy is None or policy[0]!=canonical(owner_scope).decode():
-                raise ProtocolError('REPLICA_OWNER_SCOPE_MISMATCH')
+            replicas.require_policy(db, owner_scope)
     finally:
         db.close()
     return path,replicas,publication,tables
+
+
+@contextmanager
+def _retained_write(path, replicas, owner_scope, file_identity):
+    _retained_file(path,file_identity)
+    db=sqlite3.connect(path.as_uri()+'?mode=rw',uri=True,timeout=30)
+    db.row_factory=sqlite3.Row
+    try:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            _retained_file(path,file_identity)
+            replicas.require_policy(db, owner_scope)
+            yield db
+            _retained_file(path,file_identity)
+    finally:
+        db.close()
 
 
 @contextmanager
@@ -80,23 +93,10 @@ def _retained_metadata(path, owner_scope, file_identity, now, limit):
     path,replicas,_,tables=_retained_ledger(path,owner_scope,file_identity,now,limit)
     if 'replica_policy' not in tables:raise ProtocolError('REPLICA_RETENTION_NOT_OPTED_IN')
     if 'replica_deadline' not in tables:raise ProtocolError('REPLICA_RETENTION_NOT_INITIALIZED')
-    _retained_file(path,file_identity)
-    db=sqlite3.connect(path.as_uri()+'?mode=rw',uri=True,timeout=30)
-    db.row_factory=sqlite3.Row
-    try:
-        with db:
-            # execute() releases its SQLite transaction before the native
-            # callback. Metadata must never wait on that callback's owner lock.
-            db.execute('BEGIN IMMEDIATE')
-            _retained_file(path,file_identity)
-            policy=db.execute('SELECT identity FROM replica_policy WHERE scope=? AND owner=?',
-                              (replicas.scope,replicas.binding.owner_user_id)).fetchone()
-            if policy is None or policy[0]!=canonical(owner_scope).decode():
-                raise ProtocolError('REPLICA_OWNER_SCOPE_MISMATCH')
-            yield db,replicas
-            _retained_file(path,file_identity)
-    finally:
-        db.close()
+    # execute() releases its SQLite transaction before the native
+    # callback. Metadata must never wait on that callback's owner lock.
+    with _retained_write(path, replicas, owner_scope, file_identity) as db:
+        yield db,replicas
 
 
 def register_retained_deadlines(*, path, owner_scope, file_identity, source_deadlines, now):
@@ -121,35 +121,16 @@ def scrub_retained_replicas(*, path, owner_scope, file_identity, source_deadline
     if 'replica_policy' not in tables:return counts
     if 'replica_provenance' not in tables:
         counts['unverified']=1;return counts
-    scope,identity=replicas.scope,replicas.binding
-    columns=(('tx_event','data'),('tx_message','data'),('tx_publication','data'),
-             ('tx_packet','blob'),('ip_delivery','blob'),('fg_download','blob')) if publication else (
-             ('rx_command','command_json'),('rx_deferred','data'))
-    with replicas.lock():
-        _retained_file(path,file_identity)
-        db=sqlite3.connect(path.as_uri()+'?mode=rw',uri=True,timeout=30)
-        db.row_factory=sqlite3.Row
-        try:
-            with db:
-                db.execute('BEGIN IMMEDIATE')
-                _retained_file(path,file_identity)
-                policy=db.execute('SELECT identity FROM replica_policy WHERE scope=? AND owner=?',
-                                  (scope,identity.owner_user_id)).fetchone()
-                if policy is None or policy[0]!=canonical(owner_scope).decode():
-                    raise ProtocolError('REPLICA_OWNER_SCOPE_MISMATCH')
-                replicas.register(db,source_deadlines,now)
-                for table,column in columns:
-                    for row in replicas.scan(db,table,column,limit):
-                        raw=row[column]
-                        if not raw:continue
-                        source=replicas.proven_source(db,table,row['replica_rowid'],raw)
-                        if source is None:
-                            counts['unverified']+=1;continue
-                        data=None if column=='blob' else json.loads(raw)
-                        replicas.scrub_one(db,table,column,row,source,data,now,limit,counts)
-                _retained_file(path,file_identity)
-        finally:
-            db.close()
+    with replicas.lock(), _retained_write(path, replicas, owner_scope, file_identity) as db:
+        replicas.register(db,source_deadlines,now)
+        for table, column, row in replicas.body_rows(db, publication=publication, limit=limit):
+            raw=row[column]
+            if not raw:continue
+            source=replicas.proven_source(db,table,row['replica_rowid'],raw)
+            if source is None:
+                counts['unverified']+=1;continue
+            data=None if column=='blob' else json.loads(raw)
+            replicas.scrub_one(db,table,column,row,source,data,now,limit,counts)
     return counts
 
 
@@ -169,6 +150,8 @@ class _Store:
             CREATE TABLE IF NOT EXISTS tx_message(scope TEXT,kind TEXT,id TEXT,fingerprint TEXT,data TEXT,acked INTEGER DEFAULT 0,PRIMARY KEY(scope,kind,id));
             CREATE TABLE IF NOT EXISTS tx_source(token TEXT PRIMARY KEY,scope TEXT,stream TEXT,epoch TEXT,position INTEGER,kind TEXT,id TEXT,acked INTEGER,reason TEXT,UNIQUE(scope,stream,epoch,position));
             CREATE TABLE IF NOT EXISTS tx_cursor(scope TEXT,stream TEXT,epoch TEXT,position INTEGER,PRIMARY KEY(scope,stream,epoch));
+            CREATE INDEX IF NOT EXISTS tx_pending_control ON tx_message(scope,kind,json_extract(data,'$.peer_id')) WHERE acked=0 AND kind IN ('cancel','session_reset');
+            CREATE INDEX IF NOT EXISTS tx_pending_source ON tx_source(scope,stream,kind,id) WHERE acked=0;
             CREATE TABLE IF NOT EXISTS tx_event_route(scope TEXT,id TEXT,route TEXT,uploaded INTEGER DEFAULT 0,PRIMARY KEY(scope,id,route));
             CREATE TABLE IF NOT EXISTS tx_event(scope TEXT,id TEXT,seq INTEGER,original_hash TEXT,data TEXT,uploaded INTEGER DEFAULT 0,replay INTEGER DEFAULT 0,PRIMARY KEY(scope,id),UNIQUE(scope,seq));
             CREATE TABLE IF NOT EXISTS tx_event_control(scope TEXT,id TEXT,data TEXT,PRIMARY KEY(scope,id));
@@ -199,41 +182,29 @@ class _Store:
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             self._replicas.register(db, source_deadlines, now)
-            for table,column in (('tx_event','data'),('tx_message','data'),('tx_publication','data'),
-                                 ('tx_packet','blob'),('ip_delivery','blob'),('fg_download','blob')):
-                for row in self._replicas.scan(db, table, column, limit):
-                    raw=row[column]
-                    if not raw:continue
-                    if column == 'blob':
-                        try:
-                            data=self.codec._authenticated(bytes(raw))
-                            self.codec._validate(data, allow_expired=True)
-                        except (EnvelopeRejected, EnvelopeNotReady):
-                            counts['unverified']+=1;continue
-                        source=self._replicas.source(data)
-                    else:
-                        data=json.loads(raw)
-                        if data.get('_replica_expired'):continue
-                        source='event:'+row['id'] if table=='tx_event' else self._replicas.source(data)
-                    if column=='blob':
-                        self._replicas.record(db,table,row['replica_rowid'],raw,source)
-                    self._replicas.scrub_one(db,table,column,row,source,data,now,limit,counts)
+            for table, column, row in self._replicas.body_rows(db, publication=True, limit=limit):
+                raw=row[column]
+                if not raw:continue
+                if column == 'blob':
+                    try:
+                        data=self.codec._authenticated(bytes(raw))
+                        self.codec._validate(data, allow_expired=True)
+                    except (EnvelopeRejected, EnvelopeNotReady):
+                        counts['unverified']+=1;continue
+                    source=self._replicas.source(data)
+                    self._replicas.record(db,table,row['replica_rowid'],raw,source)
+                else:
+                    data=json.loads(raw)
+                    if data.get('_replica_expired'):continue
+                    source='event:'+row['id'] if table=='tx_event' else self._replicas.source(data)
+                self._replicas.scrub_one(db,table,column,row,source,data,now,limit,counts)
         self._replicas._retention_active = True
         return counts
 
     @contextmanager
     def db(self):
-        db = sqlite3.connect(self.path, timeout=30)
-        db.row_factory = sqlite3.Row
-        db.execute('PRAGMA synchronous=FULL')
-        try:
+        with _ledger_transaction(self.path) as db:
             yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
     @_replica_locked
     def packet(self, identity, data, codec, *, retained_media_refs=()):
@@ -359,6 +330,17 @@ class _Store:
                 if row['fingerprint']!=fp or row['route']!=route:
                     raise ProtocolError('已有命令不能换正文或静默换路')
                 return result(command,row['status'],row['evidence'])
+            if op == 'query':
+                # Adopt every old bucket conservatively in the same claim transaction.
+                # Even a pre-upload crash is not proof that another query is safe.
+                legacy=db.execute("SELECT * FROM tx_outbox WHERE scope=? AND id=? AND op LIKE 'query:%' ORDER BY created",(self.scope,command['command_id'])).fetchall()
+                if legacy:
+                    if any(row['fingerprint']!=fp or row['route']!=route for row in legacy):
+                        raise ProtocolError('已有命令不能换正文或静默换路')
+                    previous=next((row for row in legacy if row['status']=='unknown'),legacy[-1])
+                    db.execute('INSERT INTO tx_outbox VALUES(?,?,?,?,?,?,?,?)',
+                        (self.scope,command['command_id'],op,route,fp,previous['status'],previous['evidence'],previous['created']))
+                    return result(command,previous['status'],previous['evidence'])
             db.execute('INSERT INTO tx_outbox VALUES(?,?,?,?,?,?,?,?)',(self.scope,command['command_id'],op,route,fp,'pending','submission-claimed',now))
         return None
 
@@ -419,7 +401,10 @@ class _Store:
     @_replica_locked
     def stage(self, stream, epoch, position, data=None, reason='', *, download_blob=None):
         source='src_'+hashlib.sha256(f'{self.scope}|{stream}|{epoch}|{position}'.encode()).hexdigest()
-        with self.db() as db:
+        # Only authenticated, durably staged controls participate in the
+        # grant. This short lock is independent of download/network I/O.
+        control = stream == 'file-gateway-collector' and data and data['kind'] in ('cancel','session_reset')
+        with self.control_lock() if control else nullcontext(), self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             existing=db.execute('SELECT kind,id FROM tx_source WHERE token=?',(source,)).fetchone()
             if existing and data and (existing['kind']!=data['kind'] or existing['id']!=data['message_id']):raise EnvelopeRejected('同一源位置事件身份冲突')
@@ -434,9 +419,40 @@ class _Store:
                 self._replicas.record(db,'fg_download',row['seq'],row['blob'],self._replicas.source(data))
         return source
 
+    def control_lock(self):
+        return account_lock(str(self.path) + '.controls', self.binding)
+
+    @contextmanager
+    def execution_gate(self, command):
+        # Keep intake and the receiver's local claim/final permission ordered,
+        # even across processes and across the two separate SQLite files.
+        with self.control_lock():
+            with self.db() as db:
+                rows = db.execute("""SELECT m.data FROM tx_message m
+                    WHERE m.scope=? AND m.acked=0 AND m.kind IN ('cancel','session_reset')
+                    AND (m.kind='session_reset' OR json_extract(m.data,'$.peer_id')=?)
+                    AND EXISTS(SELECT 1 FROM tx_source s WHERE s.scope=m.scope
+                      AND s.stream='file-gateway-collector' AND s.kind=m.kind AND s.id=m.id AND s.acked=0)""",
+                    (self.scope, command['peer_id']))
+                allowed = True
+                for row in rows:
+                    env = json.loads(row['data'])
+                    if self.body_expired(env, db):
+                        continue
+                    control = env['payload']
+                    if (env['kind'] == 'session_reset' or
+                        control.get('context_id') == command.get('context_id') and
+                        control.get('account_epoch', 0) == command.get('account_epoch', 0) and
+                        control['control_version'] >= command['control_version']):
+                        allowed = False
+                        break
+            yield allowed
+
     def pending(self, stream, *, limit=None, prioritize_control=False):
         order = "s.position"
-        if prioritize_control:
+        if stream == 'file-gateway-collector':
+            order = "CASE m.kind WHEN 'session_reset' THEN 0 WHEN 'cancel' THEN 1 ELSE 2 END, s.position"
+        elif prioritize_control:
             # Controls must be selected before the batch bound: an uncommitted
             # image can depend on a manifest received behind a full event batch.
             order = "(m.kind='event'), CASE WHEN m.kind='event' THEN json_extract(m.data,'$.payload.source_seq') END, s.position"
@@ -546,7 +562,6 @@ class _Transport:
         if command['transport']!=self.route:raise ProtocolError('命令与适配器主通道不符')
         now=self.clock()
         identity=command['command_id'] if kind=='command' else kind+'-'+command['command_id']
-        if kind=='query':identity+='-'+str(int(now//30))
         return envelope(self.binding,kind,command,message_id=identity,
                         command_id=command['command_id'],peer_id=command['peer_id'],content_hash=command['content_hash'],
                         control_version=command['control_version'],created_at=now,
@@ -554,7 +569,7 @@ class _Transport:
 
     def _submit(self,command,kind):
         data=self._command(command,kind)
-        operation=kind if kind=='command' else kind+':'+str(int(self.clock()//(30 if kind=='query' else self.envelope_ttl)))
+        operation=kind if kind in ('command','query') else kind+':'+str(int(self.clock()//self.envelope_ttl))
         old=self.store.claim(command,operation,self.route,self.clock())
         if old:
             receipt=self.store.receipt(command)

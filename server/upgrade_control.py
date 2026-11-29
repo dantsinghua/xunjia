@@ -1,7 +1,7 @@
 """Durable operator-triggered upgrades. Downloads are consumed exactly once per job."""
 from __future__ import annotations
 
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import fcntl
 import ast
 import hashlib
@@ -25,6 +25,44 @@ MESSAGES = {
     'failed': '升级未完成，请查看错误码',
     'unknown': '任务结果待核对，已暂停再次同步，避免重复消费或安装',
 }
+
+
+JOB_MESSAGES = {
+    'NO_INTACT_SUPPORTED_BASE_BUNDLE': '自动检查后未找到完整的升级基线，已保留下载包；服务未执行本次升级',
+    'NO_INTACT_CURRENT_BASE_BUNDLE': '自动检查后未找到完整的升级基线，已保留下载包；服务未执行本次升级',
+    'INSTALLED_BUILD_NOT_SUPPORTED': '升级包不支持当前运行版本，服务未执行本次升级',
+    'UPGRADE_ROLLBACK_SUCCEEDED': '升级未成功，已自动恢复旧版并通过健康检查，可继续使用',
+    'UPGRADE_FAILED_OLD_VERSION_HEALTHY': '升级未完成，旧版仍正常运行，可继续使用',
+    'UPGRADE_ROLLBACK_FAILED': '升级未成功，自动恢复未通过检查，请下载诊断日志联系技术支持',
+    'UPGRADE_MULTIPLE_PENDING_PACKAGES': '升级通道存在多个待取包，本次未领取，请联系技术支持整理通道',
+    'UPGRADE_DOWNLOAD_INTERRUPTED_NO_INSTALL': '下载任务已收口，已确认未进入安装；远端投递结果仍待核对，未重放下载',
+}
+
+
+def is_operator(config, owner):
+    return '*' in config['operators'] or owner in config['operators']
+
+
+def require_operator(config, owner, reason='当前登录账号没有升级权限'):
+    if not is_operator(config, owner):
+        raise PermissionError(reason)
+    return config
+
+
+def set_setting(db, key, value):
+    db.execute('INSERT INTO setting VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+               (key, json.dumps(value)))
+
+
+def _job_detail(db, job_id):
+    row = db.execute('SELECT result FROM job WHERE id=?', (job_id,)).fetchone()
+    if row is None:
+        raise ValueError('UPGRADE_JOB_NOT_FOUND')
+    result = json.loads(row[0])
+    return result if isinstance(result, dict) else {}
+
+
+DETAIL_FIELDS = ('phase', 'rollback', 'health', 'previous_build', 'code')
 
 
 class RecoveryBusyError(ValueError):
@@ -81,11 +119,8 @@ class UpgradeStore:
         connection = sqlite3.connect(self.path, timeout=15)
         connection.row_factory = sqlite3.Row
         connection.execute('PRAGMA synchronous=FULL')
-        try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+        with closing(connection), connection:
+            yield connection
 
     @contextmanager
     def lock(self, *, blocking=False, timeout=0):
@@ -137,13 +172,9 @@ class UpgradeStore:
                        [state, time.time(), *fields.values(), job_id])
 
     def detail(self, job_id, **fields):
-        allowed = {'phase', 'rollback', 'health', 'previous_build', 'code'}
-        if set(fields) - allowed:raise ValueError('INVALID_UPGRADE_DETAIL')
+        if not set(fields).issubset(DETAIL_FIELDS):raise ValueError('INVALID_UPGRADE_DETAIL')
         with self.db() as db:
-            row = db.execute('SELECT result FROM job WHERE id=?', (job_id,)).fetchone()
-            if row is None:raise ValueError('UPGRADE_JOB_NOT_FOUND')
-            result = json.loads(row[0])
-            if not isinstance(result, dict):result = {}
+            result = _job_detail(db, job_id)
             result.update(fields)
             db.execute('UPDATE job SET result=?,updated_at=? WHERE id=?',
                        (json.dumps(result), time.time(), job_id))
@@ -155,27 +186,20 @@ class UpgradeStore:
 
     def set(self, key, value):
         with self.db() as db:
-            db.execute('INSERT INTO setting VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                       (key, json.dumps(value)))
+            set_setting(db, key, value)
 
     def recovery_result(self, job_id, recovery, *, state, code, detail=None):
         """Publish recovery, job and detail together, before diagnostic events."""
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT result FROM job WHERE id=?', (job_id,)).fetchone()
-            if row is None:
-                raise ValueError('UPGRADE_JOB_NOT_FOUND')
-            result = json.loads(row[0])
-            if not isinstance(result, dict):
-                result = {}
+            result = _job_detail(db, job_id)
             if detail is not None:
-                if set(detail) - {'phase', 'rollback', 'health', 'previous_build', 'code'}:
+                if not set(detail).issubset(DETAIL_FIELDS):
                     raise ValueError('INVALID_UPGRADE_DETAIL')
                 result.update(detail)
             db.execute('UPDATE job SET state=?,code=?,result=?,updated_at=? WHERE id=?',
                        (state, code, json.dumps(result), time.time(), job_id))
-            db.execute('INSERT INTO setting VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                       ('recovery:' + job_id, json.dumps(recovery)))
+            set_setting(db, 'recovery:' + job_id, recovery)
             if recovery.get('manual_request', {}).get('state') not in ('pending', 'running'):
                 db.execute('DELETE FROM setting WHERE key=? AND value=?',
                            ('manual_recovery_job', json.dumps(job_id)))
@@ -211,6 +235,17 @@ def validate_channel(config):
     if not isinstance(load_pem_public_key(config['public_key'].encode('ascii')), Ed25519PublicKey):
         raise ValueError('UPGRADE_PUBLIC_KEY_INVALID')
     return config
+
+
+def _upgrade_units(job_id):
+    return ('xunjia-upgrade-' + job_id + '.service', 'xunjia-upgrade-apply-' + job_id + '.service')
+
+
+def _unit_quiescent(prefix, unit):
+    from deploy.upgrade_supervisor import unit_status, validate_unit, unit_quiescent
+    status = unit_status(unit)
+    validate_unit(unit, status, prefix)
+    return unit_quiescent(unit, status)
 
 
 class UpgradeControl:
@@ -264,7 +299,7 @@ class UpgradeControl:
     def _settle_download_only(self,store):
         """Called under the operation lock; no download, restore or service action."""
         from .upgrade_barrier import safe_path
-        from deploy.upgrade_supervisor import unit_status,validate_unit,unit_quiescent,InstallerNotStopped
+        from deploy.upgrade_supervisor import InstallerNotStopped
         try:
             with ExitStack() as locks:
                 for name in ('.xunjia-incremental.lock','.xunjia-deploy.lock'):
@@ -288,12 +323,9 @@ class UpgradeControl:
                         if not stage.is_dir() or any(path.name not in ('package.zip','package.zip.partial') or path.is_symlink() for path in stage.iterdir()):continue
                     records=safe_path(self.prefix/'deployments')
                     if records.exists() and any(json.loads(path.read_text()).get('upgrade_job')==job['id'] for path in records.glob('*.json')):continue
-                    ended=True
-                    for unit in ('xunjia-upgrade-'+job['id']+'.service','xunjia-upgrade-apply-'+job['id']+'.service'):
-                        status=unit_status(unit)
-                        validate_unit(unit,status,self.prefix)
-                        if not unit_quiescent(unit,status):ended=False
-                    if not ended:continue
+                    # Recheck both units even when the first one is already active.
+                    ended = [_unit_quiescent(self.prefix, unit) for unit in _upgrade_units(job['id'])]
+                    if not all(ended):continue
                     # Keep the observed phase and original error. This closes
                     # local installation uncertainty, not remote delivery truth.
                     detail.update(code=job['code'],reconciled='download_only_no_install')
@@ -322,7 +354,7 @@ class UpgradeControl:
         if self.prefix is None:
             return result
         if config is not None:
-            result.update(enabled=True, can_upgrade='*' in config['operators'] or owner in config['operators'])
+            result.update(enabled=True, can_upgrade=is_operator(config, owner))
         store = self.store()
         blockers=self._blockers()
         result['blockers']=blockers
@@ -345,24 +377,10 @@ class UpgradeControl:
             result['job'] = {k: job[k] for k in ('id', 'state', 'created_at', 'updated_at', 'target_build')}
             detail = json.loads(job['result'])
             if isinstance(detail, dict) and ('phase' in detail or 'rollback' in detail):
-                result['job']['detail'] = {key: detail[key] for key in
-                    ('phase', 'rollback', 'health', 'previous_build', 'code') if key in detail}
+                result['job']['detail'] = {key: detail[key] for key in DETAIL_FIELDS if key in detail}
             message = ('目标版本已安装，本次未重复安装或执行健康检查' if job['code'] == 'ALREADY_INSTALLED'
                        else MESSAGES[job['state']])
-            if job['code'] in ('NO_INTACT_SUPPORTED_BASE_BUNDLE', 'NO_INTACT_CURRENT_BASE_BUNDLE'):
-                message = '自动检查后未找到完整的升级基线，已保留下载包；服务未执行本次升级'
-            elif job['code'] == 'INSTALLED_BUILD_NOT_SUPPORTED':
-                message = '升级包不支持当前运行版本，服务未执行本次升级'
-            elif job['code'] == 'UPGRADE_ROLLBACK_SUCCEEDED':
-                message = '升级未成功，已自动恢复旧版并通过健康检查，可继续使用'
-            elif job['code'] == 'UPGRADE_FAILED_OLD_VERSION_HEALTHY':
-                message = '升级未完成，旧版仍正常运行，可继续使用'
-            elif job['code'] == 'UPGRADE_ROLLBACK_FAILED':
-                message = '升级未成功，自动恢复未通过检查，请下载诊断日志联系技术支持'
-            elif job['code'] == 'UPGRADE_MULTIPLE_PENDING_PACKAGES':
-                message = '升级通道存在多个待取包，本次未领取，请联系技术支持整理通道'
-            elif job['code'] == 'UPGRADE_DOWNLOAD_INTERRUPTED_NO_INSTALL':
-                message = '下载任务已收口，已确认未进入安装；远端投递结果仍待核对，未重放下载'
+            message = JOB_MESSAGES.get(job['code'], message)
             result['job']['message'] = message + ((' · ' + job['code']) if job['code'] else '')
             recovery = store.get('recovery:' + job['id'], {})
             request_state = recovery.get('manual_request', {}).get('state')
@@ -384,9 +402,7 @@ class UpgradeControl:
         return result
 
     def start(self, owner, *, scheduled_day=None):
-        config = self.configured()
-        if '*' not in config['operators'] and owner not in config['operators']:
-            raise PermissionError('当前登录账号没有升级权限')
+        require_operator(self.configured(), owner)
         store = self.store()
         try:
             with store.lock():
@@ -401,7 +417,7 @@ class UpgradeControl:
                     db.execute('INSERT INTO job(id,state,owner,created_at,updated_at) VALUES(?,?,?,?,?)',
                                (identity, 'queued', owner, now, now))
                     if scheduled_day is not None:
-                        db.execute("INSERT INTO setting VALUES('scheduled_day',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(json.dumps(scheduled_day),))
+                        set_setting(db, 'scheduled_day', scheduled_day)
                 from .upgrade_diagnostics import event
                 event(store, identity, 'queued', 'UPGRADE_QUEUED')
                 self._launch_job(store,identity)
@@ -409,13 +425,17 @@ class UpgradeControl:
             raise ValueError('升级或文件清理正在进行，请稍后重试') from None
         return self.status(owner)
 
+    def _worker_command(self, identity, paths=None):
+        # 新任务和恢复使用同一 unit；启动结果由各自的任务状态机记录。
+        python, worker = self.worker_paths() if paths is None else paths
+        return ['/usr/bin/systemd-run', '--unit=xunjia-upgrade-' + identity,
+                '--property=Type=simple', '--property=UMask=0077',
+                '--property=Restart=on-failure', '--property=RestartSec=3',
+                '--property=KillMode=control-group', '--property=TimeoutStopSec=20',
+                str(python), '-I', '-B', str(worker), '--prefix', str(self.prefix), '--job', identity]
+
     def _launch_job(self,store,identity,paths=None):
-        python,worker=self.worker_paths() if paths is None else paths
-        command=['/usr/bin/systemd-run','--unit=xunjia-upgrade-'+identity,
-                 '--property=Type=simple','--property=UMask=0077',
-                 '--property=Restart=on-failure','--property=RestartSec=3',
-                 '--property=KillMode=control-group','--property=TimeoutStopSec=20',
-                 str(python),'-I','-B',str(worker),'--prefix',str(self.prefix),'--job',identity]
+        command = self._worker_command(identity, paths)
         # The durable job precedes launch; ambiguous launch never creates a new job.
         try:
             completed=subprocess.run(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
@@ -427,9 +447,7 @@ class UpgradeControl:
         """Root-only local admission into the existing supervised upgrade job."""
         if os.geteuid()!=0:raise PermissionError('UPGRADE_LOCAL_ROOT_REQUIRED')
         from relay.upgrade_package import verify_package
-        config=self.configured()
-        if '*' not in config['operators'] and owner not in config['operators']:
-            raise PermissionError('当前登录账号没有升级权限')
+        config = require_operator(self.configured(), owner)
         blob=read_signed_local_package(package_path)
         current=lambda:json.loads((self.prefix/'app/VERSION.json').read_text())['build_id']
         verify_package(blob,config['public_key'].encode('ascii'),config['site_id'],current())
@@ -449,9 +467,7 @@ class UpgradeControl:
         digest=hashlib.sha256(blob).hexdigest()
         store=self.store()
         with store.lock():
-            config=self.configured()
-            if '*' not in config['operators'] and owner not in config['operators']:
-                raise PermissionError('当前登录账号没有升级权限')
+            config = require_operator(self.configured(), owner)
             manifest,_=verify_package(blob,config['public_key'].encode('ascii'),config['site_id'],current())
             with store.db() as db:
                 previous=db.execute('SELECT id,state,code FROM job WHERE package_sha256=? ORDER BY created_at LIMIT 1',(digest,)).fetchone()
@@ -512,11 +528,9 @@ class UpgradeControl:
                         return
                     raise
                 if recovery_owner is not None:
-                    if '*' not in config['operators'] and recovery_owner not in config['operators']:
-                        raise PermissionError('没有升级恢复权限')
+                    require_operator(config, recovery_owner, '没有升级恢复权限')
                 self._settle_download_only(store)
                 selected=recovery_job or manual_job
-                job = store.job(selected) if selected else self._selected_job(store)
                 if manual_job and not store.job(manual_job):
                     store.reject_recovery(manual_job, 'UPGRADE_RECOVERY_JOB_CHANGED')
                     return
@@ -526,6 +540,8 @@ class UpgradeControl:
                         if manual_job:store.reject_recovery(manual_job,'UPGRADE_RECOVERY_JOB_CHANGED')
                         if recovery_job is not None:raise
                         return
+                else:
+                    job = self._selected_job(store)
                 if not job:
                     if recovery_job is not None:
                         raise ValueError('UPGRADE_RECOVERY_JOB_CHANGED')
@@ -544,7 +560,7 @@ class UpgradeControl:
                 manual_pending = manual.get('state') == 'pending'
                 if manual_pending:
                     config = self.configured()
-                    if '*' not in config['operators'] and manual.get('owner') not in config['operators']:
+                    if not is_operator(config, manual.get('owner')):
                         store.reject_recovery(job['id'], 'UPGRADE_RECOVERY_PERMISSION_REVOKED')
                         return
                 elif manual.get('state') == 'rejected' and recovery_job is None:
@@ -558,11 +574,8 @@ class UpgradeControl:
                     raise ValueError('UPGRADE_RECOVERY_NOT_PENDING')
                 if job['state'] not in ACTIVE and not legacy_unknown and not retry_recovery:
                     return
-                from deploy.upgrade_supervisor import unit_status, validate_unit, unit_quiescent
                 unit = 'xunjia-upgrade-' + job['id'] + '.service'
-                status = unit_status(unit)
-                validate_unit(unit, status, self.prefix)
-                if not unit_quiescent(unit, status):
+                if not _unit_quiescent(self.prefix, unit):
                     if manual_pending:
                         store.reject_recovery(job['id'], 'UPGRADE_RECOVERY_BUSY')
                     if recovery_job is not None:
@@ -588,8 +601,7 @@ class UpgradeControl:
                     # continue an interrupted recovery, never a fresh download.
                     with store.db() as db:
                         db.execute("UPDATE job SET state='installing',updated_at=? WHERE id=?", (time.time(), job['id']))
-                        db.execute('INSERT INTO setting VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                                   ('recovery_attempted:' + job['id'], 'true'))
+                        set_setting(db, 'recovery_attempted:' + job['id'], True)
                     job['state'] = 'installing'
                 if job['state'] != 'queued':
                     from deploy.remote_upgrade import recover_interrupted
@@ -599,12 +611,7 @@ class UpgradeControl:
                     else:
                         recover_interrupted(store, self.prefix, job, stage)
                     return
-                python, worker = self.worker_paths()
-                command = ['/usr/bin/systemd-run', '--unit=xunjia-upgrade-' + job['id'],
-                           '--property=Type=simple', '--property=UMask=0077',
-                           '--property=Restart=on-failure', '--property=RestartSec=3',
-                           '--property=KillMode=control-group', '--property=TimeoutStopSec=20',
-                           str(python), '-I', '-B', str(worker), '--prefix', str(self.prefix), '--job', job['id']]
+                command = self._worker_command(job['id'])
                 result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
                 if result.returncode:
                     from .upgrade_diagnostics import event
@@ -617,15 +624,11 @@ class UpgradeControl:
             return
 
     def recover(self, owner, job_id):
-        config = self.configured()
-        if '*' not in config['operators'] and owner not in config['operators']:
-            raise PermissionError('没有升级恢复权限')
+        require_operator(self.configured(), owner, '没有升级恢复权限')
         store = self.store()
         try:
             with store.lock(timeout=2):
-                config = self.configured()
-                if '*' not in config['operators'] and owner not in config['operators']:
-                    raise PermissionError('没有升级恢复权限')
+                require_operator(self.configured(), owner, '没有升级恢复权限')
                 job = store.recovery_target(job_id)
                 if not job:
                     raise ValueError('UPGRADE_RECOVERY_JOB_CHANGED')
@@ -633,31 +636,22 @@ class UpgradeControl:
                 if not (job['state']=='unknown' and job['code']=='UPGRADE_ROLLBACK_FAILED'
                         or recovery.get('state') in ('pending','running')):
                     raise ValueError('UPGRADE_RECOVERY_NOT_PENDING')
-                from deploy.upgrade_supervisor import unit_status, validate_unit, unit_quiescent
-                for unit in ('xunjia-upgrade-' + job_id + '.service',
-                             'xunjia-upgrade-apply-' + job_id + '.service'):
-                    status = unit_status(unit)
-                    validate_unit(unit, status, self.prefix)
-                    if not unit_quiescent(unit, status):
-                        raise RecoveryBusyError('UPGRADE_RECOVERY_BUSY')
+                if not all(_unit_quiescent(self.prefix, unit) for unit in _upgrade_units(job_id)):
+                    raise RecoveryBusyError('UPGRADE_RECOVERY_BUSY')
                 if recovery.get('manual_request', {}).get('state') not in ('pending', 'running'):
                     recovery['manual_request'] = {'owner': owner, 'state': 'pending', 'requested_at': time.time()}
                     with store.db() as db:
                         db.execute('BEGIN IMMEDIATE')
                         db.execute("UPDATE job SET state='unknown',code='UPGRADE_ROLLBACK_FAILED',updated_at=? WHERE id=?",
                                    (time.time(),job_id))
-                        db.execute('INSERT INTO setting VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                                   ('recovery:' + job_id, json.dumps(recovery)))
-                        db.execute('INSERT INTO setting VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                                   ('manual_recovery_job', json.dumps(job_id)))
+                        set_setting(db, 'recovery:' + job_id, recovery)
+                        set_setting(db, 'manual_recovery_job', job_id)
         except BlockingIOError:
             raise RecoveryBusyError('UPGRADE_RECOVERY_BUSY') from None
         return self.status(owner)
 
     def maintain(self):
-        if self.prefix is None:
-            return
-        if not (self.prefix / 'config/upgrade-channel.json').is_file():
+        if self.prefix is None or not (self.prefix / 'config/upgrade-channel.json').is_file():
             return
         store = None
         try:

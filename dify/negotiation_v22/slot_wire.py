@@ -4,7 +4,11 @@ from server.negotiation.text_roles import settlement_literal
 import re
 
 
-def decode_slot_observation(observation, context):
+def slot_candidate_index(context):
+    return {candidate['id']: candidate for candidate in collect_candidates(context)}
+
+
+def decode_slot_observation(observation, context, *, candidate_index=None):
     supplement=isinstance(observation.get('meaning'),dict) and observation['meaning'].get('intent')=='SETTLEMENT'
     if 'meaning' in observation:
         required={'side','slots','meaning'}
@@ -58,7 +62,7 @@ def decode_slot_observation(observation, context):
         raise ValueError('Slot fields only select price, quantity and cash settlement')
     if not isinstance(status,dict) or set(status)-{'assertion','validity','finality'}:
         raise ValueError('Unknown selected state field')
-    indexed = {s['id']:s for s in collect_candidates(context)}
+    indexed = candidate_index() if candidate_index is not None else slot_candidate_index(context)
     changes = dict(status)
     evidence = {field:list(refs) for field in status}
     settlement = None

@@ -4,7 +4,6 @@ Database mutation runs only in the newly installed interpreter. This controller
 uses the standard library and never imports a database driver or old site config.
 """
 from contextlib import contextmanager, ExitStack
-import fcntl
 import hashlib
 import json
 import os
@@ -16,8 +15,8 @@ import subprocess
 import tempfile
 from urllib.parse import urlsplit, unquote
 
-from common import (DeployError, atomic_json, config_fingerprint, effective_env,
-                    fsync_dir, read_env, safe_prefix, safe_service, validate_config,
+from common import (validate_config, DeployError, atomic_json, config_fingerprint, effective_env,
+                    fsync_dir, read_env, safe_prefix, safe_service,
                     verify_bundle)
 
 
@@ -200,17 +199,12 @@ def fresh_upgrade_guard(prefix):
     if not prefix.exists():
         yield
         return
+    from manager import lock_private_file
     with ExitStack() as locks:
         try:
             for path in (prefix / 'state/upgrade/operation.lock', prefix / '.xunjia-incremental.lock'):
-                if path.parent.resolve() != path.parent:raise DeployError('FRESH_UPGRADE_LOCK_UNPROVEN')
-                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-                locks.callback(os.close, fd)
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-                    raise DeployError('FRESH_UPGRADE_LOCK_UNPROVEN')
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_private_file(locks, path, unsafe_parent='FRESH_UPGRADE_LOCK_UNPROVEN',
+                                  unsafe_file='FRESH_UPGRADE_LOCK_UNPROVEN')
         except BlockingIOError:raise DeployError('FRESH_UPGRADE_BUSY') from None
         except OSError:raise DeployError('FRESH_UPGRADE_LOCK_UNPROVEN') from None
         require_upgrade_idle(prefix)
@@ -227,7 +221,7 @@ def plan(manager, *, control_unit_dir=None):
         raise DeployError('FRESH_PACKAGE_PREFIX_OVERLAP')
     version = verify_bundle(bundle)
     values = effective_env(read_env(bundle / 'config/xunjia.env'), prefix, prefix / 'app')
-    validate_config(values, ready=True)
+    validate_config(values, ready=True,config_dir=prefix/"config")
     if urlsplit(values['XUNJIA_DATABASE_URL']).path != '/xunjia_business':
         raise DeployError('FRESH_DATABASE_MUST_BE_XUNJIA_BUSINESS')
     if any('REPLACE_' in value for value in values.values()):
@@ -271,16 +265,9 @@ def plan(manager, *, control_unit_dir=None):
 def fresh_lock(prefix):
     token = hashlib.sha256(str(prefix).encode()).hexdigest()[:16]
     lock = prefix.parent / ('.xunjia-fresh-' + token + '.lock')
-    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise DeployError('DEPLOY_BUSY') from None
+    from manager import deployment_lock
+    with deployment_lock(lock, os.O_NOFOLLOW):
         yield
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
 
 
 def child_step(manager, evidence, name, script, arguments):
@@ -319,11 +306,8 @@ def install_unit(manager):
     target = Path('/etc/systemd/system') / name
     if target.is_symlink():
         raise DeployError('FRESH_UNIT_SYMLINK_FORBIDDEN')
-    prefix = manager.prefix
-    text = (f'[Unit]\nDescription=Xunjia Agent\nAfter=network-online.target\nWants=network-online.target\n'
-            f'[Service]\nType=simple\nUser=root\nGroup=root\nWorkingDirectory={prefix}/app\n'
-            f'ExecStart={prefix}/app/deploy/start.sh\nRestart=on-failure\nRestartSec=3\n'
-            'UMask=0077\nNoNewPrivileges=true\nPrivateTmp=true\n[Install]\nWantedBy=multi-user.target\n')
+    from render_service import service_unit_text
+    text = service_unit_text(manager.prefix)
     fd, temporary = tempfile.mkstemp(prefix='.' + name + '-', dir=target.parent)
     try:
         with os.fdopen(fd, 'w', encoding='ascii') as output:

@@ -19,6 +19,14 @@ function niceBounds(vals: number[], padRatio = 0.12): Bounds {
 }
 
 const yTicks = 4
+function tickValues({ min, max }: Bounds) {
+  return Array.from({ length: yTicks + 1 }, (_, k) => min + (max - min) * k / yTicks)
+}
+function yAxis(bounds: Bounds) {
+  const range = (bounds.max - bounds.min) || 1
+  const yOf = (v: number) => PAD_T + plotH - (v - bounds.min) / range * plotH
+  return { yOf, ticks: tickValues(bounds).map(v => ({ y: yOf(v), val: fmt(v) })) }
+}
 
 /* ---- bar ---- */
 const bar = computed(() => {
@@ -30,11 +38,10 @@ const bar = computed(() => {
   const zoom = lo > 0 && (hi - lo) < hi * 0.35
   const min = zoom ? lo - (hi - lo || hi * 0.1) * 0.6 : Math.min(0, lo)
   const max = hi
-  const range = (max - min) || 1
+  const { yOf, ticks } = yAxis({ min, max })
   const n = s.categories.length, groups = s.series.length
   const groupW = plotW / n
   const barW = Math.min(46, groupW / (groups + 0.6))
-  const yOf = (x: number) => PAD_T + plotH - (x - min) / range * plotH
   const baseline = (min <= 0 && max >= 0) ? 0 : min
   const yBase = yOf(baseline)
   const bars = s.categories.map((cat, i) => {
@@ -49,10 +56,6 @@ const bar = computed(() => {
       }),
     }
   })
-  const ticks = Array.from({ length: yTicks + 1 }, (_, k) => {
-    const val = min + (max - min) * k / yTicks
-    return { y: PAD_T + plotH - (val - min) / range * plotH, val: fmt(val) }
-  })
   return { bars, ticks }
 })
 
@@ -61,19 +64,13 @@ const line = computed(() => {
   const s = props.spec
   if (s.type !== 'line' || !s.categories || !s.series) return null
   const all = s.series.flatMap(se => se.data)
-  const { min, max } = niceBounds(all)
-  const range = (max - min) || 1
+  const { yOf, ticks } = yAxis(niceBounds(all))
   const n = s.categories.length
   const xOf = (i: number) => PAD_L + (n === 1 ? plotW / 2 : i * plotW / (n - 1))
-  const yOf = (v: number) => PAD_T + plotH - (v - min) / range * plotH
-  const lines = s.series.map((se, j) => ({
-    name: se.name, color: se.color || COLORS[j % COLORS.length],
-    points: se.data.map((v, i) => `${xOf(i).toFixed(1)},${yOf(v).toFixed(1)}`).join(' '),
-    dots: se.data.map((v, i) => ({ x: xOf(i), y: yOf(v) })),
-  }))
-  const ticks = Array.from({ length: yTicks + 1 }, (_, k) => {
-    const val = min + (max - min) * k / yTicks
-    return { y: yOf(val), val: fmt(val) }
+  const lines = s.series.map((se, j) => {
+    const dots = se.data.map((v, i) => ({ x: xOf(i), y: yOf(v) }))
+    const points = dots.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')
+    return { name: se.name, color: se.color || COLORS[j % COLORS.length], points, dots }
   })
   const xLabels = s.categories.map((c, i) => ({ x: xOf(i), label: c }))
     .filter((_, i) => n <= 8 || i % Math.ceil(n / 8) === 0)
@@ -85,15 +82,15 @@ const scatter = computed(() => {
   const s = props.spec
   if (s.type !== 'scatter' || !s.points) return null
   const xs = s.points.map(p => p.x), ys = s.points.map(p => p.y)
-  const bx = niceBounds(xs), by = niceBounds(ys)
-  const xr = (bx.max - bx.min) || 1, yr = (by.max - by.min) || 1
+  const bx = niceBounds(xs), { yOf, ticks: yticks } = yAxis(niceBounds(ys))
+  const xr = (bx.max - bx.min) || 1
   const xOf = (v: number) => PAD_L + (v - bx.min) / xr * plotW
-  const yOf = (v: number) => PAD_T + plotH - (v - by.min) / yr * plotH
   const dots = s.points.map((p, i) => ({ x: xOf(p.x), y: yOf(p.y), label: p.label, color: COLORS[i % COLORS.length] }))
-  const yticks = Array.from({ length: yTicks + 1 }, (_, k) => { const val = by.min + (by.max - by.min) * k / yTicks; return { y: yOf(val), val: fmt(val) } })
-  const xticks = Array.from({ length: yTicks + 1 }, (_, k) => { const val = bx.min + (bx.max - bx.min) * k / yTicks; return { x: xOf(val), val: fmt(val) } })
+  const xticks = tickValues(bx).map(v => ({ x: xOf(v), val: fmt(v) }))
   return { dots, yticks, xticks }
 })
+
+const verticalTicks = computed(() => bar.value?.ticks ?? line.value?.ticks ?? scatter.value?.yticks ?? [])
 
 function fmt(v: number): string {
   if (Math.abs(v) >= 100) return v.toFixed(0)
@@ -106,12 +103,12 @@ function fmt(v: number): string {
   <div class="chart">
     <div v-if="spec.title" class="chart-title">{{ spec.title }}</div>
     <svg :viewBox="`0 0 ${W} ${H}`" class="svg" preserveAspectRatio="xMidYMid meet">
+      <g v-for="(t, i) in verticalTicks" :key="spec.type + i">
+        <line :x1="PAD_L" :y1="t.y" :x2="W - PAD_R" :y2="t.y" stroke="rgba(176, 28, 36,.1)" />
+        <text :x="PAD_L - 8" :y="t.y + 3" text-anchor="end" class="axis">{{ t.val }}</text>
+      </g>
       <!-- BAR -->
       <template v-if="bar">
-        <g v-for="(t, i) in bar.ticks" :key="'bt' + i">
-          <line :x1="PAD_L" :y1="t.y" :x2="W - PAD_R" :y2="t.y" stroke="rgba(176, 28, 36,.1)" />
-          <text :x="PAD_L - 8" :y="t.y + 3" text-anchor="end" class="axis">{{ t.val }}</text>
-        </g>
         <g v-for="(g, i) in bar.bars" :key="'bg' + i">
           <rect v-for="(r, j) in g.rects" :key="j" :x="r.x" :y="r.y" :width="r.w" :height="r.h" :fill="r.color" rx="3">
             <title>{{ g.cat }}: {{ r.v }}</title>
@@ -122,10 +119,6 @@ function fmt(v: number): string {
 
       <!-- LINE -->
       <template v-else-if="line">
-        <g v-for="(t, i) in line.ticks" :key="'lt' + i">
-          <line :x1="PAD_L" :y1="t.y" :x2="W - PAD_R" :y2="t.y" stroke="rgba(176, 28, 36,.1)" />
-          <text :x="PAD_L - 8" :y="t.y + 3" text-anchor="end" class="axis">{{ t.val }}</text>
-        </g>
         <text v-for="(x, i) in line.xLabels" :key="'lx' + i" :x="x.x" :y="H - PAD_B + 16" text-anchor="middle" class="axis cat">{{ x.label }}</text>
         <g v-for="(l, i) in line.lines" :key="'ll' + i">
           <polyline :points="l.points" fill="none" :stroke="l.color" stroke-width="2.2" stroke-linejoin="round" />
@@ -135,10 +128,6 @@ function fmt(v: number): string {
 
       <!-- SCATTER -->
       <template v-else-if="scatter">
-        <g v-for="(t, i) in scatter.yticks" :key="'st' + i">
-          <line :x1="PAD_L" :y1="t.y" :x2="W - PAD_R" :y2="t.y" stroke="rgba(176, 28, 36,.1)" />
-          <text :x="PAD_L - 8" :y="t.y + 3" text-anchor="end" class="axis">{{ t.val }}</text>
-        </g>
         <text v-for="(t, i) in scatter.xticks" :key="'sx' + i" :x="t.x" :y="H - PAD_B + 16" text-anchor="middle" class="axis">{{ t.val }}</text>
         <g v-for="(d, i) in scatter.dots" :key="'sd' + i">
           <circle :cx="d.x" :cy="d.y" r="6" :fill="d.color" fill-opacity="0.8" :stroke="d.color" stroke-width="1.2" />

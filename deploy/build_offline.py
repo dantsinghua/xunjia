@@ -33,12 +33,15 @@ def template_is_clean(path):
            'XUNJIA_RUN_BACKGROUND','XUNJIA_QUOTE_SOURCE',
            'XUNJIA_INSTITUTION_CONFIG','XUNJIA_EGRESS_GATEWAY','XUNJIA_MQ_ALLOW_HTTP','XUNJIA_DIFY_URL','XUNJIA_ALLOWED_ORIGINS',
            'XUNJIA_AGGREGATION_PROFILE','XUNJIA_REFERENCE_CONFIG',
+           'XUNJIA_DIFY_MAINTAINERS','XUNJIA_DIFY_ALLOWED_BASES','XUNJIA_QA_ALLOWED_TOOL_BASES',
            'XUNJIA_BOND_CONTEXT_MESSAGES','XUNJIA_DIFY_STAGE_BUDGET_SECONDS','XUNJIA_DIFY_TIMEOUT_SECONDS',
            'XUNJIA_VALUATION_REFRESH_SECONDS','XUNJIA_AUTH_DEV_LOGIN','XUNJIA_DEV_USER_NAME','XUNJIA_DEV_NICK_NAME',
            'QB_CONFIG_DIR','QB_MYSQL_HOST','QB_MYSQL_PORT','QB_MYSQL_USER','QB_MYSQL_DB',
            'QB_DICTIONARY_SOURCE','QB_DICTIONARY_CONFIG','QB_FE_VER',
            'XUNJIA_QUOTE_CACHE','XUNJIA_QUOTE_AUTOSTART','XUNJIA_QT_CONFIG',*secrets}
     if set(values)-known:raise DeployError('UNKNOWN_TEMPLATE_FIELD')
+    if any(values.get(k) for k in ('XUNJIA_DIFY_MAINTAINERS','XUNJIA_DIFY_ALLOWED_BASES','XUNJIA_QA_ALLOWED_TOOL_BASES')):
+        raise DeployError('TEMPLATE_CONTAINS_SITE_CONFIG')
     if values.get('XUNJIA_RUN_BACKGROUND')!='1':
         raise DeployError('TEMPLATE_BACKGROUND_DISABLED')
     if any(values.get(k,'0')!='0' for k in ('XUNJIA_AUTH_DEV_LOGIN','XUNJIA_QUOTE_AUTOSTART')):
@@ -69,31 +72,29 @@ def input_files(root):
                 files[source.relative_to(root).as_posix()]=source
     # The mount entrypoint requires these exact templates. Do not package arbitrary
     # operator/site .conf files from the checkout.
-    if (root/'deploy/mount_xunjia.py').is_file():
-        for name in ('nginx-xunjia-map.conf','nginx-xunjia-locations.conf'):
-            source=root/'deploy'/name
-            if source.is_symlink() or not source.is_file():
-                raise DeployError('XUNJIA_MOUNT_CONFIG_MISSING','deploy/'+name)
-            files['deploy/'+name]=source
-    if (root/'deploy/install_upgrade_control.py').is_file():
-        for name in ('upgrade-recovery.html', 'nginx-xunjia-locations.legacy.conf'):
-            source=root/'deploy'/name
-            if source.is_symlink() or not source.is_file():
-                raise DeployError('UPGRADE_CONTROL_ASSET_MISSING','deploy/'+name)
-            files['deploy/'+name]=source
-    collector_source_manifest=root/'deploy/collector-qtrade-v22/manifest.json'
-    if collector_source_manifest.is_file():
-        files['deploy/collector-qtrade-v22/manifest.json']=collector_source_manifest
-    for name in ('requirements.lock','requirements-dev.lock','config/xunjia.env.example',
-                 'config/README.md','config/institution-connection.example.json'):
-        files[name]=root/name
-    auth_template=root/'config/institution-auth.example.yaml'
-    if auth_template.is_file():files['config/institution-auth.example.yaml']=auth_template
-    for name in ('bond-dictionary.mysql.example.json','bond-dictionary.file.example.json','qt-connection.example.json'):
-        path=root/'config'/name
-        if path.is_file():
-            if name=='qt-connection.example.json':validate_qt_template(path)
-            files['config/'+name]=path
+    assets = (
+        ('mount_xunjia.py', ('nginx-xunjia-map.conf', 'nginx-xunjia-locations.conf'), 'XUNJIA_MOUNT_CONFIG_MISSING'),
+        ('install_upgrade_control.py', ('upgrade-recovery.html', 'nginx-xunjia-locations.legacy.conf'), 'UPGRADE_CONTROL_ASSET_MISSING'),
+    )
+    for entry, names, error in assets:
+        if (root / 'deploy' / entry).is_file():
+            for name in names:
+                source = root / 'deploy' / name
+                if source.is_symlink() or not source.is_file():
+                    raise DeployError(error, 'deploy/' + name)
+                files['deploy/' + name] = source
+    required = ('requirements.lock', 'requirements-dev.lock', 'config/xunjia.env.example',
+                'config/README.md', 'config/institution-connection.example.json')
+    inputs = ('deploy/collector-qtrade-v22/manifest.json', *required, 'config/institution-auth.example.yaml',
+              'config/bond-dictionary.mysql.example.json', 'config/bond-dictionary.file.example.json',
+              'config/qt-connection.example.json')
+    for name in inputs:
+        path = root / name
+        if name not in required and not path.is_file():
+            continue
+        if name == 'config/qt-connection.example.json':
+            validate_qt_template(path)
+        files[name] = path
     measured=root/'config/aggregation-profile.measured.json'
     provenance=root/'config/aggregation-measurement.json'
     if measured.is_file()!=provenance.is_file():
@@ -113,11 +114,9 @@ def input_files(root):
     # The deployable regression suite intentionally does NOT need web/src, Node or esbuild.
     for name in ('conftest.py','institution_test_support.py','tls_material.py'):
         files['tests/'+name]=root/'tests'/name
-    for source in sorted((root/'tests/release').glob('*.py')):
-        files['tests/release/'+source.name]=source
-    for folder in ('cutover','negotiation','benchmarks'):
-        for source in sorted((root/'tests'/folder).glob('*.py')):
-            files['tests/'+folder+'/'+source.name]=source
+    for folder in ('release', 'cutover', 'negotiation', 'benchmarks'):
+        for source in sorted((root / 'tests' / folder).glob('*.py')):
+            files[source.relative_to(root).as_posix()] = source
     for name in ('test_oceanbase_schema_sql_20261015.py',
                  'test_public_market_tools_20261016.py'):
         files['tests/acceptance/'+name]=root/'tests/acceptance'/name
@@ -126,14 +125,17 @@ def validate_quote_runtime(files):
     # Validate the payload itself; imports from the build checkout can hide omissions.
     required=('__init__.py','managed_session.py','qb_gateway.py','qb_sign.py',
               'qb_ws.py','qb_apollo.py','pb_raw.py','store.py')
-    for name in required:
-        path=files.get('app/collector/'+name)
-        if path is None or not path.is_file() or path.is_symlink():
-            raise DeployError('QUOTE_RUNTIME_MISSING','app/collector/'+name)
+    if 'app/collector/bond_dictionary.py' in files:
+        required += ('bond_dictionary_sources.py',)
+    def require_files(names, error):
+        for name in names:
+            path = files.get(name)
+            if path is None or not path.is_file() or path.is_symlink():
+                raise DeployError(error, name)
+    require_files(('app/collector/' + name for name in required), 'QUOTE_RUNTIME_MISSING')
     if 'app/server/qt_control.py' in files:
-        for name in ('app/collector/qtrade_fix.py','app/server/qt_credentials.py','app/server/qt_quotes.py','config/qt-connection.example.json'):
-            path=files.get(name)
-            if path is None or not path.is_file() or path.is_symlink():raise DeployError('QT_RUNTIME_MISSING',name)
+        require_files(('app/collector/qtrade_fix.py', 'app/collector/qtrade_fix_frame.py', 'app/server/qt_credentials.py',
+                       'app/server/qt_quotes.py', 'config/qt-connection.example.json'), 'QT_RUNTIME_MISSING')
 def validate_arm_runtime(path):
     expected='c2083943c86dbb21ca0211238362fd922de7b0475688f26c135cf5d20a1c2f48'
     if path is None or path.is_symlink() or not path.is_file():raise DeployError('ARM_RUNTIME_MISSING')
@@ -207,6 +209,63 @@ def production_wheels(directory:Path, lock:Path):
     if any(len(paths)!=1 for paths in found.values()):raise DeployError('PRODUCTION_WHEEL_MISSING_OR_DUPLICATE')
     return [found[name][0] for name in sorted(found)]
 
+def collector_files(root: Path, wheel: Path | None, *, require_current=False):
+    """Return the verified runtime artifacts used by both release builders."""
+    from scripts.build_collector_runtime import FILES, VERSION
+    if wheel is None or wheel.is_symlink() or not wheel.is_file():
+        raise DeployError('COLLECTOR_RUNTIME_WHEEL_MISSING')
+    manifest = wheel.with_name('collector-runtime-manifest.json')
+    if manifest.is_symlink() or not manifest.is_file():
+        raise DeployError('COLLECTOR_RUNTIME_MANIFEST_MISSING')
+    evidence = json.loads(manifest.read_text(encoding='utf8'))
+    if evidence.get('wheel', wheel.name) != wheel.name or evidence.get('sha256') != sha256(wheel):
+        raise DeployError('COLLECTOR_RUNTIME_HASH_MISMATCH')
+    hashes = evidence.get('source_hashes')
+    if not isinstance(hashes, dict):
+        raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT')
+    try:
+        with zipfile.ZipFile(wheel) as archive:
+            names = archive.namelist()
+            marker = 'server/_collector_build.py'
+            members = {name for name in names if name.startswith(('server/', 'relay/'))
+                       and name.endswith('.py') and name != marker}
+            current = (require_current or wheel.name.startswith(f'xunjia_collector_runtime-{VERSION}-')
+                       or all((root / name).is_file() for name in FILES))
+            # 旧清单可省略 wheel 名。正式 runtime 的自述元数据必须与外清单及归档一致。
+            if marker in names:
+                try:
+                    declarations = {n.targets[0].id: ast.literal_eval(n.value)
+                                    for n in ast.parse(archive.read(marker)).body if isinstance(n, ast.Assign)
+                                    and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)}
+                except (ValueError, TypeError, SyntaxError) as exc:
+                    raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT', marker) from exc
+                current = current or declarations.get('VERSION') == VERSION
+                if declarations.get('SOURCE_HASHES') != hashes:
+                    raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT', marker)
+            for name in names:
+                if name.endswith('.dist-info/METADATA'):
+                    meta = BytesParser().parsebytes(archive.read(name), headersonly=True)
+                    if (meta.get('Name') or '').replace('_','-').lower() == 'xunjia-collector-runtime':
+                        current = current or meta.get('Version') == VERSION
+                        if marker in names and meta.get('Version') != declarations.get('VERSION'):
+                            raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT', name)
+            if current and set(hashes) != set(FILES):
+                raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT')
+            if members != set(hashes) or (current and marker not in names):
+                raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT')
+            for name, expected in hashes.items():
+                if Path(name).is_absolute() or '..' in Path(name).parts:
+                    raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT')
+                source = root / name
+                if source.is_symlink() or not source.is_file() or sha256(source) != expected:
+                    raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT', name)
+                if hashlib.sha256(archive.read(name)).hexdigest() != expected:
+                    raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT', name)
+    except (KeyError, zipfile.BadZipFile) as exc:
+        raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT', wheel.name) from exc
+    return {'collector-runtime/' + member.name: member for member in (wheel, manifest)}
+
+
 def render_package(output:Path,wheels:Path,arm_runtime:Path|None=None,collector_wheel:Path|None=None,*,minimal_aarch64=False,bootstrap_tools:Path|None=None):
     if output.exists() or output.with_name(output.name+'.sha256').exists():raise DeployError('OUTPUT_ALREADY_EXISTS')
     template_is_clean(ROOT/'config/xunjia.env.example')
@@ -225,18 +284,7 @@ def render_package(output:Path,wheels:Path,arm_runtime:Path|None=None,collector_
     if bootstrap_tools is not None:files.update(bootstrap_tool_files(bootstrap_tools))
     validate_quote_runtime(files)
     frontend=verify_frontend_build(ROOT/'web')
-    if collector_wheel is None or not collector_wheel.is_file():raise DeployError('COLLECTOR_RUNTIME_WHEEL_MISSING')
-    collector_manifest=collector_wheel.parent/'collector-runtime-manifest.json'
-    evidence=json.loads(collector_manifest.read_text(encoding='utf8'))
-    if evidence.get('sha256')!=sha256(collector_wheel):raise DeployError('COLLECTOR_RUNTIME_HASH_MISMATCH')
-    with zipfile.ZipFile(collector_wheel) as wheel:
-        for name,digest in evidence['source_hashes'].items():
-            if name.startswith('/') or '..' in Path(name).parts or sha256(ROOT/name)!=digest:
-                raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT')
-            if hashlib.sha256(wheel.read(name)).hexdigest()!=digest:
-                raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT')
-    files['collector-runtime/'+collector_wheel.name]=collector_wheel
-    files['collector-runtime/collector-runtime-manifest.json']=collector_manifest
+    files.update(collector_files(ROOT, collector_wheel))
     for arch in (('aarch64','common') if minimal_aarch64 else ('x86_64','aarch64','common')):
         candidates=(production_wheels(wheels/arch,ROOT/'requirements.lock') if minimal_aarch64 and arch=='aarch64'
                     else sorted((wheels/arch).glob('pip-*-py3-none-any.whl' if minimal_aarch64 else '*.whl')))
@@ -281,6 +329,7 @@ def render_package(output:Path,wheels:Path,arm_runtime:Path|None=None,collector_
             shutil.copyfile(source,target)
             target.chmod(0o755 if source.suffix=='.sh' or rel=='runtime/tools/busybox-aarch64' else 0o644)
             if sha256(target)!=snapshot[rel]:raise DeployError('SOURCE_CHANGED_DURING_BUILD',rel)
+        collector_files(stage / 'app', stage / version['collector_runtime'])
         if verify_frontend_build(ROOT/'web',stage/'frontend/dist')!=frontend:
             raise DeployError('FRONTEND_CHANGED_DURING_BUILD')
         # Never read, change, or upload root/config/xunjia.env. It may contain real secrets.

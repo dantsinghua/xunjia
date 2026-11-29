@@ -349,7 +349,7 @@ def test_same_uid_http_monitor_cursor_export_and_capacity_start_empty(selection)
     assert s['api'].get('/api/negotiation/capacity').json()['data']['active'] == 0
     chat = s['api'].get('/api/monitor/chat?cp=old-peer&limit=1').json()['data']
     assert chat['messages'] == [] and not chat['hasMore'] and chat['nextCursor'] is None
-    export = s['api'].get('/api/monitor/export?start=2000-01-01&end=2100-01-01')
+    export = s['api'].get('/api/monitor/export?start=2000-01-01&end=2100-01-01&scope=all', headers={"X-Xunjia-Context": s['api'].get("/api/auth/me").json()["data"]["binding"]["context_id"]})
     assert export.status_code == 200, export.text
     assert len(list(load_workbook(BytesIO(export.content), read_only=True).active.values)) == 1
     s['repository'].ingest(OWNER, tid, event_id='new-visible', source_seq=3,
@@ -357,7 +357,7 @@ def test_same_uid_http_monitor_cursor_export_and_capacity_start_empty(selection)
     chat = s['api'].get('/api/monitor/chat?cp=old-peer&limit=1').json()['data']
     assert [item['text'] for item in chat['messages']] == ['new current message']
     assert not chat['hasMore'] and chat['nextCursor'] is None
-    export = s['api'].get('/api/monitor/export?start=2000-01-01&end=2100-01-01')
+    export = s['api'].get('/api/monitor/export?start=2000-01-01&end=2100-01-01&scope=all', headers={"X-Xunjia-Context": s['api'].get("/api/auth/me").json()["data"]["binding"]["context_id"]})
     rows = list(load_workbook(BytesIO(export.content), read_only=True).active.values)
     assert len(rows) == 2 and rows[1][2] == 'new current message'
     for scope in ({'member_id': mid}, {'group_id': gid}):

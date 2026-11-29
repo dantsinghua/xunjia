@@ -1,40 +1,21 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { api, type QaWorkflowState } from '../api'
+import { reactive } from 'vue'
+import { api } from '../api'
+import { useWorkflowSettings } from '../lib/useWorkflowSettings'
 
-const state = ref<QaWorkflowState | null>(null)
-const form = reactive({enabled: false, base_url: '', tool_base_url: '', app_key: ''})
-const busy = ref(false), error = ref(''), notice = ref('')
-let disposed = false
-let controller: AbortController | undefined
-function fill(value: QaWorkflowState) {
-  state.value = value
-  form.enabled = value.enabled; form.base_url = value.base_url; form.tool_base_url = value.tool_base_url
-  form.app_key = ''
-}
-async function downloadDsl() {
-  error.value=''
-  try { await api.qaWorkflowDsl() }
-  catch(e) { error.value=e instanceof Error ? e.message : '工作流下载失败' }
-}
-async function act(save = false) {
-  if (busy.value || disposed || save && !state.value?.available) return
-  busy.value = true; error.value = ''; notice.value = ''
-  controller = new AbortController()
-  const timer = setTimeout(() => controller?.abort(), 20000)
-  try {
-    const response = save
-      ? await api.saveQaWorkflow({...form, expected_revision: state.value?.revision || ''}, controller.signal)
-      : await api.qaWorkflow(controller.signal)
-    if (disposed) return
-    if (!response.ok || !response.data) throw Error(response.hint || '工作流配置读取失败')
-    fill(response.data)
-    if (save) notice.value = '配置已保存。尚未代你导入或发布 Dify 应用；请用只读问题检查实际连通性。'
-  } catch (e) { if (!disposed) error.value = e instanceof Error ? e.message : '工作流配置操作失败' }
-  finally { clearTimeout(timer); busy.value = false; form.app_key = '' }
-}
-onMounted(() => { void act() })
-onBeforeUnmount(() => { disposed = true; controller?.abort() })
+const form = reactive({ enabled: false, base_url: '', tool_base_url: '', app_key: '' })
+const { state, busy, error, notice, fill, act, download: downloadDsl } = useWorkflowSettings(form, {
+  read: signal => api.qaWorkflow(signal),
+  save: (expected_revision, signal) => api.saveQaWorkflow({ ...form, expected_revision }, signal),
+  fill(value) {
+    form.enabled = value.enabled
+    form.base_url = value.base_url
+    form.tool_base_url = value.tool_base_url
+  },
+  download: () => api.qaWorkflowDsl(),
+  saved: '配置已保存。尚未代你导入或发布 Dify 应用；请用只读问题检查实际连通性。',
+  failure: '工作流配置操作失败', invalid: '工作流配置读取失败', downloadError: '工作流下载失败',
+})
 </script>
 
 <template>
@@ -43,6 +24,7 @@ onBeforeUnmount(() => { disposed = true; controller?.abort() })
     <p>使用独立 Dify Workflow 识别闲聊、查券、当日报价和询价意图。询价仍须在问答页策略弹窗选择对手并确认，不修改现有分析 A / 回复 B。</p>
     <p v-if="state" role="status">{{ state.hint }}</p>
     <p v-if="state && !state.available" class="warning">未确定受管安装目录，请先由技术人员配置应用安装前缀。</p>
+    <p v-if="state?.can_manage === false" role="status">当前账号可查看配置，保存变更需要配置维护权限。</p>
     <form @submit.prevent="act(true)">
       <label>Dify API 地址<input v-model="form.base_url" placeholder="https://dify.example/v1" autocomplete="off" :disabled="busy" /></label>
       <label>新工作流 App API Key<input v-model="form.app_key" type="password" autocomplete="new-password" :placeholder="state?.app_key_set ? '已保存，留空保留' : '只填写新 Workflow 的应用密钥'" :disabled="busy" /></label>
@@ -51,7 +33,7 @@ onBeforeUnmount(() => { disposed = true; controller?.abort() })
       <label class="enable"><input v-model="form.enabled" type="checkbox" :disabled="busy" />启用智能问答工作流</label>
       <p class="tip">先导入并发布随包提供的 <code>dify/qa_workflow/workflow.yml</code>，选择已配置模型，再填写新应用密钥。密钥不会回显。</p>
       <div class="actions settings-actions">
-        <button class="btn-primary" type="submit" :disabled="busy || !state?.available">{{ busy ? '正在处理…' : '保存工作流配置' }}</button>
+        <button class="btn-primary" type="submit" :disabled="busy || !state?.available || state.can_manage === false">{{ busy ? '正在处理…' : '保存工作流配置' }}</button>
         <button class="btn-ghost" type="button" :disabled="busy" @click="act()">重新读取</button>
         <button class="btn-ghost" type="button" @click="downloadDsl">下载问答工作流</button>
       </div>

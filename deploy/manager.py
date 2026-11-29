@@ -12,6 +12,7 @@ import platform
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -20,9 +21,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (DeployError, atomic_json, config_fingerprint, effective_env,
+from common import (validate_config, DeployError, atomic_json, config_fingerprint, effective_env,
                     fsync_dir, health_url, load_json, read_env, safe_prefix,
-                    safe_service, sha256, snapshot_payload, validate_config,
+                    safe_service, sha256, snapshot_payload,
                     verify_bundle, verify_payload)
 TERMINAL = {'COMMITTED', 'ABORTED', 'RECOVERED'}
 def run(command: list[str], *, env=None, timeout=240, pass_fds=()) -> str:
@@ -34,6 +35,68 @@ def run(command: list[str], *, env=None, timeout=240, pass_fds=()) -> str:
         # Commands may include application import failures with DSNs. Never echo stderr.
         raise DeployError('SUBPROCESS_FAILED', Path(command[0]).name + ' exit=' + str(result.returncode))
     return result.stdout.strip()
+def lock_private_file(locks, path, *, unsafe_parent, unsafe_file):
+    if path.parent.resolve() != path.parent:
+        raise DeployError(unsafe_parent)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    locks.callback(os.close, fd)
+    mode = os.fstat(fd).st_mode
+    if not stat.S_ISREG(mode) or mode & 0o077:
+        raise DeployError(unsafe_file)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@contextlib.contextmanager
+def deployment_lock(path, nofollow, busy_detail=''):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | nofollow, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DeployError('DEPLOY_BUSY', busy_detail) from None
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def install_offline_dependencies(bundle, python, env, runner, **install_options):
+    pip = [str(python), '-m', 'pip']
+    try:
+        runner([*pip, '--version'], env=env)
+    except DeployError:
+        wheels = list((bundle / 'wheels/common').glob('pip-*.whl'))
+        if len(wheels) != 1:
+            raise DeployError('PIP_BOOTSTRAP_MISSING')
+        env['PYTHONPATH'] = str(wheels[0])
+        runner([*pip, 'install', '--no-index', '--no-deps', str(wheels[0])], env=env)
+        env.pop('PYTHONPATH', None)
+    runner([*pip, 'install', '--no-index', '--no-deps',
+            '--find-links=' + str(bundle / 'wheels' / platform.machine()),
+            '--find-links=' + str(bundle / 'wheels/common'), '-r', str(bundle / 'requirements.lock')],
+           env=env, **install_options)
+    runner([*pip, 'check'], env=env)
+
+
+def process_owns_listener(pid, port):
+    sockets = set()
+    for fd in (Path('/proc') / str(pid) / 'fd').iterdir():
+        try:
+            link = os.readlink(fd)
+        except FileNotFoundError:
+            continue
+        if link.startswith('socket:['):
+            sockets.add(link[8:-1])
+    for name in ('tcp', 'tcp6'):
+        for line in (Path('/proc/net') / name).read_text().splitlines()[1:]:
+            fields = line.split()
+            if (len(fields) > 9 and fields[3] == '0A'
+                    and int(fields[1].split(':')[-1], 16) == int(port) and fields[9] in sockets):
+                return True
+    return False
+
+
 class SystemService:
     def __init__(self, name: str, prefix: Path):
         self.name = safe_service(name)
@@ -49,8 +112,7 @@ class SystemService:
         return subprocess.run(['systemctl','is-active','--quiet',self.name],
                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode == 0
     def validate(self):
-        if not shutil.which('systemctl'): return
-        if not self.exists(): return
+        if not shutil.which('systemctl') or not self.exists(): return
         state=run(['systemctl','show',self.name,'--property=ActiveState','--value'],timeout=10)
         if state not in ('active','inactive','failed'):
             raise DeployError('SERVICE_TRANSITION_IN_PROGRESS')
@@ -68,20 +130,10 @@ class SystemService:
     def owns_listener(self,port):
         pid=self.main_pid()
         if not pid:return False
-        sockets=set()
         try:
-            for fd in (Path('/proc')/str(pid)/'fd').iterdir():
-                try:
-                    link=os.readlink(fd)
-                    if link.startswith('socket:['):sockets.add(link[8:-1])
-                except FileNotFoundError:continue
-            for name in ('tcp','tcp6'):
-                for line in (Path('/proc/net')/name).read_text().splitlines()[1:]:
-                    fields=line.split()
-                    if len(fields)>9 and fields[3]=='0A' and int(fields[1].split(':')[-1],16)==int(port) and fields[9] in sockets:
-                        return True
-        except (OSError,ValueError):return False
-        return False
+            return process_owns_listener(pid, port)
+        except (OSError, ValueError):
+            return False
     def stop(self):
         self.validate()
         from upgrade_supervisor import unit_status, unit_quiescent, InstallerNotStopped
@@ -147,19 +199,11 @@ class Manager:
     def lock(self):
         self.prefix.mkdir(parents=True, exist_ok=True)
         path = self.prefix/'.xunjia-deploy.lock'
-        fd = os.open(path, os.O_CREAT|os.O_RDWR|getattr(os,'O_NOFOLLOW',0), 0o600)
-        try:
-            try: fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except BlockingIOError: raise DeployError('DEPLOY_BUSY', 'another install/rollback/recovery holds the lock') from None
+        with deployment_lock(path, getattr(os, 'O_NOFOLLOW', 0), 'another install/rollback/recovery holds the lock'):
             yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
     def unfinished(self):
-        records = []
-        for path in (self.prefix/'deployments').glob('*.json'):
-            record = load_json(path)
-            if record.get('phase') not in TERMINAL: records.append(record)
-        return records
+        records = (load_json(path) for path in (self.prefix / 'deployments').glob('*.json'))
+        return [record for record in records if record.get('phase') not in TERMINAL]
     def ensure_idle(self):
         if self.unfinished(): raise DeployError('RECOVERY_REQUIRED', 'run 03-recover.sh --apply before another update')
     def link_target(self, path):
@@ -206,7 +250,7 @@ class Manager:
                 values[name] = content
         envfile = next((p/'xunjia.env' for p in paths if (p/'xunjia.env').is_file()), self.bundle/'config/xunjia.env')
         cfg = read_env(envfile)
-        validate_config(cfg)
+        validate_config(cfg,config_dir=envfile.parent)
         return envfile, cfg
     def platform_check(self):
         arch = platform.machine()
@@ -227,7 +271,7 @@ class Manager:
         elif (self.prefix/'app').exists():
             self.validate_legacy()
         return {'integrity':'verified','build_id':version['build_id'],'architecture':arch,
-                'config_source':str(envfile),'configuration_missing':validate_config(cfg),
+                'config_source':str(envfile),'configuration_missing':validate_config(cfg,config_dir=envfile.parent),
                 'service_active':self.service.active(),'database_changes':False}
     def validate_legacy(self):
         app, venv = self.prefix/'app', self.prefix/'venv'
@@ -332,17 +376,7 @@ class Manager:
         env={k:v for k,v in os.environ.items() if not k.startswith(('XUNJIA_','QB_','PIP_'))}
         env.update(PIP_NO_INDEX='1',PIP_DISABLE_PIP_VERSION_CHECK='1',PYTHONNOUSERSITE='1',PYTHONDONTWRITEBYTECODE='1')
         py=venv/'bin/python'
-        try: run([str(py),'-m','pip','--version'],env=env)
-        except DeployError:
-            wheels=list((self.bundle/'wheels/common').glob('pip-*.whl'))
-            if len(wheels)!=1: raise DeployError('PIP_BOOTSTRAP_MISSING')
-            env['PYTHONPATH']=str(wheels[0])
-            run([str(py),'-m','pip','install','--no-index','--no-deps',str(wheels[0])],env=env)
-            env.pop('PYTHONPATH',None)
-        run([str(py),'-m','pip','install','--no-index','--no-deps',
-             '--find-links='+str(self.bundle/'wheels'/platform.machine()),
-             '--find-links='+str(self.bundle/'wheels/common'),'-r',str(self.bundle/'requirements.lock')],env=env)
-        run([str(py),'-m','pip','check'],env=env)
+        install_offline_dependencies(self.bundle, py, env, run)
         env['PYTHONPATH']=str(app)
         run([str(py),'-c','import server.app, relay.file_gateway, relay.protocol; print("ok")'],env=env)
         self.phase(txn,'STAGED')
@@ -415,6 +449,17 @@ class Manager:
     def old_boot(self,cfg):
         try: return read_health(health_url(cfg,'/api/health')).get('boot_id')
         except DeployError: return None
+    def stop_for_switch(self, txn, active, *, pristine_without_systemd=False):
+        if active:
+            txn['service_touched'] = True
+            self.phase(txn, 'STOPPING')
+            self.service.stop()
+        elif hasattr(self.service, 'assert_quiescent') and not pristine_without_systemd:
+            txn['quiescence_required'] = True
+            self.phase(txn, 'STOPPING')
+            self.service.assert_quiescent()
+        self.recover_quote_credentials()
+
     def recover_quote_credentials(self):
         """Deployment EX is held; repair credentials before any old-code start."""
         if self.service.active():raise DeployError('SERVICE_STOP_NOT_CONFIRMED')
@@ -468,8 +513,8 @@ class Manager:
             self.phase(txn,'PREPARING')
             try:
                 sources={str(p):config_fingerprint(p) for p in self.config_sources()}
-                _,cfg=self.candidate_config()
-                if txn['active_before']: validate_config(cfg,ready=True)
+                envfile,cfg=self.candidate_config()
+                if txn['active_before']: validate_config(cfg,ready=True,config_dir=envfile.parent)
                 release=self.prepare_release(txn,version)
                 if sources!={str(p):config_fingerprint(p) for p in self.config_sources()}:
                     raise DeployError('CONFIG_CHANGED_DURING_PREPARATION')
@@ -480,13 +525,7 @@ class Manager:
                 (self.prefix/'state').mkdir(mode=0o700,exist_ok=True)
                 cfg=effective_env(read_env(self.prefix/'config/xunjia.env'),self.prefix,release/'app')
                 oldboot=self.old_boot(cfg) if txn['active_before'] else None
-                if txn['active_before']:
-                    txn['service_touched']=True; self.phase(txn,'STOPPING')
-                    self.service.stop()
-                elif hasattr(self.service, 'assert_quiescent') and not pristine_without_systemd:
-                    txn['quiescence_required']=True; self.phase(txn,'STOPPING')
-                    self.service.assert_quiescent()
-                self.recover_quote_credentials()
+                self.stop_for_switch(txn, txn['active_before'], pristine_without_systemd=pristine_without_systemd)
                 self.migrate_layout(txn)
                 atomic_json(release/'RELEASE.json',{'legacy':False,'build_id':version['build_id'],
                     'release_id':rid,'previous':txn['previous'],'payload':snapshot_payload(release/'app')})
@@ -563,6 +602,15 @@ class Manager:
         except BaseException:
             txn['phase']='RECOVERY_REQUIRED';atomic_json(self.txn_path(txn['id']),txn)
             raise DeployError('RECOVERY_REQUIRED','automatic restoration did not complete; keep the journal') from None
+    def precheck_rollback_runtime(self, previous, active):
+        launcher=previous/'app/deploy/runtime.py'
+        if not launcher.is_file(): raise DeployError('ROLLBACK_RUNTIME_MISSING')
+        env={k:v for k,v in os.environ.items() if not k.startswith(('XUNJIA_','QB_'))}
+        env.update(XUNJIA_PREFIX=str(self.prefix),XUNJIA_CONFIG_FILE=str(self.prefix/'config/xunjia.env'))
+        # Verify the target's actual configuration loader without entering its executable entrypoint.
+        probe=("import runpy,sys; prepare=runpy.run_path(sys.argv[1])['prepare_launch']; "
+               "prepare() if sys.argv[2]=='active' else None")
+        run([str(previous/'venv/bin/python'),'-I','-B','-c',probe,str(launcher),'active' if active else 'stopped'],env=env)
     def rollback(self):
         with self.lock():
             self.ensure_idle(); self.service.validate()
@@ -574,7 +622,9 @@ class Manager:
             self.validate_release(previous)  # Must pass BEFORE stopping anything.
             cfg=read_env(self.prefix/'config/xunjia.env')
             active=self.service.active()
-            if active: validate_config(cfg,ready=True)
+            if active:
+                validate_config(cfg,ready=True,config_dir=self.prefix/'config')
+            self.precheck_rollback_runtime(previous,active)
             rid=time.strftime('%Y%m%d-%H%M%S')+'-rollback-'+uuid.uuid4().hex[:8]
             txn={'id':rid,'operation':'rollback','previous':str(current),'target':str(previous),
                  'active_before':active,'service_touched':False,'switched':False,'phase':'PREPARING'}
@@ -582,12 +632,7 @@ class Manager:
             self.phase(txn,'PREPARING')
             try:
                 oldboot=self.old_boot(cfg) if active else None
-                if active:
-                    txn['service_touched']=True;self.phase(txn,'STOPPING');self.service.stop()
-                elif hasattr(self.service, 'assert_quiescent'):
-                    txn['quiescence_required']=True; self.phase(txn,'STOPPING')
-                    self.service.assert_quiescent()
-                self.recover_quote_credentials()
+                self.stop_for_switch(txn, active)
                 txn['switched']=True;self.phase(txn,'SWITCHING');self.set_current(previous)
                 self.phase(txn,'STARTING')
                 if active:
@@ -619,7 +664,7 @@ class Manager:
             if value.get('service')!='xunjia' or value.get('build_id')!=meta['build_id'] or value.get('release_id')!=meta['release_id']:
                 raise DeployError('HEALTH_WRONG_RELEASE')
         else:
-            validate_config(cfg,ready=True);value=self.check_health(current,cfg)
+            validate_config(cfg,ready=True,config_dir=self.prefix/"config");value=self.check_health(current,cfg)
         return {'status':'liveness_only' if liveness else 'business_ready',
                 'build_id':meta['build_id'],'release_id':meta['release_id'],
                 'automation_ready':value.get('automation_ready',False)}

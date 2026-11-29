@@ -23,10 +23,41 @@ from .settings import Aggregation, Settings
 from .text_roles import non_trading_spans
 def encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+def json_digest(value):
+    """业务事实、命令和回执使用同一份规范 JSON 字节计算摘要。"""
+    return hashlib.sha256(encoded(value).encode()).hexdigest()
+
+
 def identity(value, label="identifier", size=160):
     if not isinstance(value, str) or not value.strip() or len(value) > size or "\x00" in value:
         raise InvalidFact("Invalid " + label)
     return value
+def _required_row(tx, sql, params, missing):
+    row = tx.execute(sql, params).fetchone()
+    if row is None:raise InvalidFact(missing)
+    return dict(row)
+
+
+def rotating_page(tx, query, key, cursor):
+    """Read up to 100 eligible rows in key order, wrapping after the latest known key."""
+    rows = list(tx.execute(query + f'AND {key}>? ORDER BY {key} LIMIT 100', (cursor,)).fetchall())
+    if cursor and len(rows) < 100:
+        rows.extend(tx.execute(query + f'AND {key}<=? ORDER BY {key} LIMIT ?', (cursor, 100-len(rows))).fetchall())
+    return rows
+
+
+def record_audit(tx, audit_id, owner, kind, entity, at, data):
+    tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES(?,?,?,?,?,?)',
+               (audit_id, owner, kind, entity, at, encoded(data)))
+
+
+def decoded_row(row, *fields):
+    item = dict(row)
+    for field in fields:
+        item[field] = json.loads(item.pop(field + '_json'))
+    return item
+
+
 def new_id():
     return uuid.uuid4().hex
 
@@ -41,7 +72,7 @@ def native_delivered(command):
             return False
     elif result.get('conflict') or result.get('native_id_conflict'):
         return False
-    return hashlib.sha256(encoded(json.loads(command['body_json'])).encode()).hexdigest() == command['content_hash']
+    return json_digest(json.loads(command['body_json'])) == command['content_hash']
 
 def native_sent_at(command):
     """Return only a trusted native time consistent with the active decision.
@@ -125,6 +156,8 @@ class Store:
                 reply = reply_wire(parsed)
         message["reply"] = reply
         return message
+    def audit(self,tx,owner,kind,entity,data):
+        record_audit(tx, new_id(), owner, kind, entity, self.clock(), data)
     def initialize(self):
         """Explicit new-schema provisioning; never called by legacy startup."""
         self.db.initialize(statements(mysql=self.db.mysql))
@@ -167,11 +200,13 @@ class Store:
         if reset:return reset['account_epoch']
         binding=tx.execute('SELECT config_json FROM xj2_binding WHERE owner_id=? AND account_uid=?',(owner,account_uid)).fetchone()
         return int(json.loads(binding['config_json']).get('context_epoch',0)) if binding else 0
-    @staticmethod
-    def thread_is_current(tx,thread):
+    _allow_unbound_threads = True
+
+    @classmethod
+    def thread_is_current(cls,tx,thread):
         binding=tx.execute('SELECT account_uid,workbench_id FROM xj2_binding WHERE owner_id=?',(thread['owner_id'],)).fetchone()
         if binding is None:
-            return not tx.execute("SELECT 1 FROM xj2_audit WHERE owner_id=? AND kind='workspace_retired' LIMIT 1",(thread['owner_id'],)).fetchone()
+            return cls._allow_unbound_threads and not tx.execute("SELECT 1 FROM xj2_audit WHERE owner_id=? AND kind='workspace_retired' LIMIT 1",(thread['owner_id'],)).fetchone()
         return thread.get('workbench_id') is not None and (thread['account_uid'],thread['workbench_id'])==(binding['account_uid'],binding['workbench_id'])
     @staticmethod
     def workspace_cut(tx,owner,thread_id):
@@ -209,32 +244,38 @@ class Store:
     def _analysis_pending(self,tx,thread):
         if not self.thread_is_current(tx,thread):return False
         reset=self._account_reset(tx,thread['owner_id'],thread['account_uid'],workbench_id=thread.get('workbench_id') or '')
-        if not reset:return bool(self._eligible_messages(tx,thread,thread['analyzed_revision'],1))
-        if reset['state']!='complete':return False
+        if reset and reset['state']!='complete':return False
         return bool(self._eligible_messages(tx,thread,thread['analyzed_revision'],1))
     def source_before_reset(self,tx,thread,source_seq):
         reset=self._account_reset(tx,thread['owner_id'],thread['account_uid'],workbench_id=thread.get('workbench_id') or '',applied_only=True)
         return bool(reset and type(source_seq) is int and source_seq>0 and source_seq<=json.loads(reset['local_cut_json'])['source_highwater'])
     def _group(self, tx, owner, group_id):
-        row = tx.execute("SELECT * FROM xj2_group WHERE group_id=? AND owner_id=?", (group_id, owner)).fetchone()
-        if row is None:
-            raise InvalidFact("Unknown group for this owner")
-        return dict(row)
+        return _required_row(tx, "SELECT * FROM xj2_group WHERE group_id=? AND owner_id=?",
+                                  (group_id, owner), "Unknown group for this owner")
     def _thread(self, tx, owner, thread_id):
-        row = tx.execute("SELECT * FROM xj2_thread WHERE thread_id=? AND owner_id=?", (thread_id, owner)).fetchone()
-        if row is None:
-            raise InvalidFact("Unknown counterparty thread for this owner")
-        return dict(row)
+        return _required_row(tx, "SELECT * FROM xj2_thread WHERE thread_id=? AND owner_id=?",
+                                  (thread_id, owner), "Unknown counterparty thread for this owner")
     def _member(self, tx, owner, member_id):
-        row = tx.execute("SELECT p.* FROM xj2_peer p JOIN xj2_group g ON g.group_id=p.group_id WHERE p.member_id=? AND g.owner_id=?", (member_id, owner)).fetchone()
-        if row is None:
-            raise InvalidFact("Unknown bond/counterparty member")
-        return dict(row)
+        sql = "SELECT p.* FROM xj2_peer p JOIN xj2_group g ON g.group_id=p.group_id WHERE p.member_id=? AND g.owner_id=?"
+        return _required_row(tx, sql, (member_id, owner), "Unknown bond/counterparty member")
     def _quote(self, tx, member_id, side):
         if side not in ("bid", "ofr"):
             raise InvalidFact("Quote side must be bid or ofr")
         row = tx.execute("SELECT state_json FROM xj2_quote WHERE member_id=? AND side=? ORDER BY revision DESC LIMIT 1", (member_id, side)).fetchone()
         return Quote.load(json.loads(row["state_json"])) if row else Quote(side)
+    def cash_evidence_missing(self, tx, owner, member_id, side, quote=None):
+        quote = quote or self._quote(tx, member_id, side)
+        price = quote.price
+        if price is None or not price.calculation_ref:
+            return False
+        # 后续只更新数量/有效期的修订仍会引用最初的换算，按该券侧反查原分析凭据。
+        rows = tx.execute("""SELECT a.data_json FROM xj2_quote q
+            JOIN xj2_audit a ON a.entity_id=q.analysis_id AND a.owner_id=? AND a.kind='cash_conversion_evidence'
+            WHERE q.member_id=? AND q.side=? AND a.data_json LIKE ?""",
+            (owner, member_id, side, '%' + price.calculation_ref + '%')).fetchall()
+        return not any(item.get('calculation_ref') == price.calculation_ref and item.get('member_id') == member_id
+                       for row in rows for item in json.loads(row['data_json']).get('calculations',[]))
+
     def _save_quote(self, tx, member_id, quote, analysis_id):
         tx.execute("INSERT INTO xj2_quote(quote_id,member_id,side,revision,analysis_id,state_json,created_at) VALUES(?,?,?,?,?,?,?)",
                    (new_id(), member_id, quote.side, quote.revision, analysis_id, encoded(quote.dump()), self.clock()))
@@ -326,8 +367,8 @@ class Store:
                 self._cancel_commands(tx, member_id=mid, reason='ASSOCIATION_CORRECTED')
                 groups.append(member['group_id'])
         self._refresh_groups(tx, owner, groups)
-        tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES(?,?,?,?,?,?)',
-                   (new_id(),owner,'association_corrected',message_id,self.clock(),encoded({'previous':old,'members':member_ids,'reason':reason})))
+        record_audit(tx, new_id(), owner, 'association_corrected', message_id, self.clock(),
+                     {'previous':old,'members':member_ids,'reason':reason})
 
     def correct_association(self, owner, thread_id, message_id, member_ids, expected_revision, reason):
         identity(reason, 'correction reason', 1000)
@@ -448,7 +489,7 @@ class Store:
             raise InvalidFact("Invalid message timestamp")
         payload = dict(event_id=event_id, source_seq=source_seq, text=text, trade_day=trade_day,
                        occurred_at=occurred_at, direction=direction, historical=historical, native_id=native_id, kind=kind,target_event_id=target_event_id)
-        digest = hashlib.sha256(encoded(payload).encode()).hexdigest()
+        digest = json_digest(payload)
         if manual_fence_id:
             identity(manual_fence_id, 'receiver manual fence')
             if type(manual_fence_version) is not int or manual_fence_version < 1:
@@ -500,12 +541,12 @@ class Store:
                 # Claims and pause share the owner lock and survive a later
                 # content INSERT failure. Replays cannot revoke manual resume.
                 facts = {key: value for key, value in payload.items() if key != 'historical'}
-                claims = [('event', event_id, hashlib.sha256(encoded(facts).encode()).hexdigest())]
+                claims = [('event', event_id, json_digest(facts))]
                 if direction == 'out' and native_id:
                     claims.append(('native', native_id, hashlib.sha256(text.encode()).hexdigest()))
                 pending = []; applied = False
                 for scope, key, content in claims:
-                    audit_id = hashlib.sha256(encoded(['manual-control', thread_id, scope, key]).encode()).hexdigest()
+                    audit_id = json_digest(['manual-control', thread_id, scope, key])
                     previous_control = tx.execute('SELECT data_json FROM xj2_audit WHERE audit_id=?', (audit_id,)).fetchone()
                     if previous_control:
                         if json.loads(previous_control['data_json'])['content_hash'] != content:
@@ -514,9 +555,8 @@ class Store:
                     else:
                         pending.append((audit_id, scope, content))
                 for audit_id, scope, content in pending:
-                    tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES(?,?,?,?,?,?)',
-                               (audit_id, owner, 'native_manual_control', thread_id, self.clock(),
-                                encoded({'scope': scope, 'content_hash': content})))
+                    record_audit(tx, audit_id, owner, 'native_manual_control', thread_id, self.clock(),
+                                 {'scope': scope, 'content_hash': content})
                 if not applied:
                     if manual_fence_id and not old_source and not retired_context:
                         tx.execute('UPDATE xj2_thread SET receiver_fence_id=?,receiver_fence_version=? WHERE thread_id=? AND receiver_fence_version<=?',
@@ -641,32 +681,28 @@ class Store:
     @staticmethod
     def _context_thread(tx,member_id):
         return dict(tx.execute('SELECT t.* FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id WHERE p.member_id=?',(member_id,)).fetchone())
+    _HISTORY_SQL = """SELECT m.* FROM xj2_message m
+        JOIN xj2_peer cp ON cp.member_id=? JOIN xj2_group cg ON cg.group_id=cp.group_id
+        WHERE {anchor}m.thread_id=cp.thread_id AND m.ingest_revision<=?
+        AND (m.direction='in' OR m.native_id IS NOT NULL)
+        AND EXISTS (SELECT 1 FROM xj2_scope s JOIN xj2_peer hp ON hp.member_id=s.member_id
+            JOIN xj2_group hg ON hg.group_id=hp.group_id WHERE s.message_id=m.message_id
+            AND hp.thread_id=cp.thread_id AND hg.owner_id=cg.owner_id AND hg.bond_code=cg.bond_code
+            AND {relation})"""
     def _context(self, tx, member_id, through_revision):
         # A new authorization round does not erase actual chat history. Scope
         # history by owner + physical thread + bond, while facts stay per round.
         thread=self._context_thread(tx,member_id)
         clause,args=self._reset_message_filter(tx,thread,'m')
-        rows = tx.execute("""SELECT m.* FROM xj2_message m
-            JOIN xj2_peer cp ON cp.member_id=? JOIN xj2_group cg ON cg.group_id=cp.group_id
-            WHERE m.thread_id=cp.thread_id AND m.ingest_revision<=?
-            AND (m.direction='in' OR m.native_id IS NOT NULL)
-            AND EXISTS (SELECT 1 FROM xj2_scope s JOIN xj2_peer hp ON hp.member_id=s.member_id
-                JOIN xj2_group hg ON hg.group_id=hp.group_id WHERE s.message_id=m.message_id
-                AND hp.thread_id=cp.thread_id AND hg.owner_id=cg.owner_id AND hg.bond_code=cg.bond_code
-                AND s.relation IN ('MENTION','UNRESOLVED','INVALID'))
-            """+clause+" ORDER BY m.occurred_at DESC,m.ingest_revision DESC LIMIT ?",
+        sql = self._HISTORY_SQL.format(anchor="", relation="s.relation IN ('MENTION','UNRESOLVED','INVALID')")
+        rows = tx.execute(sql + clause + " ORDER BY m.occurred_at DESC,m.ingest_revision DESC LIMIT ?",
                           (member_id, through_revision, *args, self.settings.context_messages)).fetchall()
         return [self.message_row(row) for row in reversed(rows)]
     def _history_message(self, tx, member_id, message_id, through_revision, *, allow_invalid=False):
         clause,args=self._reset_message_filter(tx,self._context_thread(tx,member_id),'m')
-        return tx.execute("""SELECT m.* FROM xj2_message m
-            JOIN xj2_peer cp ON cp.member_id=? JOIN xj2_group cg ON cg.group_id=cp.group_id
-            WHERE m.message_id=? AND m.thread_id=cp.thread_id AND m.ingest_revision<=?
-            AND (m.direction='in' OR m.native_id IS NOT NULL)
-            AND EXISTS (SELECT 1 FROM xj2_scope s JOIN xj2_peer hp ON hp.member_id=s.member_id
-                JOIN xj2_group hg ON hg.group_id=hp.group_id WHERE s.message_id=m.message_id
-                AND hp.thread_id=cp.thread_id AND hg.owner_id=cg.owner_id AND hg.bond_code=cg.bond_code
-                AND (s.relation='MENTION' OR (?=1 AND s.relation='INVALID')))"""+clause,
+        # 显式锚点始终限定在本券、本线程；只有修正流程可读取 INVALID 关系。
+        sql = self._HISTORY_SQL.format(anchor="m.message_id=? AND ", relation="(s.relation='MENTION' OR (?=1 AND s.relation='INVALID'))")
+        return tx.execute(sql + clause,
                           (member_id,message_id,through_revision,int(allow_invalid),*args)).fetchone()
     def context(self, owner, member_id, *, anchors=(), through_revision=None):
         """One global last-N window; explicit references are added, not guessed."""
@@ -789,7 +825,7 @@ class Store:
             if len(commands)!=1:continue
             command=commands[0];body=json.loads(command['body_json'])
             if (native_sent_at(command) is None or body['kind']=='MANUAL' or body['text']!=message['text'] or command['native_id']!=message['native_id']
-                    or hashlib.sha256(encoded(body).encode()).hexdigest()!=command['content_hash']):continue
+                    or json_digest(body)!=command['content_hash']):continue
             # Captured native events and command bodies hash different objects.
             # A receipt may reuse an earlier raw row; that raw hash stays intact.
             scoped=[row['member_id'] for row in tx.execute("""SELECT cm.member_id FROM xj2_command_member cm
@@ -845,12 +881,8 @@ class Store:
                 peer['settlement_question']=self._settlement_question(tx,owner,peer)
                 # Informational snapshot only: commit independently checks the
                 # current receipt in its transaction before deriving a day.
-                peer['reconfirm_sent_at'] = None
-                if peer['reconfirm_day'] and peer['reconfirm_command_id']:
-                    sent = tx.execute("SELECT * FROM xj2_command WHERE command_id=? AND member_id=? AND state='SENT'",
-                                      (peer['reconfirm_command_id'], peer['member_id'])).fetchone()
-                    if sent:
-                        peer['reconfirm_sent_at'] = native_sent_at(sent)
+                peer['reconfirm_sent_at'] = (self._reconfirm_sent_at(tx, peer)
+                                             if peer['reconfirm_day'] and peer['reconfirm_command_id'] else None)
             snapshot = {"thread_id": thread_id, "from_revision": thread["analyzed_revision"],
                         "through_revision": through, "messages": raw, "members": peers,
                         "context_messages": self.settings.context_messages,
@@ -879,6 +911,12 @@ class Store:
                 raise StaleDecision("Cannot fail an already committed analysis")
             tx.execute("UPDATE xj2_analysis SET state='RETRY',lease_until=?,result_json=? WHERE analysis_id=?",
                        (self.clock() + retry_after_seconds, encoded({"failure": reason}), analysis_id))
+    @staticmethod
+    def _reconfirm_sent_at(tx, member):
+        row = tx.execute("SELECT * FROM xj2_command WHERE command_id=? AND member_id=? AND state='SENT'",
+                         (member['reconfirm_command_id'], member['member_id'])).fetchone()
+        return native_sent_at(row)
+
     def _evidence(self, tx, member, analysis, changes, evidence, previous):
         for key, refs in evidence.items():
             messages = []
@@ -901,8 +939,8 @@ class Store:
                 if day is not None and (day != group["trade_day"] or not any(m["trade_day"] == day for m in fresh)):
                     raise InvalidFact("Quote confirmation must match this member's current trading date")
                 if day is not None and member["reconfirm_day"]:
-                    command = tx.execute("SELECT * FROM xj2_command WHERE command_id=? AND member_id=? AND state='SENT'", (member["reconfirm_command_id"], member["member_id"])).fetchone()
-                    if native_sent_at(command) is None or not any(self._after_native_question(m, native_sent_at(command)) for m in fresh):
+                    sent_at = self._reconfirm_sent_at(tx, member)
+                    if sent_at is None or not any(self._after_native_question(m, sent_at) for m in fresh):
                         raise InvalidFact("Cross-day confirmation requires an actually sent reconfirmation question and a new reply")
             previous_sequence = -1
             for ref in previous.evidence.get(key, []):
@@ -927,22 +965,28 @@ class Store:
         refs = evidence.get('price')
         if not isinstance(refs, list):
             return observation  # The normal field validator will report malformed evidence.
-        command = tx.execute("SELECT * FROM xj2_command WHERE command_id=? AND member_id=? AND state='SENT'",
-                             (member['reconfirm_command_id'], member['member_id'])).fetchone()
-        if native_sent_at(command) is None:
+        sent_at = self._reconfirm_sent_at(tx, member)
+        if sent_at is None:
             return observation
         fresh = [ref for ref in refs if isinstance(ref, str) and ref in raw_messages
                  and raw_messages[ref]['direction'] == 'in' and not raw_messages[ref]['historical']
                  and raw_messages[ref]['ingest_revision'] > analysis['from_revision']
                  and raw_messages[ref]['trade_day'] == member['reconfirm_day']
-                 and self._after_native_question(raw_messages[ref], command['sent_at'])]
+                 and self._after_native_question(raw_messages[ref], sent_at)]
         if not fresh:
             return observation
         return {**observation, 'changes': {**changes, 'confirmed_day': member['reconfirm_day']},
                 'evidence': {**evidence, 'confirmed_day': list(dict.fromkeys(fresh))}}
 
+    @staticmethod
+    def analysis_digest(scopes, observations, unresolved, corrections, public_results, reconfirm):
+        inputs = [scopes, observations, unresolved or {}, corrections or []]
+        if public_results:inputs.append(public_results)
+        if reconfirm:inputs.append({'reconfirm_current_quotes': True})
+        return json_digest(inputs)
+
     def commit_analysis(self, owner, analysis_id, token, *, scopes, observations, unresolved=None, corrections=None,
-                        public_tool_results=None, reconfirm_current_quotes=False):
+                        public_tool_results=None, reconfirm_current_quotes=False, repair=None, calculations=None):
         """Transaction A: valid facts survive independently of any later reply.
         A malformed observation is reported without discarding valid observations
         for other bonds/sides. The Chatflow's semantic interpretation is NOT
@@ -963,21 +1007,18 @@ class Store:
                     for entry in public_tool_results)):
             raise InvalidFact('Invalid captured public tool results')
         public_tool_results=json.loads(encoded(public_tool_results))
-        inputs=[scopes,observations,unresolved,corrections]
-        # Retain the existing replay digest for analyses without public calls.
-        if public_tool_results:inputs.append(public_tool_results)
-        if reconfirm_current_quotes:inputs.append({'reconfirm_current_quotes': True})
-        digest = hashlib.sha256(encoded(inputs).encode()).hexdigest()
+        digest = self.analysis_digest(scopes,observations,unresolved,corrections,public_tool_results,reconfirm_current_quotes)
+        calculation_hash = json_digest(calculations) if calculations else None
         with self.write(owner) as tx:
             analysis = self._analysis(tx, owner, analysis_id, token)
             if analysis["state"] == "COMMITTED":
                 saved = json.loads(analysis["result_json"])
-                if saved["input_hash"] != digest:
+                if saved["input_hash"] != digest or ('calculation_hash' in saved and saved['calculation_hash'] != calculation_hash):
                     raise InvalidFact("Analysis replay differs from committed facts")
                 return saved
             snapshot = json.loads(analysis["snapshot_json"])
-            raw_ids = {m["message_id"] for m in snapshot["messages"]}
             raw_messages={m['message_id']:m for m in snapshot['messages']}
+            raw_ids = set(raw_messages)
             current_members={p['member_id'] for p in snapshot['members']}
             if set(scopes) != raw_ids or set(unresolved) - raw_ids:
                 raise InvalidFact("Each raw message needs an explicit bond association (possibly empty)")
@@ -1096,6 +1137,17 @@ class Store:
                       "through_revision": analysis["through_revision"], "facts_committed": True}
             if public_tool_results:
                 result['public_tool_results']=public_tool_results
+            # 报价、审计凭据与水位在同一事务提交；重放直接返回已保存的完整结果。
+            if repair is not None:
+                repair = dict(repair)
+                if repair['succeeded'] and ({entry['index'] for entry in rejected}
+                        & {target['index'] for target in repair['targets']}):
+                    repair.update(succeeded=False, repair_error='Repaired evidence was rejected by the final Store contract')
+                result['repair'] = repair
+                self.audit(tx, owner, 'analysis_evidence_repair', analysis_id, repair)
+            if calculations:
+                result['calculation_hash'] = calculation_hash
+                self.audit(tx, owner, 'cash_conversion_evidence', analysis_id, {'calculations': calculations})
             tx.execute("UPDATE xj2_analysis SET state='COMMITTED',result_json=?,committed_at=? WHERE analysis_id=?", (encoded(result), self.clock(), analysis_id))
             return result
     def refresh_valuation(self, owner, group_id, *, valuation, expected_valuation_date, expected_policy_version=None):
@@ -1127,9 +1179,9 @@ class Store:
                        (encoded(boundary),encoded(asdict(valuation)),group_id))
             self._cancel_commands(tx,group_id=group_id,reason='CHINABOND_VALUATION_REFRESHED')
             self._refresh_groups(tx,owner,[group_id])
-            tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES(?,?,?,?,?,?)',
-                (new_id(),owner,'valuation_refreshed',group_id,self.clock(),encoded({'previous':previous,
-                'valuation':asdict(valuation),'boundary':boundary})))
+            record_audit(tx, new_id(), owner, 'valuation_refreshed', group_id, self.clock(),
+                         {'previous':previous,
+                'valuation':asdict(valuation),'boundary':boundary})
             return True
     def rollover(self, owner, group_id, *, trade_day, valuation=None, expected_valuation_date=None):
         """All peers need actual reconfirmation; market data cannot substitute."""

@@ -8,20 +8,20 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 from datetime import datetime
-import fcntl
 import hashlib
 import hmac
 from html import escape
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import secrets
-import sqlite3
 import stat
-import tempfile
 import time
-from urllib.parse import urlsplit
+from deploy.dify_config import can_manage, check_target, paired_key, service_url as _url, target_permitted
+from .db import sqlite_rows
+from .upgrade_config_io import atomic_stream, config_write_lock, read_private_json
 import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo
@@ -47,19 +47,6 @@ def default_config_path():
         if state.is_absolute() and state.name == 'state':prefix = str(state.parent)
     path = Path(prefix) if prefix else None
     return path / 'config/qa-workflow.json' if path and path.is_absolute() and path.resolve() == path else None
-
-
-def _url(value, *, api=False):
-    if not isinstance(value, str) or len(value) > 1000:
-        raise ValueError('工作流地址格式无效')
-    parts = urlsplit(value.strip())
-    if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
-        raise ValueError('工作流地址须为不含凭据及查询参数的完整 HTTP(S) 地址')
-    if any(ord(c) < 33 for c in value.strip()):raise ValueError('工作流地址格式无效')
-    try:parts.port
-    except ValueError:raise ValueError('工作流地址端口无效') from None
-    result = value.strip().rstrip('/')
-    return result + '/v1' if api and not result.endswith('/v1') else result
 
 
 def _finite(value):
@@ -92,13 +79,7 @@ class QAWorkflow:
         defaults = {'enabled': False, 'base_url': base,
                     'tool_base_url': '', 'app_key': '', 'revision': ''}
         if self.path is None or not self.path.exists():return defaults
-        if self.path.resolve() != self.path.absolute():raise WorkflowError('QA_CONFIG_UNSAFE')
-        fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, 'rb') as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > 65536:
-                raise WorkflowError('QA_CONFIG_UNSAFE')
-            value = json.loads(stream.read(65537))
+        value = read_private_json(self.path, limit=65536, unsafe=WorkflowError('QA_CONFIG_UNSAFE'))
         if not isinstance(value, dict):raise WorkflowError('QA_CONFIG_INVALID')
         result = {**defaults, **value}
         if type(result['enabled']) is not bool or not isinstance(result['app_key'], str):raise WorkflowError('QA_CONFIG_INVALID')
@@ -107,13 +88,18 @@ class QAWorkflow:
         if result['enabled'] and (not result.get('capability_secret') or not result['app_key']):raise WorkflowError('QA_CONFIG_INVALID')
         return result
 
+    @staticmethod
+    def _targets_permitted(config):
+        return (target_permitted(config['base_url'],os.environ) and
+                target_permitted(config['tool_base_url'],os.environ,api=False))
+
     def status(self):
         try:config = self._load()
         except (ValueError, OSError, WorkflowError):
             return {'available': self.path is not None, 'enabled': False, 'configured': False,
                     'app_key_set': False, 'base_url': '', 'tool_base_url': '', 'revision': '',
                     'tool_path': TOOL_PATH, 'hint': '工作流配置无法安全读取，请检查配置文件权限。'}
-        configured = bool(config['base_url'] and config['tool_base_url'] and config['app_key'])
+        configured = bool(config['app_key'] and self._targets_permitted(config))
         return {'available': self.path is not None, 'enabled': bool(config['enabled'] and configured),
                 'configured': configured, 'app_key_set': bool(config['app_key']),
                 'base_url': config['base_url'], 'tool_base_url': config['tool_base_url'],
@@ -121,28 +107,27 @@ class QAWorkflow:
                 'hint': '工作流已启用；实际连通性以问答执行结果为准。' if config['enabled'] and configured
                         else '智能问答工作流未启用，当前保留原有只读查券和本人会话查询。'}
 
-    def save(self, body):
+    def save(self, body, *, actor=None):
         if self.path is None:raise ValueError('未确定受管安装目录，请先配置 XUNJIA_PREFIX')
         if self.path.parent.resolve() != self.path.parent.absolute():raise WorkflowError('QA_CONFIG_UNSAFE')
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self.path.parent / '.qa-workflow.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            return self._save(body)
-        finally:os.close(fd)
+        with config_write_lock(self.path.parent / '.qa-workflow.lock'):
+            if actor is not None and not can_manage(actor, os.environ):
+                raise PermissionError('仅配置维护者可以保存工作流')
+            return self._save(body, actor=actor)
 
-    def _save(self, body):
+    def _save(self, body, *, actor=None):
         if not isinstance(body, dict) or set(body) - {'enabled', 'base_url', 'tool_base_url', 'app_key', 'expected_revision'}:
             raise ValueError('工作流配置字段无效')
         old = self._load()
         if body.get('expected_revision') != old['revision']:raise ValueError('工作流配置已变化，请重新读取后保存')
         if type(body.get('enabled')) is not bool:raise ValueError('须明确是否启用工作流')
-        key = body.get('app_key', '')
-        if not isinstance(key, str) or len(key) > 512 or any(ord(c) < 33 for c in key):
-            raise ValueError('应用密钥格式无效')
-        key = key or old['app_key']
         base = _url(body.get('base_url', old['base_url']), api=True)
         tool = _url(body.get('tool_base_url', old['tool_base_url']))
+        if actor is not None:
+            check_target(base,old['base_url'],os.environ)
+            check_target(tool,old['tool_base_url'],os.environ,api=False)
+        key = paired_key(base,old['base_url'],body.get('app_key',''),old['app_key'])
         if body['enabled'] and not key:raise ValueError('启用前请填写新工作流的 App API Key')
         value = {'enabled': body['enabled'], 'base_url': base, 'tool_base_url': tool, 'app_key': key,
                  'revision': secrets.token_hex(16),
@@ -150,15 +135,10 @@ class QAWorkflow:
         if self.path.parent.resolve() != self.path.parent.absolute() or self.path.is_symlink():
             raise WorkflowError('QA_CONFIG_UNSAFE')
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd, name = tempfile.mkstemp(prefix='.qa-workflow-', dir=self.path.parent)
-        temporary = Path(name)
-        try:
-            with os.fdopen(fd, 'w', encoding='utf8') as stream:
-                json.dump(value, stream, ensure_ascii=False)
-                stream.flush(); os.fsync(stream.fileno())
-            os.replace(temporary, self.path)
-        finally:
-            if temporary.exists():temporary.unlink()
+        with atomic_stream(self.path, prefix='.qa-workflow-', mode=None, stream_mode='w', encoding='utf8', sync_parent=True) as stream:
+            json.dump(value, stream, ensure_ascii=False)
+        if actor is not None:
+            logging.getLogger(__name__).info('QA workflow saved actor=%r target=%r callback=%r revision=%s',actor,base,tool,value['revision'])
         return self.status()
 
     @contextmanager
@@ -173,27 +153,24 @@ class QAWorkflow:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:raise WorkflowError('QA_STATE_UNSAFE')
         finally:os.close(fd)
-        db = sqlite3.connect(path, timeout=10)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
-                db.execute('''CREATE TABLE IF NOT EXISTS qa_run(
+        with sqlite_rows(path, timeout=10) as db:
+            db.execute('''CREATE TABLE IF NOT EXISTS qa_run(
                     nonce TEXT PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL,
                     used INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0,
                     receipt TEXT NOT NULL DEFAULT '', facts TEXT NOT NULL DEFAULT '{}')''')
-                db.execute('''CREATE TABLE IF NOT EXISTS qa_run_archive(
+            db.execute('''CREATE TABLE IF NOT EXISTS qa_run_archive(
                     nonce TEXT PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL,
                     used INTEGER NOT NULL, closed INTEGER NOT NULL,
                     receipt TEXT NOT NULL, facts TEXT NOT NULL)''')
-                db.execute('CREATE INDEX IF NOT EXISTS qa_run_expiry ON qa_run(expires,nonce)')
-                for table in ('qa_run', 'qa_run_archive'):
-                    db.execute(f'CREATE INDEX IF NOT EXISTS {table}_owner_expiry ON {table}(owner,expires,nonce)')
-                db.execute('''CREATE TABLE IF NOT EXISTS qa_restore_cursor(
+            db.execute('CREATE INDEX IF NOT EXISTS qa_run_expiry ON qa_run(expires,nonce)')
+            for table in ('qa_run', 'qa_run_archive'):
+                db.execute(f'CREATE INDEX IF NOT EXISTS {table}_owner_expiry ON {table}(owner,expires,nonce)')
+            db.execute('''CREATE TABLE IF NOT EXISTS qa_restore_cursor(
                     owner TEXT NOT NULL, destination TEXT NOT NULL, source_table TEXT NOT NULL,
                     expires REAL NOT NULL, nonce TEXT NOT NULL,
                     PRIMARY KEY(owner,destination,source_table))''')
-                yield db
-        finally:db.close()
+            yield db
+
 
     @staticmethod
     def _sign(payload, secret):
@@ -226,6 +203,12 @@ class QAWorkflow:
         try:
             payload, signature = token.split('.')
             config = self._load()
+            # A previously issued read capability keeps its own expiry. Enforce any
+            # explicit destination revocation without requiring legacy runs to carry URLs.
+            for field,setting,api in (('base_url','XUNJIA_DIFY_ALLOWED_BASES',True),
+                                      ('tool_base_url','XUNJIA_QA_ALLOWED_TOOL_BASES',False)):
+                if os.environ.get(setting) and not target_permitted(config.get(field),os.environ,api=api):
+                    raise ValueError
             if not config['enabled'] or not hmac.compare_digest(signature, self._sign(payload, config['capability_secret'])):
                 raise ValueError
             value = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
@@ -340,6 +323,7 @@ class QAWorkflow:
     def answer(self, owner, question):
         config = self._load()
         if not config['enabled']:raise WorkflowError('QA_WORKFLOW_DISABLED')
+        if not self._targets_permitted(config):raise WorkflowError('QA_WORKFLOW_TARGET_UNAPPROVED')
         nonce, capability = self._capability(owner, config)
         body = {'inputs': {'question': question, 'tool_url': _url(config['tool_base_url']) + TOOL_PATH,
                            'capability': capability}, 'response_mode': 'blocking',

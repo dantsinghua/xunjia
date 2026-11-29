@@ -1,37 +1,29 @@
+import type { ProjectedBond } from '../api/bondRows'
+import type { ProjectedCpBond } from '../api/monitor'
 /** 工作台业务DTO与未保存表单的建议初始值。这里不生成行情或业务结果。 */
 export type BondStatus = '待询价' | '询价中' | '待回执' | '发送失败' | '转人工' | '已报价' | '还价中' | '待人工确认' | '已成交' | '已暂停' | '未成交' | '已撤价' | '已放弃' | '待核对' | '停止中'
 
 export interface QtColumn { key: string; label: string; tag: string }
-export interface BondRow {
-  rowId?: string
-  qtFields?: Record<string, string>
-  qtStatus?: string
-  bondUniCode?: string   // 行身份(契约 §1.2);推送 delta.u 对的是它
-  quotedAt?: number
-  flowId?: number        // 行版本
-  i: number
-  name: string
-  code: string
-  term: string
-  val: string // "估值 / 净价"
-  dur: string
-  coupon: string
-  hasActiveIntent?: boolean
-  intentConflicts?: string[]
-  ibv: string; ib: string; io: string; iov: string // 内部意向:bid量/bid底价/ofr底价/ofr量
-  obs: string; obv: string; ob: string; oo: string; oov: string; oos: string // 外部:最优bid方/bid量/最优bid/最优ofr/ofr量/最优ofr方
-  status: BondStatus
-  tags: string[]
-  isNew: boolean
-  issuer: string; issuerRating: string; implied: string; industry: string; prov: string; nature: string
-  gLimit: string; ngLimit: string; zz: string
-  buyMgr: string; sellMgr: string
-  valDate: string // 估值日(中债日终发布,盘中看前一日),悬浮卡「中债估值 09-14」的后缀
-  bondType?: string  // 券种。类型筛选能走订阅组,行上有值时再收一次
-  firmness?: string  // 报价类型:实盘 / 可部分执行 / 意向价
-  clearing?: string  // 清算:+0 / +1 / +N
-  scheme?: string    // 方案组。没有对应订阅组,只在已加载行上比
-}
+// Project fields in their declaration order, including optional client-side metadata.
+type Fields<T, K extends keyof T> = { [P in keyof T as P extends K ? P : never]: T[P] }
+type Except<T, K extends keyof T> = { [P in keyof T as P extends K ? never : P]: T[P] }
+// bondUniCode：行身份(契约 §1.2);推送 delta.u 对的是它
+type BondIdentity = Fields<ProjectedBond, 'rowId' | 'qtFields' | 'qtStatus' | 'bondUniCode'>
+// flowId：行版本
+type BondStamp = Pick<ProjectedBond, 'quotedAt'> & Pick<ProjectedBond, 'flowId'>
+// val："估值 / 净价"
+type BondHead = Fields<ProjectedBond, 'i' | 'name' | 'code' | 'term' | 'val' | 'dur' | 'coupon'>
+type BondIntent = Fields<ProjectedBond, 'hasActiveIntent' | 'intentConflicts'>
+// bondType：券种。类型筛选能走订阅组,行上有值时再收一次
+// firmness：报价类型:实盘 / 可部分执行 / 意向价
+// clearing：清算:+0 / +1 / +N
+// scheme：方案组。没有对应订阅组,只在已加载行上比
+type BondFacets = Fields<ProjectedBond, 'bondType' | 'firmness' | 'clearing' | 'scheme'>
+// ibv / ib / io / iov：内部意向:bid量/bid底价/ofr底价/ofr量
+// obs / obv / ob / oo / oov / oos：外部:最优bid方/bid量/最优bid/最优ofr/ofr量/最优ofr方
+// valDate：估值日(中债日终发布,盘中看前一日),悬浮卡「中债估值 09-14」的后缀
+type BondBody = Except<ProjectedBond, keyof BondIdentity | keyof BondStamp | keyof BondHead | keyof BondIntent | keyof BondFacets>
+export interface BondRow extends Partial<BondIdentity>, Partial<BondStamp>, BondHead, Partial<BondIntent>, BondBody, Partial<BondFacets> {}
 
 export interface ChannelBest {
   label: string
@@ -44,12 +36,17 @@ export interface InternalInstruction {
   groupId: string; side: string; volume: string; opening: string
   limit: string; limitKind: string; status: string; tradeDay: string
 }
+export const HISTORY_RANGES = ['7D','14D','1M','3M','6M'] as const
+export type HistoryRange = typeof HISTORY_RANGES[number]
+export interface HistoryCurve { avg:string; zz:string; avgSingleLabel?:string; zzSingleLabel?:string; max:string; min:string; d0:string; d1:string; d2:string }
 export interface BondDetail {
   bond: BondRow
   channels: ChannelBest[]
   trades: TradeRow[]
-  hist: { avg: string; zz: string; max: string; min: string; d0: string; d1: string; d2: string }
-  intra: { bid: string; ofr: string; zz: string; max: string; min: string }
+  tradesTotalToday: number | null
+  hist: HistoryCurve
+  histByRange: Record<HistoryRange,HistoryCurve>
+  intra: { bid: string; ofr: string; zz: string; max: string; min: string; d0?:string; d1?:string; d2?:string; clearing?:string }
   modalCps: ModalCp[]
   instructions?: InternalInstruction[]
 }
@@ -57,27 +54,15 @@ export interface BondDetail {
 export interface TradeBoard {
   own_side:string; peer_quote:string; own_limit:string; gap_bp:string; peer_volume_wan:string; quote_at:string; freshness:string; phase:string
 }
-export interface CpBond {
-  sessionId?: string
-  groupId?: string
-  revision?: number
-  groupRevision?: number
-  analysisPending?: boolean
-  sendAllowed?: boolean
-  memberSendAllowed?: boolean
-  groupState?: string
-  groupSendAllowed?: boolean
-  pendingCommandId?: string
-  commandState?: string
-  responseState?: string
-  tradeDay?: string
-  needsReview?: boolean
-  quotes?: {bid: NegotiationQuote; ofr: NegotiationQuote}
-  summary?: GroupSummary
-  trade?: TradeBoard
-  name: string; code?: string; quote: BondStatus; stage: string; step: number
-  spread: string; updated: string; ours: string; theirs: string; room: string; used: number | null
-}
+
+type MemberControl = Fields<ProjectedCpBond, 'sessionId' | 'groupId' | 'revision' | 'groupRevision' |
+  'analysisPending' | 'sendAllowed' | 'memberSendAllowed' | 'groupState'>
+type ConversationMetadata = Except<ProjectedCpBond, keyof MemberControl | 'name' | 'code' | 'quote' | 'stage' | 'step' |
+  'spread' | 'updated' | 'ours' | 'theirs' | 'room' | 'used'>
+type CpBondValues = Except<ProjectedCpBond, keyof MemberControl | keyof ConversationMetadata | 'code' | 'name'>
+export interface CpBond extends Partial<MemberControl>, Partial<ConversationMetadata>, Pick<ProjectedCpBond, 'name'>,
+  Partial<Pick<ProjectedCpBond, 'code'>>, CpBondValues {}
+
 export interface Counterparty {
   id: string; name: string; org: string; username?: string
   threadId?: string

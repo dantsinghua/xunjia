@@ -13,15 +13,11 @@ from pathlib import Path
 import stat
 import uuid
 
-from .institution_settings import atomic_write
+from .upgrade_config_io import atomic_write, sync_directory
 
 
 def _sync_parent(path):
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    sync_directory(path.parent)
 
 
 class ConfigTransition:
@@ -36,9 +32,8 @@ class ConfigTransition:
 
     @contextmanager
     def locked(self):
-        if self.path.parent.resolve()!=self.path.parent.absolute() or self.path.is_symlink():
-            raise ValueError('INSTITUTION_CONFIG_RECOVERY_UNSAFE')
-        if self.lock.parent.resolve()!=self.lock.parent.absolute():
+        if (self.path.parent.resolve() != self.path.parent.absolute() or self.path.is_symlink()
+                or self.lock.parent.resolve() != self.lock.parent.absolute()):
             raise ValueError('INSTITUTION_CONFIG_RECOVERY_UNSAFE')
         self.lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if self.lock_dir is not None and self.lock.parent.stat().st_mode & 0o077:

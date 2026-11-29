@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from urllib.parse import urlparse
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -18,11 +18,11 @@ def public_static(raw):
 
 
 def public_row(latest,static):
-    from .market_cache import settlement_quotes
+    from .market_cache import PUBLIC_QUOTE_FIELDS, settlement_quotes
     return {'code':static['windcode'],'name':static['sec_name'],'bondUniCode':str(static['bond_uni_code']),
             'flowId':latest['flow_id'],'issueTime':latest['issue_time'],
             'settlement_quotes':settlement_quotes(latest.get('settlement_quotes')),
-            **{key:latest.get(col) for col,key in [('best_bid','ob'),('best_bid_vol','obv'),('best_bid_side','obs'),('best_ofr','oo'),('best_ofr_vol','oov'),('best_ofr_side','oos'),('firmness','firmness'),('clearing','clearing')]},
+            **{key:latest.get(col) for col,key in PUBLIC_QUOTE_FIELDS.items()},
             **{key:static.get(col) for col,key in [('residual_maturity','term'),('residual_days','residual_days'),('bond_type','bondType'),('bond_rating','bondRating'),('issuer_rating','issuerRating'),('implied_rating','implied'),('issuer','issuer'),('industry','industry'),('prov','prov'),('nature','nature'),('tags','tags'),('val_yield','val_yield'),('net_price','net_price'),('val_date','valDate'),('mod_dur','dur'),('coupon','coupon')]}}
 
 
@@ -53,23 +53,25 @@ class QBMarket:
             before_uni=before_uni,limit=limit,codes=codes,excluded=excluded,exclude_public=exclude_public)
         return [public_row(r['latest'],r['static']) for r in rows],total
 
+    def public_snapshot(self):
+        return self.db.transaction()
+
     def query(self,f,statuses,*,before=0,before_uni=0,limit=50,codes=None,excluded=(),private_codes=()):
         if f['channel'] in ('qt','mm'):return [],0
+        page_args = dict(before=before, before_uni=before_uni, limit=limit, codes=codes, excluded=excluded)
         if f['channel']=='broker' and f['broker'] and f['broker']!='best':
-            return self._query_broker(f,statuses,before=before,before_uni=before_uni,
-                                      limit=limit,codes=codes,excluded=excluded,private_codes=private_codes)
+            return self._query_broker(f, statuses, **page_args, private_codes=private_codes)
         if private_codes:
             from .qt_market import page
-            with self.db.transaction():
-                raw,total=self.db.query_public(f,statuses,before=before,before_uni=before_uni,
-                    limit=limit,codes=codes,excluded=excluded,private_codes=private_codes)
-                public=[public_row(r['latest'],r['static']) for r in raw]
-                private,extra=self.query_private(f,statuses,windcodes=private_codes,before=before,
-                    before_uni=before_uni,limit=limit,codes=codes,excluded=excluded,exclude_public=True)
-            return page(public+private,before,before_uni,limit),total+extra
-        rows,total=self.db.query_public(f,statuses,before=before,before_uni=before_uni,
-                                        limit=limit,codes=codes,excluded=excluded)
-        return [public_row(r['latest'],r['static']) for r in rows],total
+        # 内部意向和公开行共同取页时，两个来源的计数必须来自同一缓存快照。
+        with self.db.transaction() if private_codes else nullcontext():
+            sources = {'private_codes': private_codes} if private_codes else {}
+            rows, total = self.db.query_public(f, statuses, **page_args, **sources)
+            public = [public_row(r['latest'], r['static']) for r in rows]
+            if not private_codes:
+                return public, total
+            private, extra = self.query_private(f, statuses, windcodes=private_codes, **page_args, exclude_public=True)
+        return page(public + private, before, before_uni, limit), total + extra
 
     def _query_broker(self,f,statuses,*,before,before_uni,limit,codes,excluded,private_codes=()):
         # Per-broker quotes live in QBSource's current-day book, not quote_latest.
@@ -83,7 +85,8 @@ class QBMarket:
             records,total,*_=self.source.page_one_broker(broker_id,0,0,self.MAX_BROKER_BOOK+1,['bond-all'])
             if total>self.MAX_BROKER_BOOK:
                 raise ValueError('单经纪商行情超过查询容量，请缩小范围或扩容后重试')
-            sources=[public_row({**self.db.project_settlement(r['best'], self.db.requested_clearings(f)),
+            clearings = self.db.requested_clearings(f) if records else None
+            sources=[public_row({**self.db.project_settlement(r['best'], clearings),
                                  'flow_id':r['best']['issue_time']},r['static']) for r in records]
             # Use complete broker membership, not only this page or its matches.
             private,extra=(self.query_private(f,statuses,windcodes=private_codes,before=before,

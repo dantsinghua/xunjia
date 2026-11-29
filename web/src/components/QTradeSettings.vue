@@ -6,7 +6,7 @@ const form=reactive({host:'',port:0,username:'',password:'',sender_comp_id:'',ta
   transport:'tls' as 'tls'|'tcp',plaintext_confirmed:false,server_name:'',ca_file:'',client_cert_file:'',client_key_file:'',
   heartbeat_seconds:60,connect_timeout_seconds:10,encoding:'utf-8',sending_timezone:'Asia/Shanghai',timezone:'Asia/Shanghai',accounts:''})
 const busy=ref(false),error=ref(''),notice=ref(''),dirty=ref(false),loadedRevision=ref('')
-let timer:number|undefined,disposed=false,reading=false
+let timer:number|undefined,disposed=false,reader:symbol|undefined
 const labels:Record<string,string>={stopped:'已停止',connecting:'正在连接',authenticating:'FIX登录中',
   streaming:'持续接收中',recovering:'序号恢复中',retrying:'断线重连中',auth_failed:'认证失效',
   protocol_error:'协议校验失败',configuration_error:'配置不可用',journal:'旧日志供数'}
@@ -23,20 +23,22 @@ function fill(data:QtSourceState){
   form.password='';form.accounts=data.qt_account_ids.join('\n');loadedRevision.value=data.revision;dirty.value=false
 }
 async function refresh(reload=false){
-  if(reading||busy.value)return
-  reading=true
+  if(busy.value||(reader&&!reload))return
+  const request=reader=Symbol()
   try{
     const r=await api.qtSource()
+    if(disposed||reader!==request)return
     if(!r.ok||!r.data||typeof r.data.revision!=='string')throw Error(failure(r.hint))
-    if(disposed)return
     state.value=r.data
     if(reload||!loadedRevision.value)fill(r.data)
     else if(!dirty.value&&loadedRevision.value!==r.data.revision)fill(r.data)
-  }catch(e){if(!disposed)error.value=failure(e instanceof Error?e.message:'QT状态读取失败')}
-  finally{reading=false}
+  }catch(e){if(!disposed&&reader===request)error.value=failure(e instanceof Error?e.message:'QT状态读取失败')}
+  finally{if(reader===request)reader=undefined}
 }
 async function act(kind:'save'|'start'|'stop'|'test'){
   if(busy.value||!state.value)return
+  // 操作开始前发出的读取只能代表旧状态，成功或失败都不能再更新表单。
+  reader=undefined
   busy.value=true;error.value='';notice.value=''
   try{
     if(kind==='save'){

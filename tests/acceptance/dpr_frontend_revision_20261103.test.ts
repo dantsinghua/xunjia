@@ -29,9 +29,18 @@ for(const privateCombined of [false,true])test('DPR06 actual API normalizers pre
   }
 });
 
-async function unchangedRevisionRace(page:any){
+async function unchangedRevisionRace(page:any, historyRows:any[]=[]){
   let release:any;
-  globalThis.fetch=async(u)=>String(u).includes('/resolve')?new Promise(r=>release=r):response({ok:true,data:{items:[]}});
+  globalThis.fetch=async(u,init)=>{
+    const path=new URL(String(u),'http://localhost').pathname;
+    if(path==='/api/bonds')return new Promise(r=>release=r);
+    if(path==='/api/bonds/resolve'){
+      const selected=JSON.parse(String(init?.body)).selection.windcodes;
+      const rows=[{...base,status:'已报价',ib:3.1},...historyRows];
+      return response({...frame(),data:rows.filter(row=>selected.includes(row.code))});
+    }
+    return response({ok:true,data:{items:[]}});
+  };
   const refresh=page.headSync();
   page.onBatch(new Map([['bond-all',[{u:base.bondUniCode,f:11,t:1000,bb:2.5}]]]));
   assert.equal(Number(page.bonds.value[0].ob),2.5);
@@ -54,25 +63,60 @@ test('DPR06 actual loadFirst and initial headSync keep newer public WS under unc
   await unchangedRevisionRace(page);
 });
 
-test('DPR06 cached historical page retains refreshed revision and cursor across navigation',async()=>{
-  let lists=0;
+test('DPR06 historical append preserves anchor and composite cursor across QT revision changes',async()=>{
+  const history={...base,code:'HISTORY.IB',bondUniCode:'hist-uni',flowId:8};
+  const oldest={...base,code:'OLDEST.IB',bondUniCode:'last-uni',flowId:6};
+  let revision='old-revision';
+  const cursors:Array<[string,string]>=[];
   globalThis.fetch=async(u)=>{
-    if(String(u).includes('/api/bonds?')){
-      const index=lists++;
-      const row=index===1?base:{...base,code:'OTHER-'+index,bondUniCode:'other-'+index};
-      return response({...frame(row,index===1?'old-revision':'same-revision'),nextBefore:100-index,nextUni:77-index});
+    const url=new URL(String(u),'http://localhost');
+    if(url.pathname==='/api/bonds'){
+      const before=url.searchParams.get('before')!;
+      const uni=url.searchParams.get('beforeUni') || '';
+      cursors.push([before,uni]);
+      if(before==='0')return response({...frame(base,revision),total:3,nextBefore:10,nextUni:base.bondUniCode});
+      if(before==='10' && uni===base.bondUniCode)return response({...frame(history,revision),total:3,nextBefore:8,nextUni:history.bondUniCode});
+      if(before==='8' && uni===history.bondUniCode)return response({...frame(oldest,revision),total:3,hasMore:false,nextBefore:6,nextUni:oldest.bondUniCode});
+      throw new Error('Unexpected history cursor: '+before+'/'+uni);
     }
-    return String(u).includes('/resolve')?response(frame()):response({ok:true,data:{items:[]}});
+    if(url.pathname==='/api/bonds/resolve')return response({...frame(base,revision),data:[base,history,oldest]});
+    return response({ok:true,data:{items:[]}});
   };
   const page=setup();await page.loadFirst();await page.loadMore();
+  const scroller={scrollTop:51,clientHeight:200};
+  page.scroller.value=scroller;page.syncViewport();
+  revision='same-revision';cursors.length=0;
+  await page.headSync();
   assert.equal(page.pageIndex.value,1);
-  await page.headSync(); // Same mode, real revision transition must be cached.
-  await page.loadMore();await page.previousPage();
-  assert.equal(lists,3,'Returning to the historical page must use its cached membership');
-  assert.equal(page.pageIndex.value,1);
-  assert.equal(page.beforeUni.value,76);
-  await unchangedRevisionRace(page);
-  assert.equal(page.pageIndex.value,1);
-  assert.equal(page.beforeUni.value,76);
+  assert.equal(page.beforeUni.value,history.bondUniCode);
+  assert.equal(page.bonds.value[1].code,history.code);
+  assert.equal(scroller.scrollTop,51);
+  assert(cursors.some(([before])=>before==='0'),'Refresh must read the new head projection');
+  await page.loadMore();
+  assert.deepEqual(cursors.filter(([before])=>before!=='0'),[['8',history.bondUniCode]]);
+  assert.equal(page.pageIndex.value,2);
+  assert.equal(scroller.scrollTop,51);
+  assert.deepEqual(page.bonds.value.map((row:any)=>row.code),[base.code,history.code,oldest.code]);
+  assert.equal(page.beforeUni.value,oldest.bondUniCode);
+  assert.equal(page.hasMore.value,false);
+  await unchangedRevisionRace(page,[history,oldest]);
+  assert.equal(page.pageIndex.value,2);
+  assert.equal(scroller.scrollTop,51);
+  assert.deepEqual(page.bonds.value.map((row:any)=>row.code),[base.code,history.code,oldest.code]);
+  assert.equal(page.beforeUni.value,oldest.bondUniCode);
+  // Only explicit return-to-top starts a new first page and resets the viewport.
+  const returnReads:string[]=[];
+  globalThis.fetch=async(u)=>{
+    const url=new URL(String(u),'http://localhost');
+    if(url.pathname!=='/api/bonds')return response({ok:true,data:{items:[]}});
+    returnReads.push(url.searchParams.get('before')!);
+    return response({...frame(base,revision),nextUni:base.bondUniCode});
+  };
+  await page.refreshLatest();
+  assert.deepEqual(returnReads,['0']);
+  assert.equal(page.pageIndex.value,0);
+  assert.equal(scroller.scrollTop,0);
+  assert.equal(page.scrollTop.value,0);
+  assert.equal(page.beforeUni.value,base.bondUniCode);
   assert.deepEqual(page.bonds.value.map((row:any)=>row.code),[base.code]);
 });

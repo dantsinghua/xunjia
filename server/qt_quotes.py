@@ -6,9 +6,10 @@ legacy append-only journal remains supported for existing operator deployments.
 No browser-supplied owner is accepted at the ingestion boundary.
 """
 from __future__ import annotations
+from .db import sqlite_rows
+from .qt_credentials import journal_shape
 import asyncio
-from contextlib import contextmanager, suppress
-from copy import deepcopy
+from contextlib import suppress
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -53,11 +54,18 @@ PRICE_FIELDS = {'BidPx','BidPxType','BidPriceOri','OfferPx','OfferPxType','Offer
                 'BidSize','BidSizeOri','OfferSize','OfferSizeOri','BidTradeDate','BidSettlType',
                 'OfrTradeDate','OfrSettlType','ValidUntilTime','Text','Content'}
 MARKETS = {'XCFE':'IB','XSHG':'SH','XSHE':'SZ'}
+CODE_SQL = ("nullif(json_extract(fields,'$.SecurityID'),'') || CASE json_extract(fields,'$.ExDestination')"
+            " WHEN 'XCFE' THEN '.IB' WHEN 'XSHG' THEN '.SH' WHEN 'XSHE' THEN '.SZ' END")
 QT_BROKERS = {'1':'国际','2':'信唐','3':'中诚','4':'平安','5':'国利','7':'上田'}
 
 
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',',':'))
+
+
+def _fix_event_id(fields):
+    # FIX 序号会随重连重置；用规范化业务字段标识同一事件，供入账和回查共用。
+    return 'fix-' + hashlib.sha256(canonical(fields).encode()).hexdigest()
 
 
 def decimal_text(value, *, nonnegative=False):
@@ -101,10 +109,9 @@ def normal_fields(raw):
             raise ValueError('QT_IDENTITY_OR_SIDE_INVALID')
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,40}',result['SecurityID']):
             raise ValueError('QT_SECURITY_ID_INVALID')
-    for key in ('BidPx','OfferPx'):
-        if key in result: result[key]=decimal_text(result[key])
-    for key in ('BidSize','OfferSize'):
-        if key in result: result[key]=decimal_text(result[key],nonnegative=True)
+    for key in ('BidPx', 'OfferPx', 'BidSize', 'OfferSize'):
+        if key in result:
+            result[key] = decimal_text(result[key], nonnegative=key.endswith('Size'))
     for key in ('BidPxType','OfferPxType'):
         if key in result and result[key] not in ('1','2','3','4'): raise ValueError('QT_PRICE_TYPE_INVALID')
     return result
@@ -136,17 +143,21 @@ class QtQuoteBook:
                 CREATE TABLE IF NOT EXISTS qt_terminal(own TEXT NOT NULL,negotiation TEXT NOT NULL,
                   stamp REAL NOT NULL,source_seq INTEGER NOT NULL,PRIMARY KEY(own,negotiation));
             """)
+            db.execute('BEGIN IMMEDIATE')
             old=db.execute("SELECT value FROM qt_meta WHERE key='source_id'").fetchone()
             if old and old[0]!=source_id: raise ValueError('QT_SOURCE_NAMESPACE_MISMATCH')
             db.execute("INSERT OR IGNORE INTO qt_meta VALUES('source_id',?)",(source_id,))
+            self._upgrade_projection(db)
         self.path.chmod(0o600)
 
-    @contextmanager
+    @classmethod
+    def from_journal(cls, state_dir, config, *, clock=time.time):
+        return cls(Path(state_dir)/'qt-dialogues.sqlite', source_id=config['source_id'],
+                   account_owners=config['account_owners'], timezone=config['timezone'],
+                   journal=config['journal_path'], clock=clock)
+
     def db(self):
-        db=sqlite3.connect(self.path,timeout=10);db.row_factory=sqlite3.Row
-        try:
-            with db:yield db
-        finally:db.close()
+        return sqlite_rows(self.path, timeout=10)
 
     def stamp(self,text):
         if not isinstance(text,str) or not re.fullmatch(r'[0-9]{8}-[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?',text):
@@ -159,31 +170,114 @@ class QtQuoteBook:
 
     def ingest_fix(self, raw):
         fields=normal_fields(raw)
-        event_id='fix-'+hashlib.sha256(canonical(fields).encode()).hexdigest()
+        event_id=_fix_event_id(fields)
         return self._ingest(fields, event_id=event_id, sequence=None, allocate=True)
 
     def current_fix_keys(self, raw):
-        fields=normal_fields(raw)
-        event_id='fix-'+hashlib.sha256(canonical(fields).encode()).hexdigest()
+        event_id=_fix_event_id(normal_fields(raw))
         with self.db() as db:
             rows=db.execute('SELECT c.own,c.negotiation,c.operator FROM qt_current c JOIN qt_event e ON c.source_seq=e.source_seq WHERE e.event_id=?',(event_id,)).fetchall()
         return {(row['own'],row['negotiation'],row['operator']) for row in rows}
 
+    @staticmethod
+    def _operator(fields):
+        operator = fields.get('Operator')
+        if fields['TransType'] not in ('Z', 'S'):
+            return operator
+        detail = fields.get('TransTypeDtl')
+        targets = {'1':'1','2':'2','3':'1','4':'2','5':'1','6':'2','7':'1','8':'2'}
+        if detail is not None and detail not in targets:
+            raise ValueError('QT_CANCEL_SCOPE_INVALID')
+        target = targets.get(detail)
+        if operator is not None and operator not in ('1','2'):
+            raise ValueError('QT_OPERATOR_INVALID')
+        if target and operator and target != operator:
+            raise ValueError('QT_CANCEL_OPERATOR_CONFLICT')
+        return target or operator or '2'
+
+    @staticmethod
+    def _merge(previous, fields):
+        if fields['TransType'] in ('N','H'):
+            # 本次经济快照覆盖可选价格和条款；控制消息可继承上一次有据可查的券身份。
+            cleared = PRICE_FIELDS | {'CreditRating','SubjectRating','ResidualMaturity','OriAgreementValue','TransTypeDtl','ClNegoID'}
+            previous = {k:v for k,v in previous.items() if k not in cleared}
+            status = 'ACTIVE'
+        elif not fields.get('TransTypeDtl'):
+            status = 'SCOPE_UNCONFIRMED'
+        else:
+            status = 'WITHDRAWN' if fields['TransType']=='Z' else 'EXPIRED'
+        return {**previous, **fields}, status
+
+    def _project_event(self, db, fields, revision, sequence):
+        own, nego = fields['OwnQtNO'], fields['NegotiationID']
+        identity = (own, nego, self._operator(fields))
+        stamp = self.stamp(fields['TransactTime'])
+        db.execute('INSERT INTO qt_side_event VALUES(?,?,?,?,?)', (*identity, stamp, sequence))
+        closed = fields['TransType'] in ('Z','S') and fields.get('TransTypeDtl') in ('1','2','7','8')
+        if closed:
+            db.execute("""INSERT INTO qt_terminal VALUES(?,?,?,?) ON CONFLICT(own,negotiation)
+                DO UPDATE SET stamp=excluded.stamp,source_seq=excluded.source_seq
+                WHERE (excluded.stamp,excluded.source_seq)>(qt_terminal.stamp,qt_terminal.source_seq)""",
+                (own, nego, stamp, sequence))
+        terminal = closed or db.execute('SELECT 1 FROM qt_terminal WHERE own=? AND negotiation=?',(own,nego)).fetchone()
+        old = db.execute('SELECT * FROM qt_current WHERE own=? AND negotiation=? AND operator=?',identity).fetchone()
+        if old and (stamp,sequence) < (old['stamp'],old['source_seq']):
+            # 迟到报价可能补全仅有撤销标记的历史行；按业务时点重算该侧，保留整场终态。
+            merged = {}
+            events = db.execute("""SELECT e.id,e.fields,s.stamp,s.source_seq FROM qt_side_event s
+                JOIN qt_event e ON e.source_seq=s.source_seq WHERE s.own=? AND s.negotiation=? AND s.operator=?
+                ORDER BY s.stamp,s.source_seq""",identity)
+            for event in events:
+                merged,status = self._merge(merged,json.loads(event['fields']))
+                stamp,sequence,revision = event['stamp'],event['source_seq'],event['id']
+        else:
+            merged,status = self._merge(json.loads(old['fields']) if old else {},fields)
+        status = 'ENDED' if terminal else status
+        encoded = canonical(merged)
+        changed = not old or (old['revision'],old['status'],old['fields']) != (revision,status,encoded)
+        if closed:
+            changed = bool(db.execute("UPDATE qt_current SET status='ENDED' WHERE own=? AND negotiation=? AND status<>'ENDED'", (own,nego)).rowcount) or changed
+        if changed:
+            db.execute('INSERT OR REPLACE INTO qt_current VALUES(?,?,?,?,?,?,?,?)',
+                       (*identity,stamp,sequence,revision,status,encoded))
+            db.execute('INSERT OR IGNORE INTO qt_row_key VALUES(?,?,?,?)', (self._row_key(*identity), *identity))
+        return changed
+
+    def _row_key(self, own, nego, operator):
+        return 'qt-' + hashlib.sha256(canonical([self.source_id,own,nego,operator]).encode()).hexdigest()
+
+    def _upgrade_projection(self, db):
+        db.execute("""CREATE TABLE IF NOT EXISTS qt_side_event(own TEXT NOT NULL, negotiation TEXT NOT NULL,
+            operator TEXT NOT NULL,stamp REAL NOT NULL,source_seq INTEGER PRIMARY KEY)""")
+        db.execute('CREATE INDEX IF NOT EXISTS qt_side_clock ON qt_side_event(own,negotiation,operator,stamp,source_seq)')
+        db.execute("""CREATE TABLE IF NOT EXISTS qt_row_key(row_key TEXT PRIMARY KEY,own TEXT NOT NULL,
+            negotiation TEXT NOT NULL,operator TEXT NOT NULL)""")
+        db.execute('CREATE INDEX IF NOT EXISTS qt_current_page ON qt_current(own,source_seq DESC)')
+        db.execute('CREATE INDEX IF NOT EXISTS qt_current_code ON qt_current(own,' + CODE_SQL + ',source_seq DESC)')
+        # 事务性重建只更新派生表，回放不重新分配 id、FIX 事件身份或日志偏移。
+        latest = db.execute('SELECT MAX(id) FROM qt_event').fetchone()[0]
+        saved = db.execute("SELECT value FROM qt_meta WHERE key='projection_v2'").fetchone()
+        if latest is None or saved and saved[0] == str(latest):
+            return
+        for table in ('qt_current','qt_terminal'):
+            if db.execute('SELECT 1 FROM '+table+' AS p WHERE NOT EXISTS (SELECT 1 FROM qt_event e WHERE e.source_seq=p.source_seq) LIMIT 1').fetchone():
+                raise ValueError('QT_PROJECTION_SOURCE_INCOMPLETE')
+        for table in ('qt_current','qt_terminal','qt_side_event','qt_row_key'):
+            db.execute('DELETE FROM ' + table)
+        # 归并键与实时路径相同，逆序历史只需排序一次；等价小数秒按同一时刻处理。
+        db.create_function('qt_stamp', 1, self.stamp, deterministic=True)
+        events = db.execute("""SELECT id,source_seq,fields FROM qt_event
+            ORDER BY qt_stamp(json_extract(fields,'$.TransactTime')),source_seq""")
+        for row in events:
+            self._project_event(db,json.loads(row['fields']),row['id'],row['source_seq'])
+        db.execute("INSERT OR REPLACE INTO qt_meta VALUES('projection_v2',?)",(str(latest),))
+
     def _ingest(self, raw, *, event_id, sequence, allocate=False):
         if not isinstance(event_id,str) or not event_id or len(event_id)>160 or (not allocate and (type(sequence) is not int or not 0<sequence<2**53)):
             raise ValueError('QT_STABLE_ADAPTER_SEQUENCE_REQUIRED')
-        fields=normal_fields(raw);timestamp=self.stamp(fields['TransactTime'])
+        fields=normal_fields(raw)
         if fields.get('ValidUntilTime'):self.stamp(fields['ValidUntilTime'])
-        own,nego=fields['OwnQtNO'],fields['NegotiationID'];op=fields['TransType'];detail=fields.get('TransTypeDtl')
-        # Do not expose unmapped accounts or silently guess ownership from names.
-        if own not in self.owners:raise ValueError('QT_ACCOUNT_MAPPING_MISSING')
-        operator=fields.get('Operator')
-        target={'1':'1','2':'2','3':'1','4':'2','5':'1','6':'2','7':'1','8':'2'}.get(detail)
-        if op in ('Z','S'):
-            if detail is not None and target is None:raise ValueError('QT_CANCEL_SCOPE_INVALID')
-            if operator is not None and operator not in ('1','2'):raise ValueError('QT_OPERATOR_INVALID')
-            if target and operator and target!=operator:raise ValueError('QT_CANCEL_OPERATOR_CONFLICT')
-            operator=target or operator or '2'
+        if fields['OwnQtNO'] not in self.owners:raise ValueError('QT_ACCOUNT_MAPPING_MISSING')
         encoded=canonical(fields);digest=hashlib.sha256(encoded.encode()).hexdigest()
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -193,36 +287,72 @@ class QtQuoteBook:
                 return False
             if allocate:sequence=db.execute('SELECT COALESCE(MAX(source_seq),0)+1 FROM qt_event').fetchone()[0]
             if db.execute('SELECT 1 FROM qt_event WHERE source_seq=?',(sequence,)).fetchone():raise ValueError('QT_SOURCE_SEQUENCE_COLLISION')
-            cursor=db.execute('INSERT INTO qt_event(event_id,source_seq,digest,fields) VALUES(?,?,?,?)',(event_id,sequence,digest,encoded))
-            revision=cursor.lastrowid
-            terminal=db.execute('SELECT stamp,source_seq FROM qt_terminal WHERE own=? AND negotiation=?',(own,nego)).fetchone()
-            old=db.execute('SELECT * FROM qt_current WHERE own=? AND negotiation=? AND operator=?',(own,nego,operator)).fetchone()
-            if old and (timestamp,sequence)<=(old['stamp'],old['source_seq']):return False
-            # H carries the full economic snapshot. Absent optional price/size fields are not inherited.
-            previous=json.loads(old['fields']) if old else {}
-            if op in ('N','H'):
-                previous={k:v for k,v in previous.items() if k not in PRICE_FIELDS | {'CreditRating','SubjectRating','ResidualMaturity','OriAgreementValue','TransTypeDtl','ClNegoID'}}
-                state='ENDED' if terminal else 'ACTIVE'
+            revision=db.execute('INSERT INTO qt_event(event_id,source_seq,digest,fields) VALUES(?,?,?,?)',(event_id,sequence,digest,encoded)).lastrowid
+            changed=self._project_event(db,fields,revision,sequence)
+            db.execute("INSERT OR REPLACE INTO qt_meta VALUES('projection_v2',?)",(str(revision),))
+            return changed
+
+    def _select(self, owner, codes, row_ids, excluded):
+        accounts = [k for k,v in self.owners.items() if v==owner]
+        where = ["own IN (SELECT value FROM json_each(?))", CODE_SQL + " IS NOT NULL"]
+        params = [canonical(accounts)]
+        if codes is not None:
+            where.append(CODE_SQL + ' IN (SELECT value FROM json_each(?))')
+            params.append(canonical(list(codes)))
+        if row_ids is not None:
+            where.append('(own,negotiation,operator) IN (SELECT own,negotiation,operator FROM qt_row_key WHERE row_key IN (SELECT value FROM json_each(?)))')
+            params.append(canonical(list(row_ids)))
+        if excluded:
+            where.append('(own,negotiation,operator) NOT IN (SELECT own,negotiation,operator FROM qt_row_key WHERE row_key IN (SELECT value FROM json_each(?)))')
+            params.append(canonical(list(excluded)))
+        return ' FROM qt_current WHERE ' + ' AND '.join(where), params
+
+    def page_records(self, owner, *, codes=None,row_ids=None,excluded=(),before=0,before_uni=0,limit=50):
+        """没有跨来源筛选时，直接在同一只读快照内计数并按索引取页。"""
+        now=datetime.fromtimestamp(self.clock(),self.zone)
+        with self.db() as db:
+            db.execute('BEGIN')
+            source,params=self._select(owner,codes,row_ids,excluded)
+            total=db.execute('SELECT COUNT(*)'+source,params).fetchone()[0]
+            if before:
+                if before_uni:
+                    db.create_function('qt_key',3,self._row_key,deterministic=True)
+                    source += ' AND (source_seq,qt_key(own,negotiation,operator)) < (?,?)'
+                    params += [before,str(before_uni)]
+                else:
+                    source += ' AND source_seq < ?'
+                    params.append(before)
+            rows=db.execute('SELECT *'+source+' ORDER BY source_seq DESC LIMIT ?',(*params,limit)).fetchall()
+        return self._rows(rows,now),total
+
+    def record_chunks(self,owner,*,codes=None,row_ids=None,excluded=(),grouped=False):
+        """按固定快照分批读取。综合页按券合并无报价资格的历史，保留原排序和排除数。"""
+        now=datetime.fromtimestamp(self.clock(),self.zone)
+        with self.db() as db:
+            db.execute('BEGIN')
+            source,params=self._select(owner,codes,row_ids,excluded)
+            if grouped:
+                reason="""CASE WHEN status<>'ACTIVE' THEN status
+                    WHEN substr(json_extract(fields,'$.TransactTime'),1,8)<>? THEN 'PREVIOUS_DAY'
+                    WHEN json_extract(fields,'$.ValidUntilTime')<=? THEN 'EXPIRED' ELSE 'ACTIVE' END"""
+                sql=('WITH records AS (SELECT *, '+CODE_SQL+' AS code, '+reason+' AS eligibility'+source+') '
+                     'SELECT *,MAX(source_seq) AS newest,COUNT(*) AS occurrences FROM records '
+                     "GROUP BY code,eligibility,CASE WHEN eligibility='ACTIVE' THEN source_seq ELSE 0 END "
+                     'ORDER BY code,newest DESC')
+                params=[now.strftime('%Y%m%d'),now.strftime('%Y%m%d-%H:%M:%S.%f'),*params]
             else:
-                state='WITHDRAWN' if op=='Z' else 'EXPIRED'
-                if detail is None:state='SCOPE_UNCONFIRMED'
-            merged={**previous,**fields}
-            if op in ('Z','S') and detail in ('1','2','7','8'):
-                if not terminal or (timestamp,sequence)>(terminal['stamp'],terminal['source_seq']):
-                    db.execute('INSERT OR REPLACE INTO qt_terminal VALUES(?,?,?,?)',(own,nego,timestamp,sequence))
-                    db.execute("UPDATE qt_current SET status='ENDED' WHERE own=? AND negotiation=?",(own,nego))
-                state='ENDED'
-            db.execute('INSERT OR REPLACE INTO qt_current VALUES(?,?,?,?,?,?,?,?)',
-                       (own,nego,operator,timestamp,sequence,revision,state,canonical(merged)))
-        return True
+                sql='SELECT *'+source+' ORDER BY source_seq DESC'
+            cursor=db.execute(sql,params)
+            while records:=cursor.fetchmany(256):
+                yield self._rows(records,now)
 
     def rows(self, owner):
-        accounts=[k for k,v in self.owners.items() if v==owner]
-        if not accounts:return []
-        with self.db() as db:
-            rows=db.execute('SELECT * FROM qt_current WHERE own IN ('+','.join('?' for _ in accounts)+') ORDER BY source_seq DESC LIMIT ?',(*accounts,self.MAX_ROWS+1)).fetchall()
-        if len(rows)>self.MAX_ROWS:raise ValueError('QT_DETAIL_CAPACITY_EXCEEDED')
-        result=[];today=datetime.fromtimestamp(self.clock(),self.zone).strftime('%Y%m%d')
+        rows,total=self.page_records(owner,limit=self.MAX_ROWS)
+        if total>self.MAX_ROWS:raise ValueError('QT_DETAIL_CAPACITY_EXCEEDED')
+        return rows
+
+    def _rows(self, rows, now):
+        result=[];today=now.strftime('%Y%m%d')
         for record in rows:
             f=json.loads(record['fields']);market=f.get('ExDestination');security=f.get('SecurityID')
             # A cancel received before its quote is a tombstone, not an invented bond.
@@ -230,9 +360,9 @@ class QtQuoteBook:
             code=security+'.'+MARKETS[market]
             state=record['status']
             if state=='ACTIVE' and f['TransactTime'][:8]!=today:state='PREVIOUS_DAY'
-            if state=='ACTIVE' and f.get('ValidUntilTime') and self.stamp(f['ValidUntilTime'])<=self.clock():state='EXPIRED'
-            key=hashlib.sha256(canonical([self.source_id,record['own'],record['negotiation'],record['operator']]).encode()).hexdigest()
-            row={'rowId':'qt-'+key,'code':code,'name':f.get('Symbol',code),'bondUniCode':None,
+            if state=='ACTIVE' and f.get('ValidUntilTime') and self.stamp(f['ValidUntilTime'])<=now.timestamp():state='EXPIRED'
+            key=self._row_key(record['own'],record['negotiation'],record['operator'])
+            row={'rowId':key,'code':code,'name':f.get('Symbol',code),'bondUniCode':None,
                  'flowId':record['source_seq'],'issueTime':int(record['stamp']*1000),'term':f.get('ResidualMaturity'),
                  'bondRating':f.get('CreditRating'),'issuerRating':f.get('SubjectRating'),'tags':[],
                  'ib':None,'io':None,'ibv':None,'iov':None,'ob':None,'oo':None,'obv':None,'oov':None,'obs':None,'oos':None,
@@ -260,6 +390,8 @@ class QtQuoteBook:
                         if Decimal(decimal_text(f[ori]))!=Decimal(f[price]):reason='QUALIFIED_PRICE'
                     except (ValueError,InvalidOperation):reason='QUALIFIED_PRICE'
                 row['qt_compare_reasons'][side]=reason
+            if 'occurrences' in record.keys():
+                row['_occurrences'] = record['occurrences']
             result.append(row)
         return result
 
@@ -323,14 +455,12 @@ def configured_book(state_dir):
     if not p.is_absolute() or p.is_symlink() or p.stat().st_mode & 0o077 or p.stat().st_size>65536:
         raise ValueError('QT_CONFIG_MUST_BE_PRIVATE_ABSOLUTE_FILE')
     data=json.loads(p.read_text(encoding='utf8'))
-    required={'enabled','source_id','account_owners','timezone','journal_path'}
-    if not isinstance(data,dict) or set(data)!=required or type(data['enabled']) is not bool:
+    if not isinstance(data,dict) or not journal_shape(data):
         raise ValueError('QT_CONFIG_INVALID')
     if not data['enabled']:return None
     journal=Path(data['journal_path'])
     if not journal.is_absolute():raise ValueError('QT_JOURNAL_ABSOLUTE_PATH_REQUIRED')
-    return QtQuoteBook(Path(state_dir)/'qt-dialogues.sqlite',source_id=data['source_id'],
-                       account_owners=data['account_owners'],timezone=data['timezone'],journal=journal)
+    return QtQuoteBook.from_journal(state_dir, data)
 
 
 class UnavailableQtBook:

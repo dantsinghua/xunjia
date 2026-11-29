@@ -8,6 +8,9 @@ from zoneinfo import ZoneInfo
 from .store import identity
 
 
+from .store import decoded_row
+
+
 def message_trace(store, owner, message_id):
     identity(message_id, 'message id', 64)
     with store.db.transaction(write=False) as tx:
@@ -48,10 +51,10 @@ def message_trace(store, owner, message_id):
                 WHERE p.thread_id=? AND g.owner_id=? AND d.member_id IN ({','.join('?' for _ in member_ids)})
                 ORDER BY d.created_at,d.{key}""", (thread, owner, *member_ids)).fetchall():
                 item = dict(r)
-                basis = json.loads(item['basis_json'])
+                basis = json.loads(item.pop('basis_json'))
                 if not isinstance(basis, dict) or item['member_id'] not in members or basis.get('observed_watermark') not in watermarks:
                     continue
-                item['basis'] = json.loads(item.pop('basis_json'))
+                item['basis'] = basis
                 item['result'] = json.loads(item.pop('result_json'))
                 item.pop('lease_token', None)
                 target.append(item)
@@ -65,35 +68,25 @@ def message_trace(store, owner, message_id):
         if message['direction'] == 'out' and message['native_id']:
             predicates.append('c.native_id=?')
             parameters.append(message['native_id'])
-        commands = []
-        for r in tx.execute("""SELECT c.* FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id
+        rows = tx.execute("""SELECT c.* FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id
             WHERE c.thread_id=? AND g.owner_id=? AND (""" + (' OR '.join(predicates) or '1=0') +
-            ') ORDER BY c.created_at,c.command_id', tuple(parameters)).fetchall():
-            item = dict(r)
-            for field in ('body', 'basis', 'result'):
-                item[field] = json.loads(item.pop(field + '_json'))
-            commands.append(item)
+            ') ORDER BY c.created_at,c.command_id', tuple(parameters)).fetchall()
+        commands = [decoded_row(row, 'body', 'basis', 'result') for row in rows]
         # Outbound records point to their generating decision via command_id,
         # even though A's input watermark precedes the outbound message itself.
         for command in commands:
             for r in tx.execute("""SELECT d.* FROM xj2_decision d JOIN xj2_peer p ON p.member_id=d.member_id
                 JOIN xj2_group g ON g.group_id=p.group_id WHERE d.command_id=? AND p.thread_id=? AND g.owner_id=?""",
                 (command['command_id'], thread, owner)).fetchall():
-                item = dict(r)
-                if any(d['decision_id'] == item['decision_id'] for d in decisions):
-                    continue
-                item['basis'] = json.loads(item.pop('basis_json'))
-                item['result'] = json.loads(item.pop('result_json'))
-                decisions.append(item)
+                if not any(d['decision_id'] == r['decision_id'] for d in decisions):
+                    decisions.append(decoded_row(r, 'basis', 'result'))
         entities = {message_id}
         for rows, key in ((analyses, 'analysis_id'), (replies, 'job_id'), (decisions, 'decision_id'), (commands, 'command_id')):
             entities.update(r[key] for r in rows)
         audits = []
         for entity in sorted(entities):
             for r in tx.execute('SELECT * FROM xj2_audit WHERE owner_id=? AND entity_id=? ORDER BY created_at,audit_id', (owner, entity)).fetchall():
-                item = dict(r)
-                item['data'] = json.loads(item.pop('data_json'))
-                audits.append(item)
+                audits.append(decoded_row(r, 'data'))
 
     evidence = dict(message=message, scopes=scopes, analyses=analyses, replies=replies,
                     decisions=decisions, commands=commands, audits=audits)

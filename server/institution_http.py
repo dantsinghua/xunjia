@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
-from fastapi import APIRouter,Request
+from fastapi import APIRouter,Body,Request
 from fastapi.responses import FileResponse,JSONResponse
 from relay.protocol import token
 from relay.institution_archive import MediaIntegrityError
@@ -21,6 +21,12 @@ def institution_router(selection):
         if re.fullmatch(r'[1-9][0-9]{0,18}',value) is None or int(value)>maximum:
             raise ValueError(label+'无效')
         return int(value)
+    @router.post('/receipts/{command_id}/sync-manual-fence')
+    def sync_manual_fence(request:Request,command_id:str,body:dict=Body(default_factory=dict)):
+        owner=checked(request,set())
+        if body:raise ValueError('屏障同步仅接受已取消的指令标识')
+        return {'ok':True,'data':selection.institution.recover_manual_fence(owner,request.headers.get('X-Xunjia-Context'),command_id)}
+
     @router.get('/history')
     def history(request:Request):
         owner=checked(request,{'before','limit','peer'})

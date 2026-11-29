@@ -2,6 +2,8 @@
 import type { BondRow, QtColumn } from '../lib/types'
 const props = defineProps<{
   rows: (BondRow & { dispIb?: string; dispIo?: string })[]
+  padTop?: number
+  padBottom?: number
   columns: QtColumn[]
   isPicked: (id: string) => boolean
   allChecked: boolean
@@ -25,7 +27,8 @@ const states: Record<string,string> = {ACTIVE:'有效报价记录',WITHDRAWN:'�
       <th>记录状态</th>
     </tr></thead>
     <tbody>
-      <tr v-if="!rows.length"><td :colspan="columns.length + 6" data-testid="channel-note">{{ emptyReason || '本人暂无QT对话报价；不会以示例数据填充。' }}</td></tr>
+      <tr v-if="padTop" aria-hidden="true"><td class="spacer" :colspan="columns.length+6" :style="{height:padTop+'px'}" /></tr>
+      <tr v-if="!rows.length && !padTop && !padBottom"><td :colspan="columns.length + 6" data-testid="channel-note">{{ emptyReason || '本人暂无QT对话报价；不会以示例数据填充。' }}</td></tr>
       <tr v-for="row in props.rows" :key="row.rowId" data-testid="qt-detail-row" :data-row-id="row.rowId">
         <td class="qt-name"><input type="checkbox" :checked="isPicked(row.rowId || '')" :aria-label="`选择QT明细 ${row.qtFields?.NegotiationID || ''}`" @change="emit('toggle', row.rowId || '')" />
           <button type="button" @click="emit('open',row)">{{ row.name }}</button><small>{{ row.code }}</small></td>
@@ -34,6 +37,7 @@ const states: Record<string,string> = {ACTIVE:'有效报价记录',WITHDRAWN:'�
         <td v-for="col in columns" :key="col.key" :data-qt-field="col.key" :title="text(row,col.key)">{{ text(row,col.key) }}</td>
         <td :title="row.qtStatus">{{ states[row.qtStatus || ''] || row.qtStatus || '待核对' }}</td>
       </tr>
+      <tr v-if="padBottom" aria-hidden="true"><td class="spacer" :colspan="columns.length+6" :style="{height:padBottom+'px'}" /></tr>
     </tbody>
   </table>
 </template>
@@ -41,6 +45,8 @@ const states: Record<string,string> = {ACTIVE:'有效报价记录',WITHDRAWN:'�
 <style scoped>
 .qt-table { border-collapse: separate; border-spacing: 0; width: max-content; min-width: 100%; font-size: 12px; }
 .qt-table th, .qt-table td { min-width: 115px; max-width: 280px; padding: 9px 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--line, #e9e4de); text-align: left; }
+.qt-table tbody tr[data-row-id] { height:48px; }
+.qt-table td.spacer { padding:0; border:0; }
 .qt-table th { position: sticky; top: 0; z-index: 2; background: var(--surface, #faf7f2); }
 .qt-table .qt-name { position: sticky; left: 0; z-index: 1; min-width: 220px; background: var(--surface, #faf7f2); }
 .qt-table th.qt-name { z-index: 3; }

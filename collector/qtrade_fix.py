@@ -16,14 +16,12 @@ import ssl
 import time
 from zoneinfo import ZoneInfo
 
+from .qtrade_fix_frame import FixProtocolError, encode_frame, feed_frames, positive
+
 SOH = b'\x01'
 MAX_BODY = 256 * 1024
 SESSION_TYPES = frozenset(('A', '0', '1', '2', '3', '4', '5'))
 HEADER_TAGS = frozenset(('8', '9', '10', '49', '56', '34', '52', '43', '97', '122', '369'))
-
-
-class FixProtocolError(ValueError):
-    """Fixed safe code only; never include raw Logon or vendor Text."""
 
 
 class FixAuthenticationError(FixProtocolError):
@@ -36,25 +34,7 @@ class FixDisconnected(ConnectionError):
 
 def encode(fields, *, encoding='utf-8'):
     """Produce byte-counted SOH framing; no display-pipe substitution."""
-    if not isinstance(fields, (list, tuple)) or not fields or str(fields[0][0]) != '35':
-        raise FixProtocolError('QT_FIX_MSGTYPE_FIRST')
-    seen = set()
-    body = bytearray()
-    for tag, value in fields:
-        tag = str(tag)
-        if not re.fullmatch(r'[1-9][0-9]{0,5}', tag) or tag in seen or tag in ('8', '9', '10'):
-            raise FixProtocolError('QT_FIX_TAG_INVALID')
-        if not isinstance(value, str) or any(ord(c) < 32 or ord(c) == 127 for c in value):
-            raise FixProtocolError('QT_FIX_VALUE_INVALID')
-        seen.add(tag)
-        try:
-            body.extend(tag.encode('ascii') + b'=' + value.encode(encoding) + SOH)
-        except (UnicodeError, LookupError):
-            raise FixProtocolError('QT_FIX_ENCODING_INVALID') from None
-    if not 0 < len(body) <= MAX_BODY:
-        raise FixProtocolError('QT_FIX_BODY_TOO_LARGE')
-    wire = b'8=FIX.4.4\x019=' + str(len(body)).encode() + SOH + body
-    return wire + b'10=' + f'{sum(wire) % 256:03d}'.encode() + SOH
+    return encode_frame(fields, encoding, MAX_BODY, SOH)
 
 
 class Framer:
@@ -66,60 +46,7 @@ class Framer:
         self.buffer = bytearray()
 
     def feed(self, chunk):
-        if not isinstance(chunk, bytes):
-            raise FixProtocolError('QT_FIX_BYTES_REQUIRED')
-        self.buffer.extend(chunk)
-        if len(self.buffer) > MAX_BODY * 8:
-            raise FixProtocolError('QT_FIX_BUFFER_LIMIT')
-        messages = []
-        prefix = b'8=FIX.4.4\x019='
-        while self.buffer:
-            if not (self.buffer.startswith(prefix) or prefix.startswith(self.buffer)):
-                raise FixProtocolError('QT_FIX_HEADER_INVALID')
-            end = self.buffer.find(SOH, len(prefix))
-            if end < 0:
-                if len(self.buffer) > len(prefix) + 8:
-                    raise FixProtocolError('QT_FIX_LENGTH_INVALID')
-                break
-            length = self.buffer[len(prefix):end]
-            if not re.fullmatch(rb'[1-9][0-9]{0,5}', length) or int(length) > MAX_BODY:
-                raise FixProtocolError('QT_FIX_LENGTH_INVALID')
-            trailer = end + 1 + int(length)
-            size = trailer + 7
-            if len(self.buffer) < size:
-                break
-            raw = bytes(self.buffer[:size])
-            if raw[trailer - 1:trailer] != SOH or not re.fullmatch(rb'10=[0-9]{3}\x01', raw[trailer:]):
-                raise FixProtocolError('QT_FIX_TRAILER_INVALID')
-            if sum(raw[:trailer]) % 256 != int(raw[trailer + 3:trailer + 6]):
-                raise FixProtocolError('QT_FIX_CHECKSUM_INVALID')
-            values = {}
-            pairs = raw[:-1].split(SOH)
-            for part in pairs:
-                tag, separator, value = part.partition(b'=')
-                if not separator or not re.fullmatch(rb'[1-9][0-9]{0,5}', tag):
-                    raise FixProtocolError('QT_FIX_TAG_INVALID')
-                key = tag.decode('ascii')
-                if key in values:
-                    raise FixProtocolError('QT_FIX_DUPLICATE_TAG')
-                try:
-                    decoded = value.decode(self.encoding)
-                except UnicodeError:
-                    raise FixProtocolError('QT_FIX_ENCODING_INVALID') from None
-                if any((ord(c) < 32 and not (key == '18026' and c in '\r\n\t')) or ord(c) == 127 for c in decoded):
-                    raise FixProtocolError('QT_FIX_VALUE_INVALID')
-                values[key] = decoded
-            if list(values)[:3] != ['8', '9', '35'] or list(values)[-1] != '10':
-                raise FixProtocolError('QT_FIX_FIELD_ORDER_INVALID')
-            del self.buffer[:size]
-            messages.append(values)
-        return messages
-
-
-def positive(value, code):
-    if not isinstance(value, str) or not re.fullmatch(r'[1-9][0-9]{0,11}', value):
-        raise FixProtocolError(code)
-    return int(value)
+        return feed_frames(self.buffer, chunk, self.encoding, MAX_BODY, SOH)
 
 
 class Session:
@@ -203,23 +130,13 @@ class Session:
     async def accept(self, fields, *, probe=False):
         seq = self.check_identity(fields)
         self.last_rx = time.monotonic()
-        if not self.logged_on and fields.get('35') not in ('A','5'):
-            raise FixProtocolError('QT_FIX_LOGON_REQUIRED')
-        if not self.logged_on and seq != 1:
-            raise FixProtocolError('QT_FIX_RECONNECT_SEQUENCE_MUST_START_AT_ONE')
+        if not self.logged_on:
+            if fields.get('35') not in ('A', '5'):
+                raise FixProtocolError('QT_FIX_LOGON_REQUIRED')
+            if seq != 1:
+                raise FixProtocolError('QT_FIX_RECONNECT_SEQUENCE_MUST_START_AT_ONE')
         digest = self.fingerprint(fields)
-        if seq < self.expected:
-            if fields.get('43') != 'Y':
-                raise FixProtocolError('QT_FIX_SEQUENCE_REGRESSION')
-            if seq in self.recent and self.recent[seq] != digest:
-                raise FixProtocolError('QT_FIX_SEQUENCE_CONTENT_CONFLICT')
-            # A retransmitted GapFill can extend beyond the current expected number.
-            if fields.get('35') == '4' and fields.get('123') == 'Y' and positive(fields.get('36'), 'QT_FIX_NEW_SEQUENCE_INVALID') > self.expected:
-                await self.process(fields, probe=probe)
-            else:
-                self.metric('session_duplicates')
-                return
-        elif seq > self.expected:
+        if seq > self.expected:
             if len(self.pending) >= 256 or sum(len(repr(v)) for v in self.pending.values()) + len(repr(fields)) > MAX_BODY*4:
                 raise FixProtocolError('QT_FIX_GAP_BUFFER_LIMIT')
             if seq in self.pending and self.fingerprint(self.pending[seq]) != digest:
@@ -227,8 +144,20 @@ class Session:
             self.pending[seq] = fields
             await self.request_gap()
             return
-        else:
-            await self.process(fields, probe=probe)
+        current = seq == self.expected
+        if not current:
+            if fields.get('43') != 'Y':
+                raise FixProtocolError('QT_FIX_SEQUENCE_REGRESSION')
+            if seq in self.recent and self.recent[seq] != digest:
+                raise FixProtocolError('QT_FIX_SEQUENCE_CONTENT_CONFLICT')
+            # A retransmitted GapFill can extend beyond the current expected number.
+            extends_gap = (fields.get('35') == '4' and fields.get('123') == 'Y'
+                           and positive(fields.get('36'), 'QT_FIX_NEW_SEQUENCE_INVALID') > self.expected)
+            if not extends_gap:
+                self.metric('session_duplicates')
+                return
+        await self.process(fields, probe=probe)
+        if current:
             if fields.get('35') != '4':
                 self.expected += 1
             self.recent[seq] = digest

@@ -3,16 +3,16 @@ Network/model calls never run under database locks. Analysis scheduling is
 independent of sending controls and outstanding native acknowledgements.
 """
 from __future__ import annotations
+from contextlib import suppress
 from copy import deepcopy
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
-import hashlib
 import json
 import math
 import re
 import time
 from .prices import InvalidFact, Price, StaleDecision, number, resolve_yield_suffix, valuation_quote, volume_wan
-from .store import Store, encoded, new_id
-from .validation import economics, token_side, validate_public_text, validate_observation
+from .store import json_digest, Store, encoded, new_id, rotating_page
+from .validation import economics, member_mentions, member_regions, token_side, validate_public_text, validate_observation
 from .reply_render import render_reply_plan, reply_requirements, requested_volume_signature, handoff_notice_source
 from .slots import collect_candidates, window_reference_gaps
 from .text_roles import numeric_spelling, settlement_literal
@@ -201,14 +201,8 @@ class Engine:
                  and not m.get('historical') and m['message_id'] in refs}
         regions={}
         for ref,message in current.items():
-            marks=[]
-            for alias,mids in aliases.items():
-                if len(mids)==1:
-                    marks.extend((m.start(),next(iter(mids))) for m in re.finditer(
-                        r'(?<![a-z0-9])'+re.escape(alias)+r'(?![a-z0-9])',message['text'],re.I))
-            marks.sort()
-            regions[ref]=[(start,next((end for end,other in marks[index+1:] if other!=mid),len(message['text'])))
-                          for index,(start,mid) in enumerate(marks) if mid==member['member_id']] if marks else [(0,len(message['text']))]
+            marks = sorted((start, mid) for start, _, mid in member_mentions(message['text'], aliases, re.I))
+            regions[ref] = member_regions(message['text'], marks, member['member_id'])
         return current,regions
 
     def _cash_settlement(self,snapshot,observation,member,requested,aliases):
@@ -248,6 +242,26 @@ class Engine:
             if resolved and (requested.startswith('T+') or requested==resolved):dates.add(resolved)
         return next(iter(dates)) if len(dates)==1 else None
 
+    def _cash_terms(self, code):
+        snapshot = self.service.reference_provider.snapshot()
+        matches = [bond for bond in snapshot.bonds if code in (bond.get('bond_id'), bond.get('code'))]
+        if len(matches) == 1:
+            bond_id = matches[0].get('bond_id') or code
+            return bond_id, snapshot.terms.get(bond_id, {}).get('terms_snapshot_id')
+        return None
+
+    def _cash_yield(self, terms, kind, value, settlement):
+        bond_id, terms_id = terms
+        request = {'schema_version':'1', 'operation':'yield_from_price', 'inputs':{
+            'bond_id':bond_id, 'terms_snapshot_id':terms_id, 'settlement_date':settlement,
+            'price_type':'clean' if kind=='NET_PRICE' else 'dirty', 'price_per_100':value}}
+        response = self.tools.invoke('bond_calc', request)
+        data = response.get('data') or {}
+        result = data.get('result') or {}
+        valid = (response.get('status') in ('ok','partial') and not data.get('hypothetical')
+                 and result.get('yield_pct') is not None and result.get('solver_status')=='converged')
+        return request, response, result['yield_pct'] if valid else None
+
     def _cash_conversion(self,snapshot,observation,member):
         price=observation['changes'].get('price')
         if not price or price['kind']=='YIELD' or not price.get('settlement_date'):return None
@@ -256,25 +270,15 @@ class Engine:
         settlement=price['settlement_date']
         if self.service.reference_provider is None:return {'status':'TERMS_NOT_CONFIGURED','member_id':member['member_id']}
         try:
-            snapshot_data=self.service.reference_provider.snapshot()
-            matches=[b for b in snapshot_data.bonds if member['bond_code'] in (b.get('bond_id'),b.get('code'))]
-            if len(matches)!=1:return {'status':'BOND_TERMS_UNRESOLVED','member_id':member['member_id']}
-            bond_id=matches[0].get('bond_id') or member['bond_code']
-            terms=snapshot_data.terms.get(bond_id,{})
-            if not terms.get('terms_snapshot_id'):return {'status':'VERIFIED_TERMS_MISSING','member_id':member['member_id']}
-            request={'schema_version':'1','operation':'yield_from_price','inputs':{
-                'bond_id':bond_id,'terms_snapshot_id':terms['terms_snapshot_id'],
-                'settlement_date':settlement,'price_type':'clean' if price['kind']=='NET_PRICE' else 'dirty',
-                'price_per_100':price['value']}}
-            response=self.tools.invoke('bond_calc',request)
-            data=response.get('data') or {};out=data.get('result') or {}
-            accepted=(response.get('status') in ('ok','partial') and not data.get('hypothetical')
-                      and out.get('yield_pct') is not None and out.get('solver_status')=='converged')
-            record={'member_id':member['member_id'],'request':request,'response':response,'status':'VERIFIED' if accepted else 'CALCULATION_UNAVAILABLE'}
-            if accepted:
-                ref='calc-'+hashlib.sha256(encoded(record).encode()).hexdigest()
+            terms = self._cash_terms(member['bond_code'])
+            if terms is None:return {'status':'BOND_TERMS_UNRESOLVED','member_id':member['member_id']}
+            if not terms[1]:return {'status':'VERIFIED_TERMS_MISSING','member_id':member['member_id']}
+            request, response, yield_pct = self._cash_yield(terms, price['kind'], price['value'], settlement)
+            record={'member_id':member['member_id'],'request':request,'response':response,'status':'VERIFIED' if yield_pct is not None else 'CALCULATION_UNAVAILABLE'}
+            if yield_pct is not None:
+                ref='calc-'+json_digest(record)
                 normalized=Price(price['kind'],price['value'],settlement_date=settlement,
-                                 computed_yield=str(Decimal(out['yield_pct']).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)),calculation_ref=ref)
+                                 computed_yield=str(Decimal(yield_pct).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)),calculation_ref=ref)
                 observation['changes']['price']=normalized.dump();record['calculation_ref']=ref
             return record
         except Exception as exc:
@@ -305,11 +309,8 @@ class Engine:
         missing={}
         for message in snapshot['messages']:
             if message.get('direction')!='in' or message.get('historical') or message.get('kind')=='retract':continue
-            text=message['text'];anchors=[]
-            for alias,mids in aliases.items():
-                if len(mids)!=1:continue
-                for match in re.finditer(r'(?<![a-z0-9])'+re.escape(alias)+r'(?![a-z0-9])',text,re.I):
-                    anchors.append((match.start(),match.end(),next(iter(mids))))
+            text = message['text']
+            anchors = member_mentions(text, aliases, re.I)
             # Prefer the longest matching spelling at an overlapping anchor.
             unique=[]
             for start,end,mid in sorted(set(anchors),key=lambda hit:(hit[0],-hit[1])):
@@ -340,6 +341,66 @@ class Engine:
                  'validation_error':'Explicit current quote lacks a corresponding observation',
                  'message_ids':list(dict.fromkeys(refs))} for (mid,side),refs in missing.items()]
 
+    def _normalize_member_observation(self, snapshot, observation, member, aliases):
+        changes=observation.get('changes',{})
+        if not isinstance(changes,dict):raise InvalidFact("Invalid changes")
+        interpretation=observation.get('interpretation')
+        if isinstance(interpretation,dict) and interpretation.get('intent')=='SETTLEMENT':
+            question=member.get('settlement_question')
+            self.store._settlement_sources(snapshot,observation,question)
+            previous=member['quotes'][observation['side']]['price']
+            raw=changes.get('price')
+            if (not isinstance(raw,dict) or raw.get('kind') not in ('NET_PRICE','DIRTY_PRICE')
+                    or (raw.get('kind'),raw.get('value'))!=(previous['kind'],previous['value'])
+                    or set(raw)-{'kind','value','settlement_date'}):
+                raise InvalidFact('Settlement answer must retain the bound cash price')
+            settlement=self._cash_settlement(snapshot,observation,member,raw.get('settlement_date'),aliases)
+            if settlement is None:raise InvalidFact('Settlement date or published calendar is unavailable')
+            changes['price']=Price(raw['kind'],raw['value'],settlement_date=settlement).dump()
+            return {key:observation[key] for key in ('member_id','side','changes','evidence','settlement_binding')}
+        if 'settlement_binding' in observation:
+            raise InvalidFact('Settlement binding requires the explicit supplement intent')
+        if isinstance(interpretation,dict) and interpretation.get('intent') in ('QUOTE','INDICATIVE','QUESTION','REPORTED') and 'assertion' not in changes:
+            changes['assertion']=interpretation['intent']
+            evidence=observation.get('evidence',{})
+            evidence['assertion']=list(dict.fromkeys(ref for refs in evidence.values() for ref in refs))
+        price=changes.get('price')
+        raw_price=deepcopy(price)
+        if isinstance(price,dict):
+            raw=dict(price);notation=raw.pop('notation','ABSOLUTE')
+            if raw.get('computed_yield') is not None:
+                raise InvalidFact('Model may not invent calculator evidence or derived yields; use verified calculator integration')
+            if notation=='YIELD_SUFFIX':
+                current=member['quotes'].get(observation.get('side'),{}).get('price')
+                if current and current.get('kind')=='YIELD':anchor=current['value']
+                else:
+                    previous=json.loads(member.get('our_quote_json','{}')).get('price',{})
+                    if previous.get('kind')=='YIELD':anchor=previous['value']
+                    else:
+                        value,_day=self.service.valuation(member['bond_code']);anchor=value.yield_pct
+                raw['kind']='YIELD';raw['value']=str(resolve_yield_suffix(raw['value'],contextual_anchor=anchor))
+            elif notation=='CHINABOND_BP':
+                value,_day=self.service.valuation(member['bond_code'])
+                raw['kind']='YIELD';raw['value']=str(valuation_quote(value.yield_pct,raw['value']))
+            elif notation!='ABSOLUTE':raise InvalidFact('Unsupported price notation')
+            if raw.get('kind') in ('NET_PRICE','DIRTY_PRICE'):
+                current,regions=self._cash_sources(snapshot,observation,member,aliases)
+                candidates=[c for c in collect_candidates(snapshot) if c['message_id'] in current
+                            and any(left<=c['start'] and c['end']<=right for left,right in regions[c['message_id']])]
+                current_text=[current[ref]['text'][left:right] for ref,ranges in regions.items() for left,right in ranges]
+                if (any({'DATE','SETTLEMENT'}.intersection(c['roles']) for c in candidates)
+                        and not any({'NET_PRICE','DIRTY_PRICE'}.intersection(c['roles']) for c in candidates)
+                        and not any(re.search(r'(?:按|照|沿用|采用).{0,12}(?:价|报价|条件)',text) for text in current_text)):
+                    raise InvalidFact('Settlement-only reply cannot replay or reconfirm a historical cash price')
+            if raw.get('kind') in ('NET_PRICE','DIRTY_PRICE') and raw.get('settlement_date') is not None:
+                raw['settlement_date']=self._cash_settlement(snapshot,observation,member,raw['settlement_date'],aliases)
+            changes['price']=Price.load(raw).dump()
+        if changes.get('volume_wan') is not None:
+            # All target quantities and quoted-amount fields explicitly use wan.
+            # LLM supplies the raw classified QUANTITY, never a bare price token.
+            changes['volume_wan']=str(volume_wan(str(changes['volume_wan']),contextual_unit='万'))
+        return validate_observation(snapshot,observation,aliases,raw_price=raw_price)
+
     def _normalize(self,snapshot,result,check_coverage=True):
         result['_verified_calculations']=[]
         snapshot=deepcopy(snapshot)
@@ -364,10 +425,7 @@ class Engine:
         # Explicit unique codes/aliases beat a model's obsolete focus. No quoted
         # price is reassigned: incompatible observations fail field evidence checks.
         for message in snapshot['messages']:
-            explicit=set()
-            text=message['text'].casefold()
-            for alias,mids in aliases.items():
-                if len(mids)==1 and re.search(r'(?<![a-z0-9])'+re.escape(alias)+r'(?![a-z0-9])',text):explicit.update(mids)
+            explicit = {mid for _, _, mid in member_mentions(message['text'].casefold(), aliases)}
             if explicit:
                 scopes[message['message_id']]=sorted(explicit)
                 unclear=unresolved.get(message['message_id'],[])
@@ -383,68 +441,7 @@ class Engine:
                 if 'validation_error' in observation:raise InvalidFact(observation['validation_error'])
                 member=members.get(observation.get('member_id'))
                 if not member:raise InvalidFact("Unknown member")
-                changes=observation.get('changes',{})
-                if not isinstance(changes,dict):raise InvalidFact("Invalid changes")
-                interpretation=observation.get('interpretation')
-                if isinstance(interpretation,dict) and interpretation.get('intent')=='SETTLEMENT':
-                    question=member.get('settlement_question')
-                    self.store._settlement_sources(snapshot,observation,question)
-                    previous=member['quotes'][observation['side']]['price']
-                    raw=changes.get('price')
-                    if (not isinstance(raw,dict) or raw.get('kind') not in ('NET_PRICE','DIRTY_PRICE')
-                            or (raw.get('kind'),raw.get('value'))!=(previous['kind'],previous['value'])
-                            or set(raw)-{'kind','value','settlement_date'}):
-                        raise InvalidFact('Settlement answer must retain the bound cash price')
-                    settlement=self._cash_settlement(snapshot,observation,member,raw.get('settlement_date'),aliases)
-                    if settlement is None:raise InvalidFact('Settlement date or published calendar is unavailable')
-                    changes['price']=Price(raw['kind'],raw['value'],settlement_date=settlement).dump()
-                    validated={key:observation[key] for key in ('member_id','side','changes','evidence','settlement_binding')}
-                    calculation=self._cash_conversion(snapshot,validated,member)
-                    if calculation:result['_verified_calculations'].append(calculation)
-                    checked.append(validated)
-                    continue
-                if 'settlement_binding' in observation:
-                    raise InvalidFact('Settlement binding requires the explicit supplement intent')
-                if isinstance(interpretation,dict) and interpretation.get('intent') in ('QUOTE','INDICATIVE','QUESTION','REPORTED') and 'assertion' not in changes:
-                    changes['assertion']=interpretation['intent']
-                    evidence=observation.get('evidence',{})
-                    evidence['assertion']=list(dict.fromkeys(ref for refs in evidence.values() for ref in refs))
-                price=changes.get('price')
-                raw_price=deepcopy(price)
-                if isinstance(price,dict):
-                    raw=dict(price);notation=raw.pop('notation','ABSOLUTE')
-                    if raw.get('computed_yield') is not None:
-                        raise InvalidFact('Model may not invent calculator evidence or derived yields; use verified calculator integration')
-                    if notation=='YIELD_SUFFIX':
-                        current=member['quotes'].get(observation.get('side'),{}).get('price')
-                        if current and current.get('kind')=='YIELD':anchor=current['value']
-                        else:
-                            previous=json.loads(member.get('our_quote_json','{}')).get('price',{})
-                            if previous.get('kind')=='YIELD':anchor=previous['value']
-                            else:
-                                value,_day=self.service.valuation(member['bond_code']);anchor=value.yield_pct
-                        raw['kind']='YIELD';raw['value']=str(resolve_yield_suffix(raw['value'],contextual_anchor=anchor))
-                    elif notation=='CHINABOND_BP':
-                        value,_day=self.service.valuation(member['bond_code'])
-                        raw['kind']='YIELD';raw['value']=str(valuation_quote(value.yield_pct,raw['value']))
-                    elif notation!='ABSOLUTE':raise InvalidFact('Unsupported price notation')
-                    if raw.get('kind') in ('NET_PRICE','DIRTY_PRICE'):
-                        current,regions=self._cash_sources(snapshot,observation,member,aliases)
-                        candidates=[c for c in collect_candidates(snapshot) if c['message_id'] in current
-                                    and any(left<=c['start'] and c['end']<=right for left,right in regions[c['message_id']])]
-                        current_text=[current[ref]['text'][left:right] for ref,ranges in regions.items() for left,right in ranges]
-                        if (any({'DATE','SETTLEMENT'}.intersection(c['roles']) for c in candidates)
-                                and not any({'NET_PRICE','DIRTY_PRICE'}.intersection(c['roles']) for c in candidates)
-                                and not any(re.search(r'(?:按|照|沿用|采用).{0,12}(?:价|报价|条件)',text) for text in current_text)):
-                            raise InvalidFact('Settlement-only reply cannot replay or reconfirm a historical cash price')
-                    if raw.get('kind') in ('NET_PRICE','DIRTY_PRICE') and raw.get('settlement_date') is not None:
-                        raw['settlement_date']=self._cash_settlement(snapshot,observation,member,raw['settlement_date'],aliases)
-                    changes['price']=Price.load(raw).dump()
-                if changes.get('volume_wan') is not None:
-                    # All target quantities and quoted-amount fields explicitly use wan.
-                    # LLM supplies the raw classified QUANTITY, never a bare price token.
-                    changes['volume_wan']=str(volume_wan(str(changes['volume_wan']),contextual_unit='万'))
-                validated=validate_observation(snapshot,observation,aliases,raw_price=raw_price)
+                validated = self._normalize_member_observation(snapshot, observation, member, aliases)
                 calculation=self._cash_conversion(snapshot,validated,member)
                 if calculation:result['_verified_calculations'].append(calculation)
                 checked.append(validated)
@@ -538,6 +535,7 @@ class Engine:
             'initial_response':None,'initial_errors':[],'repair_response':None,'repair_error':None,
             'initial_elapsed_ms':0,'repair_elapsed_ms':0}
         frozen={}
+        result=None
         def final_analysis(result,*,repair=False):
             if repair:
                 self._check_evidence_repair(job['snapshot'],frozen['original'],result,repair_audit['targets'])
@@ -602,31 +600,41 @@ class Engine:
             saved=self.store.commit_analysis(owner,job['analysis_id'],job['lease_token'],
                 scopes=result['scopes'],observations=result['observations'],unresolved=result['unresolved'],
                 corrections=result.get('corrections'),public_tool_results=result['_public_tool_results'],
-                reconfirm_current_quotes=self.context_policy_revision=='latest_quote_confirmation_v1')
-            if repair_audit['succeeded']:
-                rejected={entry['index'] for entry in saved['rejected']}
-                if rejected & {target['index'] for target in repair_audit['targets']}:
-                    repair_audit['succeeded']=False
-                    repair_audit['repair_error']='Repaired evidence was rejected by the final Store contract'
-            saved['repair']=deepcopy(repair_audit)
-            with self.store.write(owner) as tx:
-                tx.execute("UPDATE xj2_analysis SET result_json=? WHERE analysis_id=? AND lease_token=? AND state='COMMITTED'",
-                    (encoded(saved),job['analysis_id'],job['lease_token']))
-                if result.get('_verified_calculations'):
-                    self.store.audit(tx,owner,'cash_conversion_evidence',job['analysis_id'],{'calculations':result['_verified_calculations']})
-            self.service.diagnostics.record('analysis',owner=owner,entity=job['analysis_id'])
-            return saved
+                reconfirm_current_quotes=self.context_policy_revision=='latest_quote_confirmation_v1',
+                repair=repair_audit, calculations=result.get('_verified_calculations'))
         except Exception as exc:
-            repair_audit['succeeded']=False
-            repair_audit['stage_error']=type(exc).__name__+': '+str(exc)
-            try:self.store.fail_analysis(owner,job['analysis_id'],job['lease_token'],reason=type(exc).__name__,retry_after_seconds=min(60,2**min(job['attempt'],5)))
-            except Exception:pass
-            self.service.diagnostics.record('analysis',owner=owner,code='ANALYSIS_RETRY',error=exc,entity=job['analysis_id'])
+            repair_audit.update(succeeded=False, stage_error=type(exc).__name__+': '+str(exc))
+            # 提交确认可能在服务端事务完成后丢失。先按同一 owner 和租约读取持久结果。
+            try:
+                with self.store.db.transaction(write=False) as tx:
+                    row = tx.execute("SELECT a.state,a.result_json FROM xj2_analysis a JOIN xj2_thread t ON t.thread_id=a.thread_id WHERE a.analysis_id=? AND a.lease_token=? AND t.owner_id=?",
+                        (job['analysis_id'],job['lease_token'],owner)).fetchone()
+            except Exception:
+                return {'facts_committed':None,'analysis_id':job['analysis_id'],'error':'COMMIT_OUTCOME_UNKNOWN'}
+            if row and row['state']=='COMMITTED':
+                saved=json.loads(row['result_json'])
+                if result is not None:
+                    digest=self.store.analysis_digest(result['scopes'],result['observations'],result['unresolved'],
+                        result.get('corrections'),result['_public_tool_results'],self.context_policy_revision=='latest_quote_confirmation_v1')
+                    calculations=result.get('_verified_calculations')
+                    if saved.get('input_hash')==digest and ('calculation_hash' not in saved or saved['calculation_hash']==json_digest(calculations)):
+                        return saved
+                return {'facts_committed':None,'analysis_id':job['analysis_id'],'error':'COMMITTED_RESULT_MISMATCH'}
+            with suppress(Exception):
+                self.store.fail_analysis(owner,job['analysis_id'],job['lease_token'],reason=type(exc).__name__,retry_after_seconds=min(60,2**min(job['attempt'],5)))
+            with suppress(Exception):
+                self.service.diagnostics.record('analysis',owner=owner,code='ANALYSIS_RETRY',error=exc,entity=job['analysis_id'])
+                with self.store.write(owner) as tx:
+                    self.store.audit(tx,owner,'analysis_evidence_repair',job['analysis_id'],repair_audit)
             return {'facts_committed':False,'analysis_id':job['analysis_id'],'error':type(exc).__name__,'repair':deepcopy(repair_audit)}
+        else:
+            with suppress(Exception):
+                self.service.diagnostics.record('analysis',owner=owner,entity=job['analysis_id'])
+            return saved
         finally:
-            with self.store.write(owner) as tx:
-                self.store.audit(tx,owner,'analysis_evidence_repair',job['analysis_id'],repair_audit)
-                self.store.audit(tx,owner,'analysis_duration',job['analysis_id'],{'elapsed_ms':round((time.monotonic()-start)*1000,3)})
+            with suppress(Exception):
+                with self.store.write(owner) as tx:
+                    self.store.audit(tx,owner,'analysis_duration',job['analysis_id'],{'elapsed_ms':round((time.monotonic()-start)*1000,3)})
     @staticmethod
     def _reply_boundary_yield(boundary):
         if not boundary or boundary['kind']!='YIELD':
@@ -710,13 +718,13 @@ class Engine:
                     and sent['native_id']==actual['native_id']==sent['message_native']
                     and sent['message_direction']=='out' and sent['message_thread']==member['thread_id'] and not sent['message_historical']
                     and sent['message_text']==body.get('text') and sent['message_day']==group['trade_day']
-                    and hashlib.sha256(encoded(body).encode()).hexdigest()==sent['content_hash']
+                    # native_delivered 已校验本条命令规范化正文的摘要。
                     and sent['account_epoch']==self.store.account_epoch(tx,owner,thread['account_uid'],
                         workbench_id=thread.get('workbench_id') or ''))
-                actual['verified_sent']=actual['native_delivered'] and native_sent_at(sent) is not None
                 if actual['native_delivered']:
                     actual['text']=body['text']
                     actual['sent_at']=native_sent_at(sent)
+                    actual['verified_sent']=actual['sent_at'] is not None
         context['quote_constraints']=self._quote_constraints(context)
         context['handoff_evidence']=self.commands._handoff_evidence(tx,mid,context['quotes'],actual,thread['analyzed_revision'])
         context['analysis_tool_results']=[]
@@ -744,21 +752,14 @@ class Engine:
         if (not price.settlement_date or price.settlement_date!=peer.get('settlement_date')
                 or not peer.get('calculation_ref') or self.service.reference_provider is None):
             raise InvalidFact('Cash reply needs counterpart-confirmed settlement and comparable verified terms')
-        snapshot=self.service.reference_provider.snapshot()
-        matches=[b for b in snapshot.bonds if context['bond_code'] in (b.get('bond_id'),b.get('code'))]
-        if len(matches)!=1:raise InvalidFact('Bond terms are not unique')
-        bond_id=matches[0].get('bond_id') or context['bond_code']
-        terms=snapshot.terms.get(bond_id,{})
-        request={'schema_version':'1','operation':'yield_from_price','inputs':{'bond_id':bond_id,
-            'terms_snapshot_id':terms.get('terms_snapshot_id'),'settlement_date':price.settlement_date,
-            'price_type':'clean' if price.kind=='NET_PRICE' else 'dirty','price_per_100':price.value}}
-        response=self.tools.invoke('bond_calc',request);data=response.get('data') or {};result=data.get('result') or {}
-        if (response.get('status') not in ('ok','partial') or data.get('hypothetical')
-                or result.get('yield_pct') is None or result.get('solver_status')!='converged'):
+        terms = self._cash_terms(context['bond_code'])
+        if terms is None:raise InvalidFact('Bond terms are not unique')
+        request, response, yield_pct = self._cash_yield(terms, price.kind, price.value, price.settlement_date)
+        if yield_pct is None:
             raise InvalidFact('Verified cash-to-yield calculation unavailable')
-        reference='calc-'+hashlib.sha256(encoded({'request':request,'response':response}).encode()).hexdigest()
+        reference='calc-'+json_digest({'request':request,'response':response})
         return Price(price.kind,price.value,settlement_date=price.settlement_date,
-                     computed_yield=str(result['yield_pct']),calculation_ref=reference)
+                     computed_yield=str(yield_pct),calculation_ref=reference)
     def _validate_reply(self,context,proposal):
         if not isinstance(proposal,dict) or set(proposal)-{'kind','text','our_price','render_plan'}:raise InvalidFact('Unexpected reply fields')
         economic_text=proposal.get('text','')
@@ -840,7 +841,7 @@ class Engine:
             recent=sorted(context['context']+context['unresolved_messages'],key=lambda m:m['ingest_revision'])
             first_reconfirmation=context['reconfirm_day'] and not context['reconfirm_command_id']
             if not first_reconfirmation and (not recent or recent[-1]['direction']!='in' or recent[-1]['historical']):return None
-            request='decision:'+hashlib.sha256(encoded(basis).encode()).hexdigest()
+            request='decision:'+json_digest(basis)
             old=tx.execute('SELECT * FROM xj2_reply_job WHERE member_id=? AND request_id=?',(mid,request)).fetchone()
             if old and (old['state']=='DONE' or old['lease_until']>self.store.clock()):return None
             token=new_id()
@@ -957,11 +958,8 @@ class Engine:
         if self.client is None:return {'analyzed':0,'decided':0}
         if self.aggregation is None and not force:raise InvalidFact('AGGREGATION_MEASUREMENT_REQUIRED')
         with self.store.db.transaction(write=False) as tx:
-            cursor=getattr(self,'_analysis_cursor','')
             base='SELECT * FROM xj2_thread WHERE analyzed_revision<ingest_revision '
-            candidates=list(tx.execute(base+'AND thread_id>? ORDER BY thread_id LIMIT 100',(cursor,)).fetchall())
-            if len(candidates)<100 and cursor:
-                candidates.extend(tx.execute(base+'AND thread_id<=? ORDER BY thread_id LIMIT ?',(cursor,100-len(candidates))).fetchall())
+            candidates = rotating_page(tx, base, 'thread_id', getattr(self,'_analysis_cursor',''))
             threads=[]
             for candidate in candidates:
                 self._analysis_cursor=candidate['thread_id']
@@ -981,10 +979,7 @@ class Engine:
             base=("SELECT p.member_id,g.owner_id FROM xj2_peer p JOIN xj2_group g ON g.group_id=p.group_id "
                   "JOIN xj2_owner o ON o.owner_id=g.owner_id WHERE g.state='OPEN' AND g.archived=0 "
                   "AND g.send_allowed=1 AND p.send_allowed=1 AND o.send_allowed=1 ")
-            cursor=getattr(self,'_reply_cursor','')
-            members=list(tx.execute(base+"AND p.member_id>? ORDER BY p.member_id LIMIT 100",(cursor,)).fetchall())
-            if len(members)<100 and cursor:
-                members.extend(tx.execute(base+"AND p.member_id<=? ORDER BY p.member_id LIMIT ?",(cursor,100-len(members))).fetchall())
+            members = rotating_page(tx, base, 'p.member_id', getattr(self,'_reply_cursor',''))
             if members:self._reply_cursor=members[-1]['member_id']
             fresh_members=set()
             if members:

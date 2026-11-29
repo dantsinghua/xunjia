@@ -43,16 +43,23 @@ def test_expiry_after_submission_is_not_proof_of_failed_native_execution(tmp_pat
     assert transport.send(cmd())['status'] in ('pending','unknown')
     assert len(wire.uploaded)==1
 
-def test_unknown_receipt_gets_new_readonly_query_round_without_resending_command(tmp_path):
+def test_unknown_receipt_keeps_durable_query_across_restart_and_accepts_late_terminal(tmp_path):
     wire=MQWire();now=[100];transport=wire.transport(B,tmp_path/'t.db',role='service',clock=lambda:now[0])
     collector=wire.transport(B,tmp_path/'collector.db',role='collector',clock=lambda:now[0])
     transport.send(cmd());collector.publish_receipt(cmd(),result(cmd(),'unknown','no-native-proof'))
     assert transport.reconcile(cmd())['status']=='unknown'
     first=[blob for _,_,blob in wire.uploaded if Codec(B,clock=lambda:now[0]).unpack(blob)['kind']=='query']
     now[0]=140
+    transport=wire.transport(B,tmp_path/'t.db',role='service',clock=lambda:now[0])
     assert transport.reconcile(cmd())['status']=='unknown'
     later=[blob for _,_,blob in wire.uploaded if Codec(B,clock=lambda:now[0]).unpack(blob)['kind']=='query']
-    assert len(first)==1 and len(later)==2
+    assert len(first)==1 and len(later)==1
+    assert sum(Codec(B,clock=lambda:now[0]).unpack(blob)['kind']=='command' for _,_,blob in wire.uploaded)==1
+    collector.publish_receipt(cmd(),result(cmd(),'sent','late-native-proof'))
+    now[0]=180
+    transport=wire.transport(B,tmp_path/'t.db',role='service',clock=lambda:now[0])
+    assert transport.reconcile(cmd())['status']=='sent'
+    assert sum(Codec(B,clock=lambda:now[0]).unpack(blob)['kind']=='query' for _,_,blob in wire.uploaded)==1
     assert sum(Codec(B,clock=lambda:now[0]).unpack(blob)['kind']=='command' for _,_,blob in wire.uploaded)==1
 
 def test_expired_cancel_envelope_can_refresh_without_extending_original_send_authorization(tmp_path):

@@ -36,6 +36,20 @@ export const STATUS_COLOR: Record<string, [string, string, string]> = {
   未成交: ['rgba(110,98,88,.12)', '#5C5148', 'rgba(110,98,88,.3)'],
 }
 
+export function statusColors(status: string): [string, string, string] {
+  return STATUS_COLOR[status] || STATUS_COLOR['待询价']
+}
+
+export function tagStyle(tag: string): [string, string] {
+  const colors: Record<string, [string, string]> = {
+    绿: ['rgba(46,125,79,.14)', '#1F6B3E'],
+    科创: ['rgba(30,95,180,.12)', '#1E5FB4'],
+    公募: ['rgba(198,141,88,.2)', '#7A5A2E'],
+    私募: ['rgba(110,98,88,.14)', '#5C5148'],
+  }
+  return colors[tag] || colors['私募']
+}
+
 const FONT_SANS = 'var(--font-ui)'
 
 export const antdTheme: ThemeConfig = {
