@@ -6,6 +6,7 @@ import pytest
 from dify.negotiation_v22.node_code import decode_stage_result
 from server.negotiation.engine import Engine
 from server.negotiation.slots import collect_candidates
+from tests.negotiation_support import store_group
 
 
 def commit_selected(world, member, thread, incoming):
@@ -62,4 +63,4 @@ def test_cross_day_quote_survives_until_actual_sent_question_and_later_inbound(w
     else:
         assert quote.confirmed_day is None
         assert world.member(member)['reconfirm_day'] == '2026-10-19'
-        assert world.store.group(world.owner, group)['summary']['final_confirmed_volume_wan'] == '0'
+        assert store_group(world.store, world.owner, group)['summary']['final_confirmed_volume_wan'] == '0'

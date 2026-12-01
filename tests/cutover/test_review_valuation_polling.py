@@ -4,6 +4,7 @@ import pytest
 from server.negotiation.prices import LimitPolicy, Valuation
 from server.reference_data import ReferenceSnapshot
 from test_review_valuation_recovery import setup, OWNER
+from tests.negotiation_support import store_group
 
 def multi_bond_setup(tmp_path, count):
     app, ref, now, first, member, thread = setup(tmp_path)
@@ -41,7 +42,7 @@ def test_one_reference_snapshot_per_tick_without_calendar_dependency(tmp_path, c
     assert ref.reads == 1, "A source outage must not cause one network timeout per bond"
     assert ref.calendar_reads == 0, "发布日历不再参与BP估算或阻塞恢复"
     for gid in groups:
-        group = app.state.repository.group(OWNER, gid)
+        group = store_group(app.state.repository, OWNER, gid)
         assert group["trade_day"] == ref.day
         assert json.loads(group["boundary_json"]) == ({"kind": "YIELD", "value": "2.65"} if connected else None)
 
@@ -68,5 +69,5 @@ def test_source_cache_failure_does_not_prevent_cross_day_invalidation(tmp_path):
     result = app.state.rollover_once()
     assert result["rolled"] == 3 and result["pending"] == []
     for gid in groups:
-        group = app.state.repository.group(OWNER, gid)
-        assert group["trade_day"] == ref.day and json.loads(group["boundary_json"]) == {"kind":"YIELD","value":"2.63"}
+        group = store_group(app.state.repository, OWNER, gid)
+        assert group["trade_day"] == ref.day and json.loads(group["boundary_json"]) == {"kind":"YIELD","value":"2.64"}  # BUY minimum rounds up

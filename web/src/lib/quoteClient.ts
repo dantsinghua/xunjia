@@ -12,6 +12,7 @@
  * 主线程、专用及共享Worker使用相同已认证连接与批量分发协议。
  */
 import { openQuoteTransport, type Transport } from './quoteTransport'
+import { debugEnabled } from './uiGuards'
 import type {
   BondStatic, ConnectionIdentifiers, QuoteDelta, MainToWorkerMsg, WorkerToMainMsg, WorkerStat, QuoteStats, QuoteTransport,
 } from './quoteTypes'
@@ -46,6 +47,20 @@ export interface QuoteClientOptions {
   transports?: QuoteTransport[]
   /** 一级传输层从构造到收到第一条消息的最长等待,超时视为该级不可用 */
   bootTimeoutMs?: number
+  /** 推送连接状态变化(连上、断开、传输层切换、全部不可用、令牌被拒) */
+  onLinkChange?: (link: QuoteLinkState) => void
+}
+
+export interface QuoteLinkState {
+  /** 尚未确定传输层时为 null */
+  transport: QuoteTransport | null
+  connected: boolean
+  /** 收到过断开事件且尚未重新连上(首次连接中不算) */
+  dropped: boolean
+  /** 网关拒绝当前令牌;不再重连 */
+  authFailed: boolean
+  /** 三级传输层都不可用 */
+  unavailable: boolean
 }
 
 /* ============================ 常量 ============================ */
@@ -104,9 +119,12 @@ class QuoteClientImpl implements QuoteClient {
     worker: null,
   }
   private lastWarnAt: Record<string, number> = {}
+  private readonly onLinkChange?: (link: QuoteLinkState) => void
+  private link: QuoteLinkState = { transport: null, connected: false, dropped: false, authFailed: false, unavailable: false }
 
   constructor(opts: QuoteClientOptions) {
     const clientId = makeClientId(), authToken = opts.authToken || '', userScope = opts.userScope || ''
+    this.onLinkChange = opts.onLinkChange
     this.pullMs = opts.pullIntervalMs ?? DEFAULT_PULL_MS
     this.bootTimeoutMs = opts.bootTimeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS
     this.order = opts.transports?.length ? [...opts.transports] : DEFAULT_ORDER
@@ -258,11 +276,19 @@ class QuoteClientImpl implements QuoteClient {
         if (req) { this.cacheReqs.delete(m.reqId); req.resolve(m.data) }
         break
       }
-      case 'STAT': this.stat.worker = m.stat; this.stat.connected = m.stat.wsState === 'open'; break
-      case 'OPEN': this.stat.connected = true; break
-      case 'CLOSE': this.stat.connected = false; break
+      case 'STAT': this.stat.worker = m.stat; this.stat.connected = m.stat.wsState === 'open'; this.setLink({ connected: this.stat.connected }); break
+      case 'OPEN': this.stat.connected = true; this.setLink({ connected: true, dropped: false, authFailed: false }); break
+      case 'CLOSE': this.stat.connected = false; this.setLink({ connected: false, dropped: true }); break
+      case 'AUTH_FAILED': this.stat.connected = false; this.setLink({ connected: false, dropped: true, authFailed: true }); break
       case 'ERROR': this.warn('ws', `[quote] 网关连接错误: ${m.message}`); break
     }
+  }
+
+  private setLink(change: Partial<QuoteLinkState>) {
+    const next = { ...this.link, ...change }
+    if ((Object.keys(next) as (keyof QuoteLinkState)[]).every(key => next[key] === this.link[key])) return
+    this.link = next
+    try { this.onLinkChange?.({ ...next }) } catch (e) { this.warn('link', `[quote] 连接状态回调抛错: ${String(e)}`) }
   }
 
   /** 埋点全在这里(契约 §6):延迟 / 条数 / 分发耗时 / dropped */
@@ -344,7 +370,8 @@ class QuoteClientImpl implements QuoteClient {
           if (this.disposed) { t.dispose(); return }
           this.transport = t
           this.stat.transport = kind
-          console.info(`[quote] 传输层: ${kind}`)
+          if (debugEnabled()) console.info(`[quote] 传输层: ${kind}`)
+          this.setLink({ transport: kind, unavailable: false })
           this.afterReady()
           return
         } catch (e) {
@@ -352,6 +379,7 @@ class QuoteClientImpl implements QuoteClient {
         }
       }
       console.error('[quote] 三级传输层全部不可用,行情不会更新')
+      this.setLink({ transport: null, connected: false, unavailable: true })
     } finally {
       this.booting = false
     }
@@ -373,6 +401,7 @@ class QuoteClientImpl implements QuoteClient {
     this.transport.dispose()
     this.transport = null
     this.stat.connected = false
+    this.setLink({ connected: false, dropped: true })
     this.stop()
     void this.boot(index + 1)
   }

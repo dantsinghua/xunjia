@@ -6,11 +6,12 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import atomic_json, read_env
-from database_upgrade import connection_options, verify_server, migration_connection, AdditiveMigrationJournal, query, execute
+from database_upgrade import (connection_options, verify_server, migration_connection, AdditiveMigrationJournal, query,
+                              execute, landed_check)
+from sysutil import DATABASE
 
-DATABASE = 'xunjia_business'
 TABLE = 'xj2_message'
-DDL = 'ALTER TABLE `xunjia_business`.`xj2_message` ADD COLUMN `reply_json` LONGTEXT NULL'
+DDL = 'ALTER TABLE `' + DATABASE + '`.`' + TABLE + '` ADD COLUMN `reply_json` LONGTEXT NULL'
 BASE_TYPES = {
     'message_id': ('varchar', 'NO', 64), 'thread_id': ('varchar', 'NO', 64),
     'event_id': ('varchar', 'NO', 160), 'content_hash': ('varchar', 'NO', 64),
@@ -81,9 +82,11 @@ def run(prefix, *, apply=False, connect=None):
             if journal.prior:
                 journal.status('VERIFIED')
             return {**report, 'status': 'ALREADY_APPLIED'}
-        with journal.change(lambda: query(connection, 'SHOW CREATE TABLE `xunjia_business`.`xj2_message`', one=True),
-                            'MIGRATION_PREVIOUS_ATTEMPT_REQUIRES_DBA_RECONCILIATION'):
+        landed = landed_check(options, connect, lambda fresh: verify_server(fresh), inspect)
+        with journal.change(lambda: query(connection, 'SHOW CREATE TABLE `' + DATABASE + '`.`' + TABLE + '`', one=True),
+                            'MIGRATION_PREVIOUS_ATTEMPT_REQUIRES_DBA_RECONCILIATION', landed):
             execute(connection, DDL)
             if not inspect(connection):
                 raise MigrationError('MIGRATION_COLUMN_VERIFICATION_FAILED')
-        return {**report, 'status': 'MIGRATION_VERIFIED', 'ddl_executed': True, 'column_verified': True}
+        return {**report, 'status': 'MIGRATION_VERIFIED', 'ddl_executed': True, 'column_verified': True,
+                'verified_after_failure': journal.verified_after_failure}

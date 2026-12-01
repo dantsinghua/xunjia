@@ -1,7 +1,8 @@
 """Build an incremental target from a retained release and a frozen green source.
 
-No publication or signing happens here. All baseline paths and the retained
-reference are explicit; verification evidence must belong to this exact tree.
+No publication happens here; the target is signed only with an explicit
+--signing-key. All baseline paths and the retained reference are explicit;
+verification evidence must belong to this exact tree.
 """
 from __future__ import annotations
 import argparse
@@ -25,10 +26,13 @@ def canonical(value):
 
 
 def release_metadata(prior, *, build_id, source_commit, source_hash, base_builds,
-                     reference_build, frontend, gate_hash, collector_runtime=None):
+                     reference_build, frontend, gate_hash, collector_runtime=None, rollback_compatible_builds=()):
     stale = {'hotfix', 'validation', 'incremental_base_build_id', 'incremental_fix',
              'customer_database_ddl_executed_by_installer', 'source_snapshot_sha256'}
+    if not set(rollback_compatible_builds) <= set(base_builds):
+        raise ValueError('ROLLBACK_BASE_NOT_IN_VERIFIED_INPUTS')
     result = {key: value for key, value in prior.items() if key not in stale}
+    result['rollback_compatible_builds'] = sorted(set(rollback_compatible_builds))
     result.update(build_id=build_id, source_commit=source_commit, source_is_worktree=True,
         source_snapshot_sha256=source_hash, preserved_release_build_id=reference_build,
         supported_base_build_ids=sorted(set(base_builds)),
@@ -131,7 +135,8 @@ def publish_staged(stage, script, target, output):
 
 
 
-def build(reference, baselines, verification, target, output, *, collector_wheel=None):
+def build(reference, baselines, verification, target, output, *, collector_wheel=None, signing_key=None, release_sequence=None,
+          authorize_control_bootstrap=False, rollback_compatible_builds=()):
     from deploy.common import sha256, verify_bundle
     from deploy.frontend_build import verify_frontend_build
     from deploy.incremental import manifest
@@ -180,7 +185,9 @@ def build(reference, baselines, verification, target, output, *, collector_wheel
         stage.mkdir(mode=0o700)
         script = Path(release) / output.name
         result = assemble(reference, reference_files, stage, script, collector, prior, frontend,
-                          recorded, provided_bases, gate_bytes, baseline_info)
+                          recorded, provided_bases, gate_bytes, baseline_info, signing_key=signing_key,
+                          release_sequence=release_sequence, authorize_control_bootstrap=authorize_control_bootstrap,
+                          rollback_compatible_builds=rollback_compatible_builds)
         if checker.manifest() != recorded:
             raise ValueError('SOURCE_CHANGED_DURING_BUILD')
         if any(sha256(path / 'SHA256SUMS.txt') != expected for path, expected in manifest_hashes.items()):
@@ -192,7 +199,8 @@ def build(reference, baselines, verification, target, output, *, collector_wheel
 
 
 def assemble(reference, reference_files, target, output, collector, prior, frontend,
-             recorded, provided_bases, gate_bytes, baseline_info):
+             recorded, provided_bases, gate_bytes, baseline_info, *, signing_key=None, release_sequence=None,
+             authorize_control_bootstrap=False, rollback_compatible_builds=()):
     from deploy.build_incremental import build as build_capsule
     from deploy.build_offline import collector_files, input_files
     from deploy.common import sha256, verify_bundle
@@ -224,14 +232,22 @@ def assemble(reference, reference_files, target, output, collector, prior, front
         source_commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         source_hash=hashlib.sha256(canonical(recorded)).hexdigest(),
         base_builds=[info['build_id'] for _, info in baseline_info], reference_build=prior['build_id'],
-        frontend=frontend, gate_hash=hashlib.sha256(gate_bytes).hexdigest(), collector_runtime=wheel_name)
+        frontend=frontend, gate_hash=hashlib.sha256(gate_bytes).hexdigest(), collector_runtime=wheel_name,
+        rollback_compatible_builds=rollback_compatible_builds)
     (target / 'VERSION.json').write_bytes(canonical(version) + b'\n')
     (target / 'SOURCE-HASHES.json').write_bytes(canonical(snapshot) + b'\n')
     (target / 'SHA256SUMS.txt').write_text(''.join(sha256(path) + '  ' + path.relative_to(target).as_posix() + '\n'
         for path in sorted(target.rglob('*')) if path.is_file()
         and path.relative_to(target).as_posix() not in ('SHA256SUMS.txt', 'config/xunjia.env')))
     verify_bundle(target)
-    return build_capsule([path for path, _ in baseline_info], target, output)
+    if signing_key is not None:
+        from deploy.release_signature import sign_bundle
+        from relay.upgrade_package import signing_passphrase
+        pem = Path(signing_key).read_bytes()
+        sign_bundle(target, pem, password=signing_passphrase(pem))
+    options = {key: value for key, value in (('release_sequence', release_sequence),
+               ('authorize_control_bootstrap', authorize_control_bootstrap)) if value}
+    return build_capsule([path for path, _ in baseline_info], target, output, **options)
 
 
 if __name__ == '__main__':
@@ -240,5 +256,15 @@ if __name__ == '__main__':
         parser.add_argument('--' + argument, type=Path, required=True)
     parser.add_argument('--baseline', type=Path, action='append', required=True)
     parser.add_argument('--collector-wheel', type=Path, help='Matching collector wheel; otherwise verify the wheel from the reference release')
+    parser.add_argument('--signing-key', type=Path, help='Ed25519 PEM signing the target SHA256SUMS.txt')
+    parser.add_argument('--release-sequence', type=int, help='Strictly increasing release number for downgrade protection')
+    parser.add_argument('--rollback-compatible-build', action='append', default=[],
+                        help='Verified prior build that can operate on the post-migration database (repeatable)')
+    parser.add_argument('--authorize-control-bootstrap', action='store_true',
+                        help='Reviewed change of the frozen control bootstrap, signed into the capsule')
     args = parser.parse_args()
-    print(json.dumps(build(args.reference, args.baseline, args.verification, args.target, args.output, collector_wheel=args.collector_wheel), ensure_ascii=False))
+    print(json.dumps(build(args.reference, args.baseline, args.verification, args.target, args.output,
+                           collector_wheel=args.collector_wheel, signing_key=args.signing_key,
+                           release_sequence=args.release_sequence,
+                           authorize_control_bootstrap=args.authorize_control_bootstrap,
+                           rollback_compatible_builds=args.rollback_compatible_build), ensure_ascii=False))

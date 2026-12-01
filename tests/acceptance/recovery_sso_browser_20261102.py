@@ -14,7 +14,8 @@ KEYS={'userId','user_id','userName','user_name','nickName','nick_name','ts','tim
 
 
 def recovery_page(tmp_path,row,*,fault=None):
-    case=make_case(tmp_path);body=proof(age=120 if fault=='expired' else 0)
+    # Diagnostics need operator rights; with a broken channel the job's own submitter qualifies.
+    case=make_case(tmp_path,job_owner='new-owner');body=proof(age=120 if fault=='expired' else 0)
     if fault=='signature':body['sign']='0'*32
     if fault=='partial':body.pop('sign')
     def replace(items):return {key:value.replace('$TS',body['ts']).replace('$SIGN',body.get('sign','')) for key,value in items.items()}

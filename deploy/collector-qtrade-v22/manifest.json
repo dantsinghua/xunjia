@@ -8,44 +8,51 @@
     {
       "target_path": "src/qtrade_agent/adapters/qidian/org.py",
       "delivery_path": "source/src/qtrade_agent/adapters/qidian/org.py",
-      "result_sha256": "363be71e4dda590c2dffad84c690eed212f47dc83a51fe3f9b8cb69120dd2197",
-      "size_bytes": 15758,
-      "source_kind": "exact_collector_reference"
+      "result_sha256": "25af19484d4e2b70d566dd7e5a71a94b4e4087a0e522c38e4d995c61f71be6ca",
+      "size_bytes": 19954,
+      "source_kind": "review_fix_candidate_20261130"
     },
     {
       "target_path": "src/qtrade_agent/app.py",
       "delivery_path": "source/src/qtrade_agent/app.py",
-      "result_sha256": "652c2e1180b462059e1449eacbd78116c3c18b579e688358d2f8c4a29d330b36",
-      "size_bytes": 70457,
-      "source_kind": "exact_collector_reference"
+      "result_sha256": "b9e2435dc37f3259b589955f5df2fdfec0e823f900198ef0e170f0c885ba6f43",
+      "size_bytes": 61412,
+      "source_kind": "review_fix_candidate_20261130"
     },
     {
       "target_path": "src/qtrade_agent/bus/native_guard.py",
       "delivery_path": "source/src/qtrade_agent/bus/native_guard.py",
-      "result_sha256": "ee9e8983dbc236b4f3c3b86f79443867ef91786c4955b219ab25f69e46eafe3c",
-      "size_bytes": 756,
-      "source_kind": "exact_collector_reference"
+      "result_sha256": "4b9d66dfe508346a40fccad44fd4ded6721eaf218a360299348953aeca24ae58",
+      "size_bytes": 1228,
+      "source_kind": "review_fix_candidate_20261130"
     },
     {
       "target_path": "src/qtrade_agent/ossbox/collector_settings.py",
       "delivery_path": "source/src/qtrade_agent/ossbox/collector_settings.py",
-      "source_kind": "exact_collector_reference",
-      "result_sha256": "f52f175d3e889df0af6c78c93c7253a2861e59f2becb1441bf3ea283a908827e",
-      "size_bytes": 11829
+      "source_kind": "review_fix_candidate_20261130",
+      "result_sha256": "0039e8a92117c771fbd6d060171e8b199d0df7532f42836504488c9737617234",
+      "size_bytes": 11746
     },
     {
       "target_path": "src/qtrade_agent/ossbox/institution.py",
       "delivery_path": "source/src/qtrade_agent/ossbox/institution.py",
-      "result_sha256": "53e1f42c848e0c50177005f8d12dd156be4d993ec487bff36d22b1276fca0a47",
-      "size_bytes": 26295,
-      "source_kind": "exact_collector_reference"
+      "result_sha256": "7bf53d35ab134514ba08e8a39fed85669566defad3f24b2de70383542717524c",
+      "size_bytes": 28532,
+      "source_kind": "review_fix_candidate_20261201"
+    },
+    {
+      "target_path": "src/qtrade_agent/ossbox/xunjia_sources.py",
+      "delivery_path": "source/src/qtrade_agent/ossbox/xunjia_sources.py",
+      "result_sha256": "f32af7e8812b166aa857ae274b0776ffbcf17a06f2635d94f9e29e3b7f4f187e",
+      "size_bytes": 10827,
+      "source_kind": "review_fix_candidate_20261130"
     },
     {
       "target_path": "src/qtrade_agent/ossbox/xunjia_v22.py",
       "delivery_path": "source/src/qtrade_agent/ossbox/xunjia_v22.py",
-      "result_sha256": "1cc152df5373da657793953d4ef64b8657d7fd0223c26391919c7beb4072f502",
-      "size_bytes": 21249,
-      "source_kind": "exact_collector_reference"
+      "result_sha256": "25e537e8fa715cf99777db835477373e71d7ef29bd8821991bd0a25f51827896",
+      "size_bytes": 31214,
+      "source_kind": "review_fix_candidate_20261201"
     },
     {
       "target_path": "tests/acceptance/test_current_org_directory.py",
@@ -62,6 +69,13 @@
       "source_kind": "exact_collector_reference"
     },
     {
+      "target_path": "tests/acceptance/test_review_fix_20261130.py",
+      "delivery_path": "source/tests/acceptance/test_review_fix_20261130.py",
+      "result_sha256": "a7dbc9fb92da4c30065178f2a3c7439b90c460d7c9a3ba99e5693faa5a8b0fcf",
+      "size_bytes": 18123,
+      "source_kind": "review_fix_candidate_20261130"
+    },
+    {
       "target_path": "tests/acceptance/test_xunjia_v22_app_wiring.py",
       "delivery_path": "source/tests/acceptance/test_xunjia_v22_app_wiring.py",
       "result_sha256": "c0e1caac533ad8f6aad15f5929ff18e960a9baaecef5a524bc78a7ad6584b350",
@@ -71,9 +85,9 @@
     {
       "target_path": "tests/acceptance/test_xunjia_v22_host.py",
       "delivery_path": "source/tests/acceptance/test_xunjia_v22_host.py",
-      "result_sha256": "d8e8d42a766f568fafe73abf65dd71ac075e61616da925aa122bee64d6e7d75b",
-      "size_bytes": 15617,
-      "source_kind": "exact_collector_reference"
+      "result_sha256": "ba1481623409b0e8797815ab52d8c73d94ac47cc4ed5900e8028711e06f768c3",
+      "size_bytes": 16104,
+      "source_kind": "review_fix_candidate_20261201"
     },
     {
       "target_path": "tests/acceptance/test_xunjia_v22_native_guard.py",

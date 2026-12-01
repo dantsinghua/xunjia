@@ -41,8 +41,6 @@ def test_static_batch_rolls_back_if_second_row_fails(tmp_path, monkeypatch):
 @pytest.fixture
 def local_market(tmp_path, monkeypatch):
     monkeypatch.setattr(db, '_conn', None)
-    monkeypatch.setattr(qb_source, 'DIRTY', set())
-    monkeypatch.setattr(qb_source, 'INTENT', {})
     connection = db.init_db(path=str(tmp_path / 'local.db'))
     rows = []
     src = QBSource()
@@ -59,18 +57,6 @@ def local_market(tmp_path, monkeypatch):
         yield src, connection, add
     finally:
         connection.close()
-
-
-def test_withdrawal_preserves_internal_intent(local_market):
-    src, connection, add = local_market
-    qb_source.INTENT[100] = {'ib': 2.3, 'ibv': 500}
-    add(1)
-    src.poll()
-    add(2, bid_yield=None)
-    src.poll()
-    row = connection.execute('SELECT * FROM quote_latest').fetchone()
-    assert row['best_bid'] is None
-    assert row['ib'] == 2.3 and row['ibv'] == 500
 
 
 def test_next_day_invalidates_bonds_without_new_rows(local_market):
@@ -107,18 +93,17 @@ def test_post_commit_exception_resumes_from_committed_checkpoint(local_market, m
 
 
 def test_replay_resets_book_before_next_cycle(monkeypatch):
-    monkeypatch.setattr(qb_source, 'REPLAY', 100)
-    src = QBSource()
+    src = qb_source.ReplayQBSource(speed=100)
     when = dt.datetime.now()
     src._rp = [dict(id=1, update_time=when), dict(id=2, update_time=when)]
     src._rp_i = 0
     src._rp_t0 = time.time() - 1
     src._rp_d0 = when
     src.stats['replay'] = {}
-    assert len(src._fetch_replay(1)) == 1
-    assert len(src._fetch_replay(1)) == 1
+    assert len(src._fetch(1)) == 1
+    assert len(src._fetch(1)) == 1
     src.book = {100: {2: {'seq_ns': 50}}}
-    src._fetch_replay(1)
+    src._fetch(1)
     assert src.book == {}
 
 
@@ -138,28 +123,11 @@ def test_store_requires_explicit_schema_migration(monkeypatch):
         def close(self):
             pass
     monkeypatch.setattr(qb_source.pymysql, 'connect', lambda **_: OldSchema())
+    monkeypatch.setenv('QB_MYSQL_DB', 'synthetic_quotes')
+    monkeypatch.setenv('QB_MYSQL_PASSWORD', 'synthetic-password')
     with pytest.raises(RuntimeError, match='migrate_quote_truth.sql'):
         store.Store()
     assert not any(sql.startswith('ALTER TABLE') for sql in executed)
-
-
-def test_intent_changed_during_poll_remains_dirty(local_market, monkeypatch):
-    src, connection, add = local_market
-    add(1)
-    qb_source.INTENT[100] = {'ib': 2.3}
-    qb_source.DIRTY.add(100)
-    write = db.upsert_quotes
-    def change_intent_after_write(quotes):
-        ids = write(quotes)
-        qb_source.INTENT[100] = {'ib': 2.4}
-        qb_source.DIRTY.add(100)
-        return ids
-    monkeypatch.setattr(db, 'upsert_quotes', change_intent_after_write)
-    src.poll()
-    assert 100 in qb_source.DIRTY
-    monkeypatch.setattr(db, 'upsert_quotes', write)
-    src.poll()
-    assert connection.execute('SELECT ib FROM quote_latest').fetchone()[0] == 2.4
 
 
 def test_source_detail_connection_serializes_five_readers(monkeypatch):
@@ -272,7 +240,6 @@ def test_collector_connection_serializes_writes_and_rolls_back():
 
 def test_poll_atomic_state_and_restart_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(db, '_conn', None)
-    monkeypatch.setattr(qb_source, 'DIRTY', set())
     connection = db.init_db(path=str(tmp_path / 'checkpoint.db'))
     when = dt.datetime(2026, 10, 13, 10)
     rows = [dict(id=1, seq_ns=1, bond_uni_code=100, broker_id=2, bid_yield=2.1,

@@ -174,7 +174,7 @@ def test_full_app_routes_require_login_but_capability_callback_bypasses_ab_catch
     monkeypatch.delenv('XUNJIA_STATE_DIR', raising=False)
     flow = workflow(tmp_path, quotes=[quote()])
     app = create_app(database_url='sqlite:///'+str(tmp_path/'app.sqlite'), market=flow.market,
-        enable_background=False, agent_service_token='synthetic-ab-service-token',
+        enable_background=False,
         auth_config=AuthConfig(sso_secret='synthetic-sso', session_secret='synthetic-qa-session-key-over-32-bytes', clock=lambda: NOW))
     with TestClient(app) as client:
         for method, path in [('GET', '/api/qa/workflow'), ('PUT', '/api/qa/workflow'), ('POST', '/api/qa')]:

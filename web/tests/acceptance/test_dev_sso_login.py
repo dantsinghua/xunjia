@@ -15,7 +15,7 @@ SECRET = "synthetic-browser-only-secret-独立😀"
 USER = "qa-dev-a"
 NAME = "独立验收甲"
 TOKEN = "synthetic-independent-xunjia-token"
-MENUS = {"quote": "意向询价", "monitor": "机器人监控", "chat": "智能问答", "link": "采集通道"}
+MENUS = {"quote": "意向询价", "monitor": "机器人监控", "chat": "智能问答", "link": "系统设置"}
 
 
 @pytest.fixture

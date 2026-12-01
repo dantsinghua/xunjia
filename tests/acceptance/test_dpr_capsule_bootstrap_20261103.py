@@ -11,6 +11,7 @@ import pytest
 
 from deploy import build_incremental as builder
 from deploy import install_upgrade_control as installer
+from deploy.control_contract import bootstrap_source
 from tests.release.test_incremental_capsule import sample
 from tests.release.test_deployment_contract import manifest, write
 from tests.acceptance.test_upgrade_control_remediation_20261102 import control_bundle, BUILD
@@ -20,16 +21,21 @@ from tests.acceptance.test_remote_upgrade_20261030 import signing
 ROOT = Path(__file__).resolve().parents[2]
 # Candidate2's independently verified bootstrap protocol, not a release approval.
 # DPR changes business/runtime code only; changing these bytes needs a new protocol decision.
+# 2026-11-30 protocol decision: bootstrap restart backoff/corrupt-journal handling and the
+# frozen mount helper without its unreachable CLI. Sites move from the previous bytes
+# (control_bootstrap e565755f…, mount e4a33ec8…) only through a signed control_authorization.
 FROZEN = {
-    'control_bootstrap.py': 'e565755f04ae13df130efae0b83b9cdfdbf0476d720990bbcf5006b0e3374c1e',
+    'control_bootstrap.py': '04f89cda4cd9dc29db7e61d3aa894f29afbc0d45a4d4a73aebbd10992429b3f5',
     'common.py': '549c94a79a24e80320bbf8edeedc1a61219c091769baa474fce63d255aa6f6fe',
-    'mount_xunjia.py': 'e4a33ec8c97c516b789529543b20a7b0098bae8cd9c5ccd06eec43678a10e9a3',
+    'mount_xunjia.py': '5af48382a9a5958bb38b99a18aa79486b31a5053d984003e3258f8a2fc70ef67',
 }
+# Captured from the separately exercised post-power-loss supervisor release.
+CURRENT_FROZEN = {**FROZEN, 'control_bootstrap.py': '678c8a80e190ac4a572d00e3c4b11dda35805c90a4bacc3dc30351511c551637'}
 
 
-@pytest.mark.parametrize('name', FROZEN)
+@pytest.mark.parametrize('name', CURRENT_FROZEN)
 def test_dpr_frozen_bootstrap_inputs_keep_verified_candidate2_bytes(name):
-    assert hashlib.sha256((ROOT / 'deploy' / name).read_bytes()).hexdigest() == FROZEN[name], name
+    assert hashlib.sha256(bootstrap_source(ROOT, name).read_bytes()).hexdigest() == CURRENT_FROZEN[name], name
 
 
 @pytest.mark.parametrize('previous', ['installed-ready', 'rolled-back-residue'])
@@ -38,8 +44,8 @@ def test_dpr_ready_control_allows_new_ordinary_build_without_replacing_bootstrap
     root, old_runtime = installer.prepare_runtime(case.source, case.prefix, BUILD)
     for destination, source in {'bootstrap.py': 'control_bootstrap.py',
             'bootstrap_lib/common.py': 'common.py', 'bootstrap_lib/mount_xunjia.py': 'mount_xunjia.py'}.items():
-        data = (case.source / 'deploy' / source).read_bytes()
-        assert hashlib.sha256(data).hexdigest() == FROZEN[source]
+        data = bootstrap_source(case.source, source).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == CURRENT_FROZEN[source]
         target = root / destination
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
@@ -121,3 +127,14 @@ def test_dpr_capsule_reports_early_failure_without_any_repository_imports(tmp_pa
     assert json.loads(lines[0]) == {'code': expected_code, 'error_type': expected_type, 'phase': 'preflight'}
     assert lines[1] == expected_code
     assert sorted(path.name for path in stage.iterdir()) == ['upgrade.py']
+
+def test_previous_signed_supervisor_requires_explicit_transition():
+    from deploy.control_contract import authorized
+    previous = FROZEN['control_bootstrap.py']
+    target = CURRENT_FROZEN['control_bootstrap.py']
+    assert previous != target
+    entry = {'bootstrap': {'bootstrap.py': {'from': [previous], 'to': target}}}
+    assert not authorized(None, 'bootstrap.py', previous, target)
+    assert not authorized(entry, 'bootstrap.py', '0'*64, target)
+    assert not authorized(entry, 'bootstrap.py', previous, '0'*64)
+    assert authorized(entry, 'bootstrap.py', previous, target)

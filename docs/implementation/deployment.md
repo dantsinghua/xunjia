@@ -6,7 +6,7 @@
 
 使用Python 3.12，生产依赖完整锁定在`requirements.lock`，开发验收使用`requirements-dev.lock`。麒麟aarch64离线包携带独立运行时、wheels和已构建前端；客户现场不需要联网安装依赖或运行Node构建。目标参考环境为Kylin V10 SP3/glibc2.28，原生实机与ARM仿真验收范围以最终包报告为准。开发环境才按`web/package-lock.json`执行`npm ci`、`npm run build`。
 
-业务数据库为独立OceanBase MySQL兼容租户/库，使用`mysql://`或`oceanbase://`连接URL。经DBA确认目标库后显式执行包内`sql/oceanbase/001_xunjia_schema_mysql.sql`创建15张`xj2_*`表；安装器不执行DDL。旧`xj_*`数据保留，不把建表命令当作旧数据迁移。当前核心已通过真实OceanBase CE4.4.2.1专用schema事务验收，客户目标租户仍须现场确认。SQLite只用于显式离线测试和本机传输账本。
+业务数据库为独立OceanBase MySQL兼容租户的 `xunjia_business` 库（安装预检只接受该库名），使用`mysql://`或`oceanbase://`连接URL。全量 `01-install` 不执行DDL；`07-fresh-install` 在输入 `--confirm-drop` 与备份证明后清空并重建该库；增量升级按签名胶囊声明在停服边界自动执行附加迁移（补列、问答历史表、006 物理会话索引、007 入站隔离表与评审索引、已有 `qb_live_best_quote` 的行情索引），DDL 超时后以新会话核对服务端状态再判 VERIFIED/UNKNOWN，变更面见 [deploy/INSTALL.md](../../deploy/INSTALL.md) 文首表格与「增量升级的数据库迁移」。回滚只回代码，不回 schema 与问答历史数据。旧`xj_*`数据保留，不把建表命令当作旧数据迁移。当前核心已通过真实OceanBase CE4.4.2.1专用schema事务验收，客户目标租户仍须现场确认。SQLite只用于显式离线测试和本机传输账本。
 
 ```bash
 # 安装后在实际PREFIX/app目录，加载经审核的现场配置后执行。
@@ -16,13 +16,15 @@
 
 `server.manage`使用与现役app相同的ApplicationStore；check只读核对完整新schema，空库或只有旧表会失败。`migrate`是显式新建表命令，不能自动迁移旧业务数据，也不由服务启动调用。首次绑定默认停止发送，重复相同绑定不更改原账号归属；服务通过包内稳定入口`deploy/start.sh`启动。
 
-门户SSO复用存款项目签名口径；设置`XUNJIA_SSO_SECRET`与独立不少于32字节的`XUNJIA_AUTH_SECRET`。五名交易员分别通过管理CLI绑定本人账号，前端不能更改归属或领取他人账号。反向代理提供HTTPS及同域`/api`、`/ws`，开发代理默认8120；跨域WS仅允许`XUNJIA_ALLOWED_ORIGINS`显式列出的来源。避免记录带SSO签名的入口URL。
+门户SSO复用存款项目签名口径；设置`XUNJIA_SSO_SECRET`与独立不少于32字节的`XUNJIA_AUTH_SECRET`。会话令牌24小时有效、带`jti`，`POST /api/auth/logout`吊销；SSO签名在时间窗内只能兑换一次，记录在`XUNJIA_STATE_DIR/auth/session-ledger.json`（0600）。共享连接配置（机构网关、Innodealing、QT）的写入/启停/测试仅`XUNJIA_DIFY_MAINTAINERS`可用，本机/保留地址需列入`XUNJIA_INSTITUTION_ALLOWED_HOSTS`/`XUNJIA_QT_ALLOWED_HOSTS`。未登录的健康接口只返回版本与进程身份字段；公开工具按来源IP限流（`XUNJIA_TOOL_RATE_PER_MINUTE`/`XUNJIA_TOOL_RATE_BURST`，默认240/60）。谈价引擎`XUNJIA_NEGOTIATION_*`与连接池`XUNJIA_DB_POOL_SIZE`/`XUNJIA_DB_POOL_IDLE_SECONDS`见INSTALL。企点和 QT 账号由机构内部协调分配，系统沿用已有绑定及占用检查。反向代理提供HTTPS及同域`/api`、`/ws`，开发代理默认8120；跨域WS仅允许`XUNJIA_ALLOWED_ORIGINS`显式列出的来源。避免记录带SSO签名的入口URL。
 
 标准部署默认 `XUNJIA_RUN_BACKGROUND=1`，启动入站、分析、派发和对账。确认授权后的指令按用户暂停状态、有效期、水位和去重规则派发，不再另设真实发送开关。需要暂停时使用现有用户／券组／会话暂停功能；没有配置真实transport或Dify不会补成合成服务，仅启动HTTP不等于完整链路就绪。
 
 本次新增MQ认证地址与源码核对详见[STS MQ更新](sts-mq-update.md)。
 
 ## 双通道配置
+
+> 已退役（历史参考）：`XUNJIA_TRANSPORT_CONFIG` 非空时启动拒绝，OSS/STS 与邮件双通道已由机构文件通道取代，现役配置见 [deploy/INSTALL.md](../../deploy/INSTALL.md)「页面配置采集端与企点号」。
 
 设置`XUNJIA_TRANSPORT_CONFIG`为仅部署用户可读的0600 JSON文件路径，`XUNJIA_STATE_DIR`为独立持久目录。每个profile必须与业务库已绑定的owner/account/workbench一致，最多5个；每人OSS和邮件共用自己的传输账本。机密字段填写环境变量名称，配置文件不含真实密钥。
 

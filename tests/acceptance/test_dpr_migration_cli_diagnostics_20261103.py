@@ -27,7 +27,7 @@ def diagnostic_capsule(tmp_path):
         for name in ('__init__.py','schema.py','health.py','db.py','qa_history.py',
                      'negotiation/__init__.py','negotiation/schema.py'):
             write(bundle,'app/server/'+name,(ROOT/'server'/name).read_bytes())
-    for name in ('common.py','mount_xunjia.py','database_upgrade.py','qa_history_migration.py'):
+    for name in ('common.py','sysutil.py','mount_xunjia.py', 'mount_bootstrap.py','database_upgrade.py','qa_history_migration.py'):
         write(new,'deploy/'+name,(ROOT/'deploy'/name).read_bytes())
     write(new,'deploy/manager.py',(ROOT/'tests/acceptance/dpr_diagnostic_manager_fixture_20261103.py').read_bytes())
     write(new,'sql/oceanbase/005_qa_history.sql',(ROOT/'sql/oceanbase/005_qa_history.sql').read_bytes())

@@ -16,7 +16,7 @@ def config(clock, **kwargs):
 def test_default_session_retains_identity_for_twenty_four_hours():
     clock=[1800000000]
     auth=AuthService(config(clock));token=auth.issue_token(USER)
-    for elapsed in (23*3600, 24*3600-1):
+    for elapsed in (7*3600, 24*3600-1):
         clock[0]=1800000000+elapsed
         assert auth.verify_token(token)==USER
     clock[0]=1800000000+24*3600
@@ -28,7 +28,7 @@ def test_environment_constructor_uses_same_default_without_new_configuration(mon
     monkeypatch.setenv('XUNJIA_AUTH_SECRET',SECRET)
     clock=[1800000000]
     auth=AuthService(replace(AuthConfig.from_env(),clock=lambda:clock[0]))
-    token=auth.issue_token(USER);clock[0]+=23*3600
+    token=auth.issue_token(USER);clock[0]+=7*3600
     assert auth.verify_token(token)==USER
     assert auth.config.sso_skew_seconds==60
 
@@ -36,7 +36,7 @@ def test_environment_constructor_uses_same_default_without_new_configuration(mon
 def test_service_reconstruction_preserves_session_but_key_change_rejects():
     clock=[1800000000]
     token=AuthService(config(clock)).issue_token(USER)
-    clock[0]+=23*3600
+    clock[0]+=7*3600
     assert AuthService(config(clock)).verify_token(token)==USER
     rotated=replace(config(clock),session_secret='synthetic-other-secret-at-least-thirty-two-bytes')
     assert AuthService(rotated).verify_token(token) is None

@@ -114,7 +114,7 @@ def test_saved_decimal_yield_and_bp_are_separate_per_bond_references(multibond):
     expect(modal.get_by_test_id('rfq-pricing-basis')).to_have_value('bp')
     expect(modal.get_by_test_id('rfq-limit')).to_have_value('')
     expect(modal.get_by_test_id('rfq-side')).to_have_value('')
-    expect(modal.locator('.bond').nth(1)).to_contain_text('5BP')
+    expect(modal.locator('.bond').nth(1)).to_contain_text('5.0BP')
     modal.get_by_test_id('rfq-side').select_option('BUY')
     expect(modal.get_by_test_id('rfq-limit')).to_have_value('2.35')
     modal.get_by_role('button', name='用已保存底价/策略补充空值', exact=True).click()

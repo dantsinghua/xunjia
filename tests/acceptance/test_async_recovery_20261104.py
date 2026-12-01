@@ -10,6 +10,7 @@ import fcntl
 import pytest
 from fastapi.testclient import TestClient
 
+from server import upgrade_diagnostics as diagnostics
 from deploy import upgrade_daemon,upgrade_recovery,remote_upgrade as worker,upgrade_supervisor as supervisor
 from server.auth import AuthConfig,AuthService,AuthUser
 from server.upgrade_control import UpgradeControl,UpgradeStore
@@ -182,14 +183,15 @@ def test_real_process_exit_does_not_lose_intent_repeat_claim_or_reverse_final_st
                 os._exit(76)
             dm.Manager.restore=before_action
         else:
-            event=worker.event
-            def after_commit(store,identity,phase,code,**fields):
+            event=diagnostics._append_event
+            def after_commit(db, entry):
+                phase, code = entry["phase"], entry["code"]
                 if phase=='failed' and code=='UPGRADE_ROLLBACK_SUCCEEDED':
                     assert_one_complete(case)
-                    assert store.get('recovery:'+JOB)['manual_request']['state']=='complete'
+                    assert case.store.get('recovery:'+JOB)['manual_request']['state']=='complete'
                     os._exit(77)
-                return event(store,identity,phase,code,**fields)
-            worker.event=after_commit
+                return event(db, entry)
+            diagnostics._append_event=after_commit
         UpgradeControl(case.prefix).resume()
     child=multiprocessing.get_context('fork').Process(target=child_run)
     child.start();join_child(child)
@@ -209,12 +211,13 @@ def test_real_process_exit_does_not_lose_intent_repeat_claim_or_reverse_final_st
 def test_diagnostic_event_failure_after_terminal_commit_cannot_reverse_recovery(async_case,monkeypatch):
     case=async_case
     with TestClient(case.app) as client:assert post(client,case).status_code==202
-    original=worker.event;failures=[]
-    def fail_event(store,identity,phase,code,**fields):
+    original=diagnostics._append_event;failures=[]
+    def fail_event(db, entry):
+        phase, code = entry["phase"], entry["code"]
         if phase=='failed' and code=='UPGRADE_ROLLBACK_SUCCEEDED':
             failures.append(code);raise OSError('synthetic event log storage unavailable')
-        return original(store,identity,phase,code,**fields)
-    monkeypatch.setattr(worker,'event',fail_event)
+        return original(db, entry)
+    monkeypatch.setattr(diagnostics, "_append_event", fail_event)
     try:UpgradeControl(case.prefix).resume()
     except OSError:pass
     assert failures==['UPGRADE_ROLLBACK_SUCCEEDED']

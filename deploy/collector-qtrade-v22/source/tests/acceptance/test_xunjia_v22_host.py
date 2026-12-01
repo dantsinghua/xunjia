@@ -73,6 +73,10 @@ class Bridge:
             raise OSError("synthetic network unavailable")
         self.published.append(deepcopy(data))
         self.ledger.pending.discard(data["event_id"])
+    def receive_only(self, limit=50):
+        self.receives = getattr(self, 'receives', 0) + 1
+        return {'processed': 0, 'received': 0, 'receive_only': True, 'errors': []}
+
     def run_once(self):
         self.runs += 1
         return {"processed": 0, "errors": []}
@@ -120,6 +124,8 @@ def test_host_defaults_to_guarded_native_send_and_start_is_single_worker(tmp_pat
         await host.start()
         assert host._worker is worker
         try:
+            assert not host.permission(command)
+            host._flush_native()
             assert host.permission(command)
             assert bridge.native_send(command)["status"] == "unknown"
             assert port.calls == [command]
@@ -135,7 +141,8 @@ def test_host_defaults_to_guarded_native_send_and_start_is_single_worker(tmp_pat
 def test_default_native_send_still_rechecks_execution_barriers(tmp_path, barrier):
     async def run():
         host, bridge, port = build(tmp_path, asyncio.get_running_loop())
-        host._active = True  # Exercise guards without starting a background worker.
+        host._active = True
+        host._flush_native()  # Exercise guards without starting a background worker.
         if barrier == "intake":
             host._intake_ok = False
         elif barrier == "legacy":
@@ -194,8 +201,9 @@ def test_restart_replays_unpublished_native_events_without_resending(tmp_path):
         host, bridge, port = build(tmp_path, asyncio.get_running_loop())
         bridge.fail_publication = True
         observe(host)
-        with pytest.raises(OSError):
-            await host.run_once()
+        # Native publication failure is reported, and the downlink tick still runs.
+        result = await host.run_once()
+        assert "NATIVE_FLUSH_FAILED:OSError" in result["errors"] and bridge.runs == 0 and bridge.receives == 1 and result["receive_only"] is True
         restarted, second, next_port = build(tmp_path, asyncio.get_running_loop())
         await restarted.run_once()
         await restarted.run_once()

@@ -1,4 +1,4 @@
-import type { OrgStatus } from '../lib/imLink'
+import type { ImPerson, OrgStatus } from '../lib/imLink'
 import type { QuoteFilterState } from '../lib/quoteFilter'
 import type { BondRow, QaResult } from '../lib/types'
 import type { Resp } from './fields'
@@ -20,7 +20,8 @@ export interface SessionResetStatus {
   scope: { workbench_id: string; account_uid: string }
   binding_version: number
   account_epoch: number
-  state: 'requested' | 'waiting_native' | 'local_applied' | 'complete' | 'blocked'
+  /** superseded:绑定或工作区已变化,本次清空作废,不会再投递或确认 */
+  state: 'requested' | 'waiting_native' | 'local_applied' | 'complete' | 'blocked' | 'superseded'
   code?: string | null
   snapshot_hash?: string
   snapshot?: {
@@ -38,6 +39,26 @@ export interface SessionResetStatus {
   created_at: number
   updated_at: number
 }
+/** 分析重试用尽后阻塞线程水位的那一批;from 不含、through 含。 */
+export interface AnalysisDeadLetter {
+  analysis_id: string; from_revision: number; through_revision: number; attempts: number; failure?: string | null
+}
+export type ThreadAnalysisState = 'IDLE' | 'RUNNING' | 'RETRY' | 'COMMITTED' | 'CANCELLED' | 'FAILED_REVIEW' | 'SKIPPED'
+export interface NegotiationThread {
+  thread_id: string; peer_uid: string; account_uid?: string; workbench_id?: string
+  ingest_revision?: number; analyzed_revision?: number; analysis_pending?: boolean
+  analysis_state?: ThreadAnalysisState; analysis_attempts?: number
+  analysis_dead_letter?: AnalysisDeadLetter | null
+}
+export interface NegotiationSnapshot { engine: string; revision: number; threads: NegotiationThread[]; send_allowed: boolean }
+export interface AnalysisSkipResult { thread_id: string; analysis_id: string; analyzed_revision: number; state: 'SKIPPED' }
+export type QuarantineState = 'QUARANTINED' | 'WAITING_TARGET' | 'REPLAYED' | 'DISCARDED'
+export interface QuarantinedInbound {
+  quarantine_id: string; state: QuarantineState; reason: string; attempts: number
+  peer_uid?: string | null; account_uid?: string | null; workbench_id?: string | null; target_event_id?: string | null
+  text_preview?: string; preview_truncated?: boolean; envelope_hash?: string; created_at: number; updated_at: number
+}
+export interface QuarantineResolution { quarantine_id: string; state: 'REPLAYED' | 'DISCARDED' }
 export interface FilterSpec extends QuoteFilterState { channel: string; broker: string; groups: string[] }
 
 /** 批量操作的选择口径:枚举 或 谓词,二选一 */
@@ -110,6 +131,8 @@ export interface TransferFilePage {
 export interface MqConfig {
   client_cert_file?: string; client_key_file?: string; ca_file?: string
   reset?: boolean
+  /** 旧后端缺省时按可维护处理 */
+  can_manage?: boolean
   configured: boolean; applied: boolean; backend: 'file_gateway'; base_url: string; credentials_set: boolean
   account_uid: string | null; workbench_id: string | null; revision: string; note: string
 }
@@ -140,6 +163,9 @@ export interface UpgradeDiagnostics {
 export interface UpgradeSyncStatus {
   enabled: boolean; can_upgrade: boolean; current_build: string; retention_days: number
   job: UpgradeJob | null; hint?: string
+  /** 非操作员读不到诊断与恢复明细;旧后端缺省时按 true 处理 */
+  can_operate?: boolean; config_error?: string
+  blockers?: { code: string; job_id?: string; record?: string }[]
   retention?: { days: number; last_run?: number; removed?: number; blocked?: number; hint?: string }
   schedule?: { enabled: boolean; time: string; timezone: string; last_day: string; log_queue: string }
   log_delivery?: { state: string; at?: number; code?: string }
@@ -170,8 +196,28 @@ export interface QaStoredMessage {
 export interface QaSessionDetail { session: QaSession; messages: QaStoredMessage[] }
 export interface QaRequestScope { session_id: string; request_id: string }
 
+/** Innodealing 共享行情源状态(/api/im/quote)。 */
+export interface QuoteSourceState {
+  account?: string; revision?: string; password_set?: boolean; sid_set?: boolean; cookie_set?: boolean; device_id_set?: boolean
+  configured?: boolean; reader_configured?: boolean
+  /** 旧后端缺省时按可维护处理 */
+  can_manage?: boolean
+  collector_state?: string; collector_active?: boolean; note?: string; code?: string
+  stats?: { quotes_received?:number; quotes_written?:number; trades_written?:number; decode_errors?:number; last_quote_at?:number|null }
+  database?: {ok:boolean;note:string}|null
+  reader?: {ok:boolean;note:string;last_poll_at:number|null}
+}
+export interface QuoteSourceProbe {ok:boolean;wss_open:boolean;note:string;database?:{ok:boolean;note:string};saved?:boolean}
+export interface ImContactsPayload extends OrgStatus {
+  workbench_id?: string; account_uid?: string; source?: string; name?: string; account_id?: string
+  contacts?: ImPerson[]; friends_updated_at?: number | null; org?: unknown
+  [key: string]: unknown
+}
+export interface ImLinkTest { passed: boolean; steps: { name: string; ok: boolean; detail: string }[] }
 export interface QtSourceState {
   revision:string; mode:string; shared:boolean; enabled:boolean; configured:boolean; mapped:boolean
+  /** 旧后端缺省时按可维护处理 */
+  can_manage?:boolean
   host:string; port:number; username:string; password_set:boolean; sender_comp_id:string; target_comp_id:string
   transport:'tls'|'tcp'; plaintext_confirmed:boolean; server_name:string; ca_file:string; client_cert_file:string; client_key_file:string
   heartbeat_seconds:number; connect_timeout_seconds:number; encoding:string; sending_timezone:string; timezone:string

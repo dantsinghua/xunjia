@@ -14,10 +14,10 @@ from tests.developer.test_qt_quote_views_20261028 import NOW, record, service as
 def market(tmp_path):
     market_cache.init_db([{'bond_uni_code': '123', 'windcode': '000001.IB',
                           'sec_name': 'Synthetic'}], path=str(tmp_path / 'public.db'))
-    market_cache.upsert_quote({'bond_uni_code': '123', 'group_name': 'bond-all',
+    market_cache.upsert_quotes([{'bond_uni_code': '123', 'group_name': 'bond-all',
         'issue_time': int(NOW * 1000), 'best_bid': 2., 'best_bid_vol': 100,
         'best_bid_side': 'QB', 'best_ofr': 3., 'best_ofr_vol': 200,
-        'best_ofr_side': 'QB', 'clearing': '+0'})
+        'best_ofr_side': 'QB', 'clearing': '+0'}])[0]
     public = object.__new__(QBMarket)  # Attach cache only; never create QBSource.
     public.db = market_cache
     book = QtQuoteBook(tmp_path / 'qt.db', source_id='synthetic',
@@ -61,10 +61,10 @@ def test_absent_settlement_does_not_relabel_public_quote(market):
 
 def test_real_public_plus_n_is_preserved_without_borrowing_private_plus_one(market):
     service, book = market
-    market_cache.upsert_quote({'bond_uni_code': '123', 'group_name': 'bond-all',
+    market_cache.upsert_quotes([{'bond_uni_code': '123', 'group_name': 'bond-all',
         'issue_time': int(NOW * 1000) + 1, 'best_bid': 2., 'best_bid_vol': 100,
         'best_bid_side': 'QB', 'best_ofr': 3., 'best_ofr_vol': 200,
-        'best_ofr_side': 'QB', 'clearing': '+N'})
+        'best_ofr_side': 'QB', 'clearing': '+N'}])[0]
     book.ingest(record(BidPx='1.5', OfferPx='3.7'), event_id='e1', sequence=1)
     row = rows(service, 3)[0]
     assert (row['clearing'], row['ob'], row['obv'], row['obs']) == ('+N', 2., 100, 'QB')

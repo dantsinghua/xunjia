@@ -1,3 +1,4 @@
+import hashlib
 """Independent upgrade and durable retry acceptance; no production DB access."""
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,9 +51,9 @@ def test_signed_capsule_automatically_migrates_at_stop_boundary_and_recovers(tmp
         assert not running[0];events.append('migration')
         if failure:raise migration.MigrationError('QA_HISTORY_DDL_PERMISSION_DENIED')
         return {'status':'MIGRATION_VERIFIED','ddl_executed':True}
-    def install():
+    def install(*,on_stopped):
         try:
-            ctl.service.stop();events.append('switch');ctl.service.start()
+            ctl.service.stop();on_stopped();events.append('switch');ctl.service.start()
             return {'release_id':'new'}
         except BaseException:ctl.service.start();raise
     ctl.install=install
@@ -80,12 +81,13 @@ def test_already_imported_turn_can_finish_a_recovered_attempt_without_blocking_n
               'question':'test','state':'pending','result':'{}','created_at':1000.,'updated_at':1000.}
     current={**original,'id':'b'*32,'state':'complete','result':'{"answer":"restored"}','updated_at':1700.}
     monkeypatch.setattr(migration,'source_rows',lambda _:iter([('xj2_qa_turn',original)]))
+    marker='sqlite:source:xj2_qa_turn:'+hashlib.sha256(migration.encoded(['xj2_qa_turn',original]).encode()).hexdigest()
     def query(_,sql,args=(),one=False):
-        if sql.startswith('SELECT source'):return {'source':'already-verified-import'}
-        if 'WHERE `id`=' in sql:return None
-        if 'owner=%s' in sql and 'request_id=%s' in sql:
-            assert args==('alice','request-one')
-            return current
+        # One bulk read per present table, never a per-row lookup.
+        assert not args and not one
+        if sql=='SELECT * FROM `xunjia_business`.`xj2_qa_import`':
+            return [{'source':marker,'session_id':'s'*32,'imported_at':1.0}]
+        if sql=='SELECT * FROM `xunjia_business`.`xj2_qa_turn`':return [dict(current)]
         raise AssertionError(sql)
     monkeypatch.setattr(migration,'query',query)
     result=migration.transfer(object(),object(),{'xj2_qa_turn','xj2_qa_import'},'source')

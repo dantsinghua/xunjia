@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import date
-from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 import re
 from typing import Any, Mapping
 
@@ -41,13 +41,45 @@ def iso_day(value: str) -> str:
     return value
 
 
-def rounded_yield(value: Any) -> Decimal:
-    return number(value, "yield").quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+TICK = Decimal("0.01")
+YIELD_PRECISION = Decimal("0.0001")
 
 
-def valuation_quote(valuation: Any, offset_bp: Any) -> Decimal:
-    # Round only AFTER adding the offset to the full valuation precision.
-    return rounded_yield(number(valuation, "valuation") + number(offset_bp, "BP") / 100)
+def precise_yield(value: Any, name: str = "yield") -> Decimal:
+    """Keep a directly quoted yield exactly; more than four decimals is not a quote."""
+    parsed = number(value, name)
+    if parsed != parsed.quantize(YIELD_PRECISION):
+        raise InvalidFact(f"{name}: at most four decimal places")
+    return parsed
+
+
+def yield_text(value: Decimal) -> str:
+    text = format(value.quantize(YIELD_PRECISION), "f").rstrip("0")
+    whole, _, fraction = text.partition(".")
+    return whole + "." + fraction.ljust(2, "0")
+
+
+def boundary_tick(value: Decimal, our_side: str) -> Decimal:
+    """BUY limits are minimum yields (round up); SELL limits are maximum yields (round down)."""
+    if our_side not in ("BUY", "SELL"):
+        raise InvalidFact("Our side must be explicitly BUY or SELL")
+    return value.quantize(TICK, rounding=ROUND_CEILING if our_side == "BUY" else ROUND_FLOOR)
+
+
+def calculated_yield(value: str) -> Decimal:
+    """The cash solver returns up to 40 significant digits, independently of quote ticks."""
+    if not isinstance(value, str) or not re.fullmatch(r"-?\d{1,12}(?:\.\d{1,80})?", value):
+        raise InvalidFact("Invalid calculated yield")
+    return Decimal(value)
+
+
+def valuation_yield(valuation: Any, offset_bp: Any) -> Decimal:
+    return number(valuation, "valuation") + number(offset_bp, "BP") / 100
+
+
+def valuation_quote(valuation: Any, offset_bp: Any, *, our_side: str) -> Decimal:
+    # Round only AFTER adding the offset, and never past our own limit.
+    return boundary_tick(valuation_yield(valuation, offset_bp), our_side)
 
 
 def resolve_yield_suffix(suffix: str, *, contextual_anchor: Any) -> Decimal:
@@ -66,7 +98,7 @@ def resolve_yield_suffix(suffix: str, *, contextual_anchor: Any) -> Decimal:
     matches = [candidate for candidate in options if abs(candidate - anchor) == distance]
     if len(matches) != 1:
         raise AmbiguousPrice("Two integer parts are equally supported by this anchor")
-    return rounded_yield(matches[0])
+    return matches[0].quantize(TICK)
 
 
 def volume_wan(token: str, *, contextual_unit: str | None = None) -> Decimal:
@@ -89,6 +121,7 @@ class Price:
     settlement_date: str | None = None
     computed_yield: str | None = None
     calculation_ref: str | None = None
+    exact_yield: str | None = None
 
     def __post_init__(self):
         if self.kind not in ("YIELD", "NET_PRICE", "DIRTY_PRICE"):
@@ -96,16 +129,22 @@ class Price:
         parsed = number(self.value, "price")
         if self.kind != "YIELD" and parsed < 0:
             raise InvalidFact("Cash price cannot be negative")
-        canonical = format(rounded_yield(parsed), ".2f") if self.kind == "YIELD" else format(parsed, "f")
+        canonical = yield_text(precise_yield(parsed)) if self.kind == "YIELD" else format(parsed, "f")
         object.__setattr__(self, "value", canonical)
         if self.settlement_date is not None:
             iso_day(self.settlement_date)
         if self.kind == "YIELD" and (self.computed_yield is not None or self.calculation_ref is not None):
             raise InvalidFact("Yield quotes cannot carry a redundant cash-price conversion")
+        if self.exact_yield is not None and self.computed_yield is None:
+            raise InvalidFact("Exact cash yield requires a verified conversion")
         if self.computed_yield is not None:
             if not self.settlement_date or not isinstance(self.calculation_ref, str) or not self.calculation_ref:
                 raise InvalidFact("Cash conversion requires confirmed settlement and calculator evidence")
-            object.__setattr__(self, "computed_yield", format(rounded_yield(self.computed_yield), ".2f"))
+            exact=calculated_yield(self.exact_yield if self.exact_yield is not None else self.computed_yield)
+            if self.exact_yield is not None or exact!=exact.quantize(YIELD_PRECISION,rounding=ROUND_HALF_UP):
+                object.__setattr__(self, "exact_yield", format(exact,"f"))
+            # Preserve the displayed precision; eligibility and reply validation consume exact_yield.
+            object.__setattr__(self, "computed_yield", yield_text(exact.quantize(YIELD_PRECISION,rounding=ROUND_HALF_UP)))
         elif self.calculation_ref is not None:
             raise InvalidFact("Calculator evidence without a conversion result")
 
@@ -119,12 +158,14 @@ class Price:
             raise InvalidFact("Incomplete price object") from exc
 
     def dump(self) -> dict:
-        return asdict(self)
+        result=asdict(self)
+        if self.exact_yield is None:result.pop('exact_yield')
+        return result
 
     def as_yield(self) -> Decimal | None:
         if self.kind == "YIELD":
             return number(self.value)
-        return number(self.computed_yield) if self.computed_yield is not None else None
+        return calculated_yield(self.exact_yield or self.computed_yield) if self.computed_yield is not None else None
 
 
 @dataclass(frozen=True)
@@ -173,7 +214,7 @@ class LimitPolicy:
             raise InvalidFact("ChinaBond BP offsets are yield based")
 
     def resolve(self, *, bond_code: str, expected_valuation_date: str | None = None,
-                valuation: Valuation | None = None) -> dict[str, str] | None:
+                valuation: Valuation | None = None, our_side: str | None = None) -> dict[str, str] | None:
         if self.mode == "ABSOLUTE":
             # Keep the authorized absolute value unchanged across trading days.
             return {"kind": self.price_kind, "value": self.value}
@@ -181,7 +222,7 @@ class LimitPolicy:
             return None
         if valuation.bond_code != bond_code:
             raise InvalidFact("Valuation does not match the required bond")
-        return {"kind": "YIELD", "value": format(valuation_quote(valuation.yield_pct, self.value), ".2f")}
+        return {"kind": "YIELD", "value": format(valuation_quote(valuation.yield_pct, self.value, our_side=our_side), ".2f")}
 
 
 def comparison(price: Price, boundary: Mapping[str, str], *, our_side: str) -> dict | None:

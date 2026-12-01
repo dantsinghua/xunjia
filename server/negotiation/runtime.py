@@ -1,4 +1,4 @@
-"""V2 source intake and execution host using the shared authenticated OSS/mail wire.
+"""V2 source intake and execution host using the shared authenticated OSS wire.
 The old xj_command/xj_session dispatch and ingestion modules are not imported.
 """
 from __future__ import annotations
@@ -9,12 +9,15 @@ import hashlib
 import time
 from relay.file_gateway import timing_event
 from .prices import InvalidFact
-from .store import encoded, identity, new_id, reply_wire, rotating_page
+from .application_store import TRANSPORT_RETIRED
+from .store import CorrectionTargetPending, encoded, identity, new_id, reply_wire, rotating_page
 def _reply_wire(value):
     """Qidian quote context from the wire; malformed shapes degrade to None, never quarantine."""
     return reply_wire(value)
 class Inbox:
-    def __init__(self,service,transport):self.service,self.transport=service,transport
+    def __init__(self,service,transport):
+        self.service,self.transport=service,transport
+        self._retries={}
     def apply(self,binding,envelope):
         started=time.monotonic()
         ref=hashlib.sha256(str(envelope.get('message_id','')).encode()).hexdigest()
@@ -29,66 +32,37 @@ class Inbox:
             timing_event('business_ingest_completed',message_ref=ref,code=code,
                          elapsed_ms=round((time.monotonic()-started)*1000,3))
 
-    def _apply(self,binding,envelope):
-        store=self.service.store;owner=binding.owner_user_id
-        if getattr(binding,'channel','qidian')!='qidian' or envelope.get('channel','qidian')!='qidian':raise PermissionError('V2 negotiation only accepts Qidian accounts')
-        if envelope.get('owner_user_id')!=owner:raise PermissionError('Wrong event owner')
-        if any(envelope.get(k)!=getattr(binding,k) for k in ('account_uid','workbench_id')):
-            raise PermissionError('Input envelope differs from authenticated collector/account')
-        payload=envelope.get('payload')
-        if not isinstance(payload,dict):raise InvalidFact('Invalid input envelope')
-        kind=envelope.get('kind')
-        current=store.binding_for(owner)
-        selected=bool(current and all(current[k]==getattr(binding,k) for k in ('account_uid','workbench_id')))
-        if not selected and kind!='receipt':
-            raise PermissionError('Collector/account binding does not match V2 business state')
-        if kind in ('receipt','session_reset_ack'):
-            table,key=('xj2_command','command_id') if kind=='receipt' else ('xj2_session_reset','reset_id')
-            value=payload.get(key)
-            with store.db.transaction(write=False) as tx:
-                if not tx.execute('SELECT 1 FROM '+table+' WHERE '+key+'=?',(value,)).fetchone():return None
+    def _apply_receipt_or_ack(self, binding, envelope, payload, kind, store, owner):
+        table,key=('xj2_command','command_id') if kind=='receipt' else ('xj2_session_reset','reset_id')
+        value=payload.get(key)
+        with store.db.transaction(write=False) as tx:
+            if not tx.execute('SELECT 1 FROM '+table+' WHERE '+key+'=?',(value,)).fetchone():return None
         if kind=='session_reset_ack':
             return self.service.session_reset.accept_ack(binding,payload)
-        if kind=='receipt':
-            row=self.service.commands_core.get(owner,payload.get('command_id'))
-            with store.db.transaction(write=False) as tx:thread=store._thread(tx,owner,row['thread_id'])
-            if thread.get('workbench_id')!=binding.workbench_id or thread['account_uid']!=binding.account_uid:raise InvalidFact('Receipt belongs to another collector thread')
-            for key,value in (('command_id',row['command_id']),('content_hash',row['content_hash']),('peer_id',thread['peer_uid']),('account_uid',thread['account_uid'])):
-                if payload.get(key)!=value or envelope.get(key)!=value:raise InvalidFact('Receipt identity/content mismatch')
-            status=str(payload.get('status','')).upper()
-            if status in ('PENDING','ACCEPTED'):return None
-            return self.service.commands_core.receipt(owner,row['command_id'],account_uid=thread['account_uid'],peer_uid=thread['peer_uid'],content_hash=row['content_hash'],status=status,evidence=payload.get('evidence'),native_id=payload.get('native_id'),occurred_at=payload.get('executed_at'))
-        if kind in ('contacts','catalog'):return None
-        if kind!='event':raise InvalidFact('Unsupported business input envelope')
-        peer=payload.get('peer_id')
-        if peer!=envelope.get('peer_id'):raise InvalidFact('Counterparty envelope mismatch')
-        identity(peer,'counterparty')
-        session=payload.get('session')
-        if session is not None and (not isinstance(session,dict) or session.get('kind') not in ('private','group')):
-            raise InvalidFact('Invalid native session kind')
-        # Native archive/capture keeps its own records. Group events must never
-        # create a bilateral negotiation thread or trigger a manual-send fence.
-        if (session is not None and session['kind']=='group') or peer.startswith('g_') or peer.endswith('@chatroom'):
-            return None
-        preferences=store.preferences(owner)
-        if envelope.get('created_at',0)<preferences.get('context_started_at',0):
-            payload={**payload,'historical':True}
-        direction=payload.get('direction',payload.get('dir','in'))
-        direction={'incoming':'in','inbound':'in','outgoing':'out','outbound':'out'}.get(direction,direction)
-        occurred=payload.get('occurred_at',payload.get('ts'))
-        if type(occurred) in (int,float) and occurred>100000000000:occurred/=1000
-        native=payload.get('ext_msg_id') or payload.get('native_id') or payload.get('source_message_id')
+        row=self.service.commands_core.get(owner,payload.get('command_id'))
+        with store.db.transaction(write=False) as tx:thread=store._thread(tx,owner,row['thread_id'])
+        if thread.get('workbench_id')!=binding.workbench_id or thread['account_uid']!=binding.account_uid:raise InvalidFact('Receipt belongs to another collector thread')
+        for key,value in (('command_id',row['command_id']),('content_hash',row['content_hash']),('peer_id',thread['peer_uid']),('account_uid',thread['account_uid'])):
+            if payload.get(key)!=value or envelope.get(key)!=value:raise InvalidFact('Receipt identity/content mismatch')
+        status=str(payload.get('status','')).upper()
+        if status in ('PENDING','ACCEPTED'):return None
+        return self.service.commands_core.receipt(owner,row['command_id'],account_uid=thread['account_uid'],peer_uid=thread['peer_uid'],content_hash=row['content_hash'],status=status,evidence=payload.get('evidence'),native_id=payload.get('native_id'),occurred_at=payload.get('executed_at'))
+
+    def _apply_native_echo(self, binding, envelope, payload, store, owner, peer, preferences, direction, occurred, native):
         source_command=payload.get('source_command_id')
-        if direction=='out' and source_command:
-            row=self.service.commands_core.get(owner,source_command)
-            with store.db.transaction(write=False) as tx:origin=store._thread(tx,owner,row['thread_id'])
-            if origin.get('workbench_id')!=binding.workbench_id:raise InvalidFact('Native echo belongs to another collector thread')
-            if json.loads(row['body_json'])['text']!=payload.get('text'):raise InvalidFact('Native echo differs from immutable command text')
-            context=payload.get('context_id',envelope.get('context_id',preferences.get('context_id')))
-            return self.service.commands_core.receipt(owner,source_command,account_uid=binding.account_uid,peer_uid=peer,content_hash=row['content_hash'],status='SENT',evidence='native:'+str(native),native_id=native,occurred_at=occurred,
-                source_context={'workbench_id':binding.workbench_id,'context_id':context,
-                                'created_at':envelope.get('created_at',0),
-                                'historical':bool(payload.get('historical') or envelope.get('transport_replay'))})
+        if direction!='out' or not source_command:
+            return None
+        row=self.service.commands_core.get(owner,source_command)
+        with store.db.transaction(write=False) as tx:origin=store._thread(tx,owner,row['thread_id'])
+        if origin.get('workbench_id')!=binding.workbench_id:raise InvalidFact('Native echo belongs to another collector thread')
+        if json.loads(row['body_json'])['text']!=payload.get('text'):raise InvalidFact('Native echo differs from immutable command text')
+        context=payload.get('context_id',envelope.get('context_id',preferences.get('context_id')))
+        return self.service.commands_core.receipt(owner,source_command,account_uid=binding.account_uid,peer_uid=peer,content_hash=row['content_hash'],status='SENT',evidence='native:'+str(native),native_id=native,occurred_at=occurred,
+            source_context={'workbench_id':binding.workbench_id,'context_id':context,
+                            'created_at':envelope.get('created_at',0),
+                            'historical':bool(payload.get('historical') or envelope.get('transport_replay'))})
+
+    def _apply_event_ingest(self, binding, envelope, payload, store, owner, peer, preferences, direction, occurred, native):
         kind=payload.get('event_kind',payload.get('kind','message'))
         if kind=='private':kind='message'
         day=payload.get('trade_day')
@@ -113,6 +87,45 @@ class Inbox:
                  manual_fence_id=envelope.get('manual_fence_id'),manual_fence_version=envelope.get('manual_fence_version',0),
                  manual_outbound=True, intake_binding={'account_uid':binding.account_uid,'workbench_id':binding.workbench_id},
                  intake_created_at=envelope.get('created_at',0))
+
+    def _apply(self,binding,envelope):
+        store=self.service.store;owner=binding.owner_user_id
+        if getattr(binding,'channel','qidian')!='qidian' or envelope.get('channel','qidian')!='qidian':raise PermissionError('V2 negotiation only accepts Qidian accounts')
+        if envelope.get('owner_user_id')!=owner:raise PermissionError('Wrong event owner')
+        if any(envelope.get(k)!=getattr(binding,k) for k in ('account_uid','workbench_id')):
+            raise PermissionError('Input envelope differs from authenticated collector/account')
+        payload=envelope.get('payload')
+        if not isinstance(payload,dict):raise InvalidFact('Invalid input envelope')
+        kind=envelope.get('kind')
+        current=store.binding_for(owner)
+        selected=bool(current and all(current[k]==getattr(binding,k) for k in ('account_uid','workbench_id')))
+        if not selected and kind!='receipt':
+            raise PermissionError('Collector/account binding does not match V2 business state')
+        if kind in ('receipt','session_reset_ack'):
+            return self._apply_receipt_or_ack(binding, envelope, payload, kind, store, owner)
+        if kind in ('contacts','catalog'):return None
+        if kind!='event':raise InvalidFact('Unsupported business input envelope')
+        peer=payload.get('peer_id')
+        if peer!=envelope.get('peer_id'):raise InvalidFact('Counterparty envelope mismatch')
+        identity(peer,'counterparty')
+        session=payload.get('session')
+        if session is not None and (not isinstance(session,dict) or session.get('kind') not in ('private','group')):
+            raise InvalidFact('Invalid native session kind')
+        # Native archive/capture keeps its own records. Group events must never
+        # create a bilateral negotiation thread or trigger a manual-send fence.
+        if (session is not None and session['kind']=='group') or peer.startswith('g_') or peer.endswith('@chatroom'):
+            return None
+        preferences=store.preferences(owner)
+        if envelope.get('created_at',0)<preferences.get('context_started_at',0):
+            payload={**payload,'historical':True}
+        direction=payload.get('direction',payload.get('dir','in'))
+        direction={'incoming':'in','inbound':'in','outgoing':'out','outbound':'out'}.get(direction,direction)
+        occurred=payload.get('occurred_at',payload.get('ts'))
+        if type(occurred) in (int,float) and occurred>100000000000:occurred/=1000
+        native=payload.get('ext_msg_id') or payload.get('native_id') or payload.get('source_message_id')
+        if direction=='out' and payload.get('source_command_id'):
+            return self._apply_native_echo(binding, envelope, payload, store, owner, peer, preferences, direction, occurred, native)
+        return self._apply_event_ingest(binding, envelope, payload, store, owner, peer, preferences, direction, occurred, native)
     def poll_once(self):
         if self.transport is None:return 0
         adapters=list({id(a):a for a in getattr(self.transport,'adapters',{}).values()}.values())
@@ -124,16 +137,82 @@ class Inbox:
             except Exception as exc:
                 self.service.diagnostics.record('inbox',owner=owner,code='TRANSPORT_POLL_FAILED',error=exc);continue
             for item in items:
-                try:self.apply(adapter.binding,item['envelope'])
-                except (ValueError,PermissionError,KeyError,TypeError) as exc:
-                    with self.service.store.write(owner) as tx:
-                        self.service.store.audit(tx,owner,'inbound_quarantine',new_id(),{'error_type':type(exc).__name__})
+                envelope=item.get('envelope') if isinstance(item,dict) else None
+                token=item.get('source_token') if isinstance(item,dict) else None
+                try:
+                    self.apply(adapter.binding,envelope)
+                    self._retries.pop(self._retry_key(owner,token),None)
+                    self._release_waiting(adapter.binding,envelope)
+                except CorrectionTargetPending as exc:
+                    # The edit/retract is kept verbatim until its target event arrives.
+                    payload=envelope.get('payload') if isinstance(envelope,dict) else {}
+                    self.service.store.quarantine_inbound(owner,adapter.binding,envelope,token,reason='TARGET_PENDING',state='WAITING_TARGET',
+                        target_event_id=payload.get('target_event_id') if isinstance(payload,dict) else None)
+                    self.service.diagnostics.record('inbox',owner=owner,code='INBOUND_TARGET_PENDING',error=exc)
+                except (ValueError,PermissionError) as exc:
+                    self.service.store.quarantine_inbound(owner,adapter.binding,envelope,token,reason=type(exc).__name__+': '+str(exc))
                     self.service.diagnostics.record('inbox',owner=owner,code='INBOUND_QUARANTINED',error=exc)
                 except Exception as exc:
-                    self.service.diagnostics.record('inbox',owner=owner,code='BUSINESS_INGEST_RETRY',error=exc);continue
-                try:adapter.ack(item['source_token']);done+=1
+                    key=self._retry_key(owner,token);self._retries[key]=self._retries.get(key,0)+1
+                    if self._retries[key]<self.service.store.settings.inbound_retry_attempts:
+                        self.service.diagnostics.record('inbox',owner=owner,code='BUSINESS_INGEST_RETRY',error=exc);continue
+                    self._retries.pop(key,None)
+                    self.service.store.quarantine_inbound(owner,adapter.binding,envelope,token,reason='RETRY_EXHAUSTED: '+type(exc).__name__)
+                    self.service.diagnostics.record('inbox',owner=owner,code='INBOUND_QUARANTINED',error=exc)
+                try:adapter.ack(token);done+=1
                 except Exception as exc:self.service.diagnostics.record('inbox',owner=owner,code='CURSOR_ACK_RETRY',error=exc)
         return done
+    @staticmethod
+    def _retry_key(owner,token):
+        try:return owner,encoded(token)
+        except (TypeError,ValueError):return owner,ascii(token)
+    def _release_waiting(self,binding,envelope):
+        """Apply held edits/retracts whose target event has now been stored."""
+        payload=envelope.get('payload') if isinstance(envelope,dict) else None
+        if not isinstance(payload,dict) or not isinstance(payload.get('event_id'),str) or not isinstance(payload.get('peer_id'),str):return
+        owner=binding.owner_user_id
+        after=None
+        while True:
+            rows=self.service.store.quarantined(owner,state='WAITING_TARGET',peer_uid=payload['peer_id'],
+                                                target_event_id=payload['event_id'],after=after)
+            for held in rows:
+                if (held['account_uid'],held['workbench_id'])!=(binding.account_uid,binding.workbench_id):continue
+                try:self._replay_one(owner,held['quarantine_id'],binding=binding)
+                except Exception as exc:
+                    self.service.diagnostics.record('inbox',owner=owner,code='INBOUND_HELD_REPLAY_FAILED',error=exc,entity=held['quarantine_id'])
+            if len(rows)<100:return
+            after=rows[-1]['quarantine_id']
+
+    def _replay_one(self,owner,qid,*,binding=None):
+        store=self.service.store
+        # Serialize replay and discard. A valid native manual fence must survive an invalid text body,
+        # just as it does in ordinary intake; only a fully applied envelope can receive a final resolution.
+        failure=None
+        with store.db.atomic():
+            with store.write(owner) as tx:
+                held=store.quarantine_item(tx,owner,qid)
+                if not held or held['state'] not in ('QUARANTINED','WAITING_TARGET'):
+                    raise InvalidFact('QUARANTINE_NOT_REPLAYABLE')
+                if binding is None:
+                    wanted=(owner,held['workbench_id'],held['account_uid'])
+                    binding=next((a.binding for a in getattr(self.transport,'adapters',{}).values()
+                                  if (a.binding.owner_user_id,a.binding.workbench_id,a.binding.account_uid)==wanted),None)
+                if binding is None:raise InvalidFact('QUARANTINE_SOURCE_COLLECTOR_UNAVAILABLE')
+                try:
+                    result=self.apply(binding,held['envelope'])
+                except Exception as exc:
+                    if not getattr(exc,'native_fence_committed',False):raise
+                    failure=exc
+                else:
+                    if not store.resolve_quarantine(owner,qid,'REPLAYED'):raise InvalidFact('QUARANTINE_NOT_REPLAYABLE')
+        if failure is not None:raise failure
+        return binding,held['envelope'],result
+
+    def replay(self,owner,quarantine_id):
+        """Explicit human replay of one owned record, independent of list position."""
+        binding,envelope,result=self._replay_one(owner,quarantine_id)
+        self._release_waiting(binding,envelope)
+        return {'quarantine_id':quarantine_id,'state':'REPLAYED','result':result}
 class Dispatcher:
     def __init__(self,service,transport):
         self.service,self.store,self.commands=service,service.store,service.commands_core
@@ -156,6 +235,7 @@ class Dispatcher:
             if self.commands._retired(tx,owner,original):
                 raise InvalidFact('RETIRED_COMMAND_FROZEN_WIRE_UNAVAILABLE')
             binding=self.store.require_binding(tx,owner)
+            if binding['transport']!='oss':raise InvalidFact(TRANSPORT_RETIRED)
             self.store.require_current_thread(tx,owner,original['thread_id'])
             body=json.loads(original['body_json'])
             wire={'business_version':'2.2','command_id':original['command_id'],'owner_user_id':owner,
@@ -208,17 +288,29 @@ class Dispatcher:
                 if current['state']=='QUEUED' and current['expires_at']<=self.store.clock():
                     self.commands._cancel_unsubmitted(tx,current,'EXPIRED_BEFORE_DISPATCH')
                     processed+=1
+        # A submitted command without any native result cannot stay PENDING forever.
+        with self.store.db.transaction(write=False) as tx:
+            stale=tx.execute("SELECT c.command_id,g.owner_id FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id WHERE c.state='PENDING' AND c.expires_at<=? ORDER BY c.expires_at,c.command_id LIMIT 20",
+                             (self.store.clock()-self.store.settings.pending_grace_seconds,)).fetchall()
+        for row in stale:
+            try:
+                if self.commands.expire_pending(row['owner_id'],row['command_id'])=='UNKNOWN':processed+=1
+            except Exception as exc:
+                self.service.diagnostics.record('dispatch',owner=row['owner_id'],code='PENDING_TIMEOUT_RETRY',error=exc,entity=row['command_id'])
         if self.transport is None:return processed
         with self.store.db.transaction(write=False) as tx:
             # Rotate a bounded scan before selecting the due execution batch.
             base="SELECT c.*,g.owner_id FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id WHERE c.state IN ('PENDING','UNKNOWN') "
-            pending = rotating_page(tx, base, 'c.command_id', self._reconcile_cursor)
+            pending = rotating_page(tx, base, 'c.command_id', self._reconcile_cursor, self.store.settings.page_size)
         checked=0
         for row in pending:
             owner=row['owner_id'];cid=row['command_id']
             self._reconcile_cursor=cid
+            # Only an original receipt or explicit human reconciliation may close
+            # a command claimed before an institutional wire-key rollover.
+            if json.loads(row['result_json']).get('wire_renewal_review'):continue
             if self._last_check.get(cid,0)>self.store.clock():continue
-            self._last_check[cid]=self.store.clock()+5
+            self._last_check[cid]=self.store.clock()+self.store.settings.retry_seconds
             try:wire=self._wire(owner,row)
             except (InvalidFact,PermissionError,KeyError) as exc:
                 self._reconcile_unavailable(owner,cid,str(exc));continue
@@ -250,13 +342,16 @@ class Dispatcher:
         now=self.store.clock()
         self._last_check={cid:due for cid,due in self._last_check.items() if due>now}
         with self.store.db.transaction(write=False) as tx:
-            base="SELECT c.command_id,g.owner_id FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id JOIN xj2_thread t ON t.thread_id=c.thread_id JOIN xj2_binding b ON b.owner_id=t.owner_id AND b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id WHERE c.state='QUEUED' "
-            queued = rotating_page(tx, base, 'c.command_id', self._queued_cursor)
+            base="SELECT c.command_id,g.owner_id,t.account_uid FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id JOIN xj2_thread t ON t.thread_id=c.thread_id JOIN xj2_binding b ON b.owner_id=t.owner_id AND b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id AND b.transport='oss' WHERE c.state='QUEUED' "
+            queued = rotating_page(tx, base, 'c.command_id', self._queued_cursor, self.store.settings.page_size)
         submitted=0
         for row in queued:
             if submitted==20:break
             owner=row['owner_id'];cid=row['command_id']
             self._queued_cursor=cid
+            adapter=getattr(self.transport,'adapters',{}).get((owner,row['account_uid'],'oss'))
+            if getattr(adapter,'transport_renewal_pending',False):
+                continue
             claim=self.commands.claim(owner,cid)
             if claim is None:continue
             submitted+=1

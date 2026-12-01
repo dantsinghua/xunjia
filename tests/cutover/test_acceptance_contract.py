@@ -17,6 +17,7 @@ from server.auth import AuthConfig
 from server.negotiation.settings import Aggregation
 from server.negotiation.prices import Price
 from server.reference_data import ReferenceSnapshot
+from tests.negotiation_support import store_group
 
 
 def setup_groups(desk, *, two_bonds=False, peers=None, stopped=True):
@@ -209,7 +210,7 @@ def test_reply_full_body_cannot_bypass_economic_or_commitment_gate(desk, proposa
     assert len(transport.sent) == 1, "Only the initial authorized inquiry may reach the synthetic native sender"
 
 
-def test_rejected_reply_can_be_regenerated_without_rewriting_peer_facts(desk):
+def test_rejected_reply_is_terminal_for_its_basis_and_regenerated_only_from_new_facts(desk):
     app, _, flows, transport, clock = desk
     peer = setup_groups(desk, stopped=False)["SYN-A"]["peers"][0]
     flows.bad_reply = True
@@ -221,7 +222,12 @@ def test_rejected_reply_can_be_regenerated_without_rewriting_peer_facts(desk):
     app.state.negotiation_engine.run_once()
     app.state.dispatcher.run_once()
     assert current(app, peer).revision == revision
-    assert len(transport.sent) == 2, "A rejected reply must be regenerable from already committed facts"
+    assert len(transport.sent) == 1, "A REJECTED reply is terminal for the same committed facts"
+    raw(app, peer["thread_id"], "SYN-A 3.10出500万", seq=2)
+    app.state.negotiation_engine.run_once()
+    app.state.dispatcher.run_once()
+    assert current(app, peer).price.value == "3.10"
+    assert len(transport.sent) == 2, "New counterparty facts start a new reply basis"
 
 
 def test_two_counterparties_concurrently_reach_exact_shared_target_once(desk):
@@ -238,7 +244,7 @@ def test_two_counterparties_concurrently_reach_exact_shared_target_once(desk):
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda p: app.state.negotiation_engine.analyze_thread(OWNER, p["thread_id"]), group["peers"]))
     assert all(r["facts_committed"] for r in results)
-    final = app.state.repository.group(OWNER, group["group_id"])
+    final = store_group(app.state.repository, OWNER, group["group_id"])
     assert final["summary"]["final_confirmed_volume_wan"] == "1000"
     assert final["state"] == "HANDOFF" and final["send_allowed"] == 0
     assert sorted(lot["volume_wan"] for lot in final["summary"]["whole_lots"]) == ["500", "500"]

@@ -195,12 +195,16 @@ def test_bad_token_is_bounded_and_never_guessed_to_mean_password_rejection(tmp_p
         return {'cookie': 'sid=new', 'sid': 'new'}
     async def session(values, update):
         connections.append(True)
+        if len(connections) > 6:
+            raise asyncio.CancelledError
         update(state='subscribed')
         raise QuoteAuthenticationError(error)
     control = QuoteControl(directory=tmp_path, session=session, login=login)
-    asyncio.run(control._supervise(VALUES))
-    assert not calls and len(connections) == 4
-    assert sum(clock[1]) >= 45
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(control._supervise(VALUES))
+    # Bounded pacing: three fast retries, then the five-minute cadence; never a password login.
+    assert not calls and len(connections) == 7
+    assert clock[1] == [5, 10, 30, 300, 300, 300]
 
 
 def test_five_minutes_of_continuous_quotes_restores_failure_budget(tmp_path, clock):
@@ -330,8 +334,9 @@ def test_instant_quote_burst_then_expiry_is_still_bounded(tmp_path, clock):
         raise QuoteAuthenticationError('QUOTE_TOKEN_EXPIRED')
     control = QuoteControl(directory=tmp_path, session=session,
                            login=lambda *_: pytest.fail('Token rejection is not a password rejection'))
-    asyncio.run(control._supervise(VALUES))
-    assert len(sessions) == 4 and sum(clock[1]) >= 45
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(control._supervise(VALUES))
+    assert len(sessions) == 7 and clock[1] == [5, 10, 30, 300, 300, 300]
 
 
 def test_real_failure_breaks_stability_across_token_rotations(tmp_path, clock):
@@ -372,5 +377,6 @@ def test_stale_quotes_do_not_qualify_token_rotation_as_continuous_feed(tmp_path,
             raise asyncio.CancelledError
         raise QuoteAuthenticationError('QUOTE_TOKEN_EXPIRED')
     control = QuoteControl(directory=tmp_path, session=session)
-    asyncio.run(control._supervise(VALUES))
-    assert len(sessions) == 4 and sum(clock[1]) >= 45
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(control._supervise(VALUES))
+    assert len(sessions) == 7 and clock[1] == [5, 10, 30, 300, 300, 300]

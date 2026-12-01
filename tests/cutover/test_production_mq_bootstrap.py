@@ -99,6 +99,7 @@ def test_duplicate_save_keeps_same_runtime_and_no_duplicate_remote_consumer(boot
 
 def test_other_login_shares_one_institution_runtime_without_binding_or_second_consumer(bootstrap):
     s=bootstrap;assert save(s).status_code==200;runtime=s['runtime'];before=list(s['vendor'].calls)
+    s['monkeypatch'].setenv('XUNJIA_DIFY_MAINTAINERS',OWNER+',other-owner')
     token=s['app'].state.auth.issue_token(AuthUser('other-owner','other-owner'))
     s['client'].headers['Authorization']='Bearer '+token
     assert save(s,config_yaml='').status_code==200

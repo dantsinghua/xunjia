@@ -11,8 +11,8 @@ import sys
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import atomic_json, safe_prefix, verify_bundle, read_env, effective_env
-from server.upgrade_control import UpgradeStore, load_channel, validate_channel
+from common import atomic_json, safe_prefix, verify_bundle
+from server.upgrade_control import UpgradeStore, load_channel, validate_channel, _unit_quiescent, _upgrade_units
 
 
 def current_bundle(prefix, current):
@@ -66,9 +66,12 @@ def reconcile(prefix, job_id, outcome):
         job = store.latest()
         if not job or job['id'] != job_id or job['state'] not in ('unknown', 'queued', 'downloading', 'verifying', 'installing'):
             raise ValueError('NO_MATCHING_INTERRUPTED_JOB')
-        active = subprocess.run(['/usr/bin/systemctl', 'show', 'xunjia-upgrade-' + job_id,
-                                 '--property=ActiveState'], capture_output=True, text=True, timeout=10)
-        if active.returncode or active.stdout.strip() not in ('ActiveState=inactive', 'ActiveState=failed'):
+        from upgrade_supervisor import InstallerNotStopped
+        try:
+            stopped = all(_unit_quiescent(prefix, unit) for unit in _upgrade_units(job_id))
+        except (InstallerNotStopped, OSError, subprocess.SubprocessError):
+            stopped = False
+        if not stopped:
             raise ValueError('WORKER_NOT_PROVEN_STOPPED')
         from manager import Manager
         current = json.loads((prefix / 'app/VERSION.json').read_text())['build_id']

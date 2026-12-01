@@ -1,6 +1,6 @@
 /** 当前采集端。意向询价和机器人监控读同一份：测试通过的那一条。 */
 import { computed, ref, watch } from 'vue'
-import { authFetch } from './http'
+import { api } from '../api'
 import { setChannelContext } from './channelContext'
 
 import { asOrg, buildOrgTree, type ImOrg, type OrgStatus } from './orgTree'
@@ -111,9 +111,8 @@ let linkGeneration = 0
 export async function loadImLinks() {
   const request = ++linkGeneration
   const previous = `${imCurrent.value?.id}:${imIdentity(imCurrent.value).uid}:${imCurrent.value?.workbench_id}`
-  const r = await authFetch('/api/im/links')
-  const data = await r.json()
-  if (!r.ok || data.ok === false) throw new Error(data.hint || '读通道失败')
+  const data = await api.imLinks()
+  if (data.ok === false) throw new Error(data.hint || '读通道失败')
   if (request !== linkGeneration) return
   imLinks.value = data.data.links || []
   if (!imLinks.value.some(link => link.active)) clearImAccount()
@@ -124,9 +123,8 @@ export async function loadImLinks() {
 
 export async function activateIm(id: string) {
   const request = ++linkGeneration
-  const r = await authFetch('/api/im/links/' + id + '/activate', { method: 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({expected_version:(imLinks.value.find(l=>l.id===id) as ImLink & {version?:number} | undefined)?.version}) })
-  const data = await r.json()
-  if (!r.ok || data.ok === false) throw new Error(data.hint || '切换失败')
+  const data = await api.imActivate(id, (imLinks.value.find(l=>l.id===id) as ImLink & {version?:number} | undefined)?.version)
+  if (data.ok === false) throw new Error(data.hint || '切换失败')
   if (request !== linkGeneration) return
   imLinks.value = data.data.links || []
   applyLinkBook(imLinks.value.find(x => x.active && x.tested))
@@ -161,9 +159,8 @@ let bookRequest = 0
 export async function refreshImContacts(refresh = false, signal?: AbortSignal) {
   const selected = bindingIdentity()
   const request = ++bookRequest
-  const r = await authFetch('/api/im/contacts' + (refresh ? '?refresh=1' : ''), {signal})
-  const data = await r.json()
-  if (!r.ok || data.ok === false) throw new Error(data.hint || '读通讯录失败')
+  const data = await api.imContacts(refresh, signal)
+  if (data.ok === false) throw new Error(data.hint || '读通讯录失败')
   signal?.throwIfAborted()
   if (request !== bookRequest || selected !== bindingIdentity()) throw new Error('当前采集账号已变化，已忽略旧通讯录响应')
   const pair = imBoundAccount.value

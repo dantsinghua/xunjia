@@ -9,7 +9,7 @@ from dify.negotiation_v22.build import build
 from dify.negotiation_v22.prompts import select_system_prompt
 from server.negotiation.reply_render import render_reply_plan
 from server.negotiation.engine import Engine
-from server.negotiation.chatflow import _http_error_code
+from server.negotiation.chatflow import _http_failure
 from test_literal_fact_binding_impl import current
 from test_rendered_reply_plan_revision import with_public
 
@@ -47,7 +47,7 @@ def test_unavailable_source_errors_have_only_the_new_fixed_controlled_enum(withd
     try:scope['main'](json.dumps({'schema_version':'2.2','reply_plan':{'kind':'CLARIFY','text':text}}),json.dumps(ctx))
     except ValueError:
         body={'code':'invalid_param','status':400,'message':'Run failed: '+traceback.format_exc()+'error: exit status 255\n'}
-        assert _http_error_code(400,json.dumps(body).encode())=='DIFY_MODEL_CONTRACT_UNAVAILABLE_FACT_SLOT'
+        assert _http_failure(400,json.dumps(body).encode())[0]=='DIFY_MODEL_CONTRACT_UNAVAILABLE_FACT_SLOT'
     else:pytest.fail('Unavailable facts must remain rejected')
 
 

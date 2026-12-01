@@ -6,7 +6,7 @@ import urllib.error
 
 import pytest
 from deploy import install_upgrade_control as control
-from tests.developer.test_fresh_install_impl import fixture
+from tests.developer.test_fresh_install_impl import fixture, apply as fresh_apply
 
 ROOT=Path(__file__).resolve().parents[2]
 BUILD='a'*64
@@ -123,12 +123,12 @@ def test_fresh_checks_and_stops_old_control_before_prefix_isolated(tmp_path,monk
     # Override only the location of the synthetic unit directory, not its checks.
     monkeypatch.setattr(installed,'CONTROL_UNIT_DIR',units,raising=False)
     if tamper!='none':
-        with pytest.raises(fresh.DeployError):fresh.run_fresh_install(manager,apply=True)
+        with pytest.raises(fresh.DeployError):fresh_apply(fresh,manager)
         assert 'db-apply' not in manager.events and 'install' not in manager.events
         assert (root/'installed.json').exists()
         if tamper!='not-quiescent':assert 'control-stop' not in manager.events
         return
-    result=fresh.run_fresh_install(manager,apply=True)
+    result=fresh_apply(fresh,manager)
     assert result['status']=='fresh_running_verified'
     assert manager.events.index('control-stop')<manager.events.index('install')<manager.events.index('db-apply')
 
@@ -144,14 +144,23 @@ def test_full_mode_never_waives_unapproved_entry_http_errors(tmp_path,monkeypatc
 
 def test_full_mode_still_rejects_neighbor_root_change_after_mount(tmp_path,monkeypatch):
     case=activation_case(tmp_path,monkeypatch)
-    original=control.mount_xunjia.http_read;roots=[]
+    original=control.mount_xunjia.http_read
+    reloaded = False
+    nginx_run = control.mount_xunjia.nginx_run
+    def track_reload(binary, config, operation):
+        nonlocal reloaded
+        result = nginx_run(binary, config, operation)
+        if operation == "reload":
+            reloaded = True
+        return result
+    monkeypatch.setattr(control.mount_xunjia, "nginx_run", track_reload)
     def changed(path,host):
-        if path=='/':
-            roots.append(True)
-            if len(roots)>1:return 200,b'changed-neighbor'
+        if path=='/' and reloaded:
+            return 200,b'changed-neighbor'
         return original(path,host)
     monkeypatch.setattr(control.mount_xunjia,'http_read',changed)
-    before=(case.nginx/'conf.d/njcb.conf').read_bytes()
+    site = case.nginx/'conf.d/njcb.conf'
+    before = site.read_bytes()
     with pytest.raises(control.DeployError,match='SOUTH_BANK_ROOT_CHANGED'):
         control.activate(case.bundle,case.prefix,case.root,case.runtime,BUILD,case.nginx,case.units,
                          mode='full',business_service='xunjia-agent.service')
@@ -177,7 +186,7 @@ def test_fresh_rejects_old_upgrade_work_before_stopping_or_database(tmp_path,mon
         path=store.root/'operation.lock' if pending=='operation-lock' else manager.prefix/'.xunjia-incremental.lock'
         fd=os.open(path,os.O_CREAT|os.O_RDWR,0o600);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
     try:
-        with pytest.raises(fresh.DeployError):fresh.run_fresh_install(manager,apply=True)
+        with pytest.raises(fresh.DeployError):fresh_apply(fresh,manager)
         assert manager.events==[], 'Old upgrade must reject before stopping business/control or moving prefix'
         assert (manager.prefix/'state/old').read_text()=='old-state'
     finally:

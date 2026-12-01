@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import secrets
 import stat
+import threading
 import time
 from deploy.dify_config import can_manage, check_target, paired_key, service_url as _url, target_permitted
 from .db import sqlite_rows
@@ -31,6 +32,10 @@ TOOL_PATH = '/api/agent/tools/qa_market/query'
 ACTIONS = {'smalltalk', 'search', 'latest', 'best', 'inquiry'}
 ZONE = ZoneInfo('Asia/Shanghai')
 CAPABILITY_TTL = 180
+# One tool call reads at most this many distinct bonds' quote history, and at
+# most two tool calls read market data at once; the rest wait briefly or fail.
+MAX_DETAIL_LOOKUPS = 40
+_MARKET_READERS = threading.BoundedSemaphore(2)
 
 
 class WorkflowError(RuntimeError):
@@ -235,20 +240,9 @@ class QAWorkflow:
                                  (cost, run['nonce'], cost, self.clock()))
             if updated.rowcount != 1:raise WorkflowError('QA_QUERY_BUDGET_EXHAUSTED')
         now = self.clock()
-        groups = []
-        quote_cache = {}
-        for query in queries:
-            try:page = self.market.page(run['owner'], filter_spec={'keyword': query.strip(), 'channel': 'best'}, limit=500)
-            except Exception:raise WorkflowError('QA_MARKET_UNAVAILABLE') from None
-            rows = sorted(page['data'], key=lambda r: _finite(r.get('issueTime')) or 0, reverse=True)
-            candidates = []
-            for row in rows[:20]:
-                code = str(row['code'])
-                if code not in quote_cache:quote_cache[code] = self._quotes(run['owner'], code, now)
-                candidates.append(self._candidate(row, quote_cache[code], action))
-            groups.append({'query': query.strip(), 'candidates': candidates,
-                           'truncated': bool(page.get('hasMore') or len(rows) > 20),
-                           'notice': page.get('emptyReason') or ''})
+        if not _MARKET_READERS.acquire(timeout=10):raise WorkflowError('QA_MARKET_BUSY')
+        try:groups = self._market_groups(run['owner'], queries, action, now)
+        finally:_MARKET_READERS.release()
         receipt = secrets.token_hex(24)
         facts = {'action': action, 'as_of': datetime.fromtimestamp(now, ZONE).isoformat(), 'groups': groups}
         with self._db() as db:
@@ -256,6 +250,27 @@ class QAWorkflow:
                 (receipt, json.dumps(facts, ensure_ascii=False, allow_nan=False), run['nonce'], self.clock()))
             if updated.rowcount != 1:raise WorkflowError('QA_CAPABILITY_EXPIRED')
         return {'ok': True, 'receipt_id': receipt, 'data': facts}
+
+    def _market_groups(self, owner, queries, action, now):
+        groups = []
+        quote_cache = {}
+        for query in queries:
+            try:page = self.market.page(owner, filter_spec={'keyword': query.strip(), 'channel': 'best'}, limit=500)
+            except Exception:raise WorkflowError('QA_MARKET_UNAVAILABLE') from None
+            rows = sorted(page['data'], key=lambda r: _finite(r.get('issueTime')) or 0, reverse=True)
+            candidates = []
+            truncated = bool(page.get('hasMore') or len(rows) > 20)
+            for row in rows[:20]:
+                code = str(row['code'])
+                if code not in quote_cache:
+                    if len(quote_cache) >= MAX_DETAIL_LOOKUPS:
+                        truncated = True
+                        break
+                    quote_cache[code] = self._quotes(owner, code, now)
+                candidates.append(self._candidate(row, quote_cache[code], action))
+            groups.append({'query': query.strip(), 'candidates': candidates,
+                           'truncated': truncated, 'notice': page.get('emptyReason') or ''})
+        return groups
 
     @staticmethod
     def _current(stamp, now):

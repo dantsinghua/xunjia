@@ -637,8 +637,11 @@ def test_http_ready_is_200_and_warning_not_in_reasons(tmp_path):
                                             session_secret='synthetic-session-secret-at-least-32-bytes'))
     with app.state.repository.db.transaction() as tx:
         tx.execute('ALTER TABLE xj2_message DROP COLUMN reply_json')
+    from server.auth import AuthUser
+    # Schema details in health responses are returned to signed-in callers only.
+    headers = {'Authorization': 'Bearer ' + app.state.auth.issue_token(AuthUser('ops', 'ops'))}
     with TestClient(app) as client:
-        response = client.get('/api/health/ready')
+        response = client.get('/api/health/ready', headers=headers)
     assert response.status_code == 200, response.text
     data = response.json()['data']
     assert data['ready'] and data['database_ready']
@@ -1258,25 +1261,25 @@ def wheel_files():
 # Independent atomic-v4 wheel (2.2.26), SHA-256
 # 885372086ab4cd643c56f7cf397aa955e107be3bf6049fb70bb2e807cbeec508.
 # Transcribed from its verified collector-runtime-manifest.json.
-FROZEN_WHEEL_SOURCES_227 = {
+FROZEN_WHEEL_SOURCES_231 = {
     'relay/__init__.py': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-    'relay/collector_bridge.py': '557698f78dbdb0d3d689a87f1f2573feea1ba1b8b9154eecf08362d084b5755f',
-    'relay/file_gateway.py': '132caed9b531fadbe7df5f9cdad18062e6a348876b3f1fd6186a4958f795979e',
-    'relay/file_gateway_connection.py': '29933a07e0059f12e5701f02bf2382620944521d3d05038ca09a2c39fa050401',
-    'relay/gateway_paths.py': '51c3cec786f9e69518d653c2f5775437e716ec23a691ec4cfffb305a44fcbe71',
-    'relay/institution_archive.py': '67abb8f6ad647502cac9d59aca2837a1cd8d8981500fde90e98f16a801ef83f5',
-    'relay/institution_codec.py': '7aae147ca3047657236e180cf24689fd4a764cabc5d7dc1d488c822d5e4a35bf',
-    'relay/institution_directory.py': 'a8bb720594b6c90a40f7b96354540f35c7ba417f6cad8cb02cf8a67604485c86',
-    'relay/protocol.py': '0c99ce63bbb3d4ff9fa4aa180751aee4df09e7e3e08942087154e35c436a6341',
-    'relay/qtrade_native_port.py': '176ccb894ba7af259ea62760e1b08d85bdd51a26883df2cd940b72a2cd7e9bea',
-    'relay/site_egress.py': '5f8234f9e0f917f9aed226fdce49c229a9cec7fdd36ea11e4305b5863020bf00',
-    'relay/wechat_capture.py': '4e21e3525f25258e5e4bdbcacc9fe96bf2fab5ef856db95df518dbca0cd664a9',
+    'relay/protocol.py': '7186d0654c8dbb0ad2a5522d20d19690b291a5be52d0b566571c459ea93683c8',
+    'relay/collector_bridge.py': '5613ba3a84f5fb2372a5c7902fc7d26997c9eaf3a53c19035781dae8bd195067',
+    'relay/site_egress.py': '739a41f8c5f688efa90943b6a49569844d2cc4d620caf487c3168eb0291b780c',
+    'relay/qtrade_native_port.py': 'c2bac762c3e8b6f660eb9409d676eb5a58d36602e6d47994d1b20881575b4d79',
     'server/__init__.py': '511397f2dd426c5b5e90c38faafa1c2bd431edcdf1ed352fe104f5d1edde5bec',
-    'server/file_gateway_transport.py': '76bc5791b7ebb6bd432cbd70d43006deb8e92ab3ff29cdbec9ed1b7b35ad768b',
-    'server/institution_transport.py': '28872c7270c5c8beae7844810cd867065015675926f089853a969da04eae55ad',
-    'server/receiver_ledger.py': '91efd65268ed6d2a182e36c8c3e40c2c6260ffe202b1deb914a9ed401dd99e77',
-    'server/transports.py': '812d25cc421e834f3651658e04319378724126b4a49b63f60dcf20ee519ef436',
-    'server/wechat_capture_transport.py': 'fed2608c1ac355788c0efa4136dbd49b97f14db993864850759fd2d844c5826a',
+    'server/receiver_ledger.py': 'd0ca7b8980dd691ed4ff4def0ac7732d6a8e4d82216f1184ab830bbcc42cecfb',
+    'server/transports.py': '152551711db473dacbe3e8b58a6a7a221070633a75737d031fed1a1cc90ab0ff',
+    'relay/file_gateway.py': 'f54968527ce7e7745cb316c475266b8380acfebd05c10407f4934a9fa0bd3118',
+    'server/file_gateway_transport.py': '77c84e2bb3a5431b27b8cd593a81dc2cd6a47f0fecbd9b38fe8e2881aef46add',
+    'relay/file_gateway_connection.py': '5addf0c1454c5c9079af73604c24d91feb2e399acc24dc48e59c74ca387c8ead',
+    'relay/gateway_paths.py': 'e69a4c5175129f3cd139639e2a26b124ddaaf173ea0cf343b2740898621daef7',
+    'relay/institution_codec.py': 'b87bbe9c68db6e220ed91d8ecfb93d582025b266550dbbe7635e455fafc959d3',
+    'relay/institution_directory.py': '22d31c7f5f1d3aac75397f9dc65b47386e8f63576d1d683cb33cff09f43f57e1',
+    'relay/institution_archive.py': 'acc2d9cb37c5f99af4384a82d83c9f2c032c3ba79336098c7b6e5914b6592a7a',
+    'server/institution_transport.py': '0448c2569bd72b46220c3f1abd8b036310ff8db66422469e0353476acc81018c',
+    'relay/wechat_capture.py': '61adf113fe520fa6366fc854533213ff0ccdf2f4b79c643a5c52387abac2bf76',
+    'server/wechat_capture_transport.py': '4a81cce6ffc2edc39aad566b0f806ffd726a82907795c1c2c8ff49f2ab8c1050',
 }
 
 
@@ -1302,27 +1305,27 @@ def test_current_collector_wheel_matches_reviewed_sources(tmp_path):
                "--output", str(output), "--wheelhouse", str(wheelhouse)]
     subprocess.run(command, env=env, check=True, capture_output=True, timeout=180)
     metadata = json.loads((output / "collector-runtime-manifest.json").read_bytes())
-    assert metadata["wheel"] == "xunjia_collector_runtime-2.2.27-py3-none-any.whl"
+    assert metadata["wheel"] == 'xunjia_collector_runtime-2.2.31-py3-none-any.whl'
     archive = output / metadata["wheel"]
     assert hashlib.sha256(archive.read_bytes()).hexdigest() == metadata["sha256"]
-    assert metadata["source_hashes"] == FROZEN_WHEEL_SOURCES_227
+    assert metadata["source_hashes"] == FROZEN_WHEEL_SOURCES_231
     with ZipFile(archive) as wheel:
-        record = BytesParser().parsebytes(wheel.read("xunjia_collector_runtime-2.2.27.dist-info/METADATA"))
-        assert record["Version"] == "2.2.27"
+        record = BytesParser().parsebytes(wheel.read('xunjia_collector_runtime-2.2.31.dist-info/METADATA'))
+        assert record["Version"] == '2.2.31'
         parsed = ast.parse(wheel.read("server/_collector_build.py"))
         built = {n.targets[0].id: ast.literal_eval(n.value) for n in parsed.body if isinstance(n, ast.Assign)}
-        assert built["VERSION"] == "2.2.27" and built["SOURCE_HASHES"] == FROZEN_WHEEL_SOURCES_227
-        assert {n for n in wheel.namelist() if n.endswith(".py")} == set(FROZEN_WHEEL_SOURCES_227) | {"server/_collector_build.py"}
-        for name, expected in FROZEN_WHEEL_SOURCES_227.items():
+        assert built["VERSION"] == '2.2.31' and built["SOURCE_HASHES"] == FROZEN_WHEEL_SOURCES_231
+        assert {n for n in wheel.namelist() if n.endswith(".py")} == set(FROZEN_WHEEL_SOURCES_231) | {"server/_collector_build.py"}
+        for name, expected in FROZEN_WHEEL_SOURCES_231.items():
             assert hashlib.sha256(wheel.read(name)).hexdigest() == expected
 
 def test_current_collector_sources_match_independently_verified_wheel():
     from scripts.build_collector_runtime import VERSION
-    assert VERSION == "2.2.27"
+    assert VERSION == '2.2.31'
     files = wheel_files()
-    assert len(files) == len(FROZEN_WHEEL_SOURCES_227) == 18
-    assert set(files) == set(FROZEN_WHEEL_SOURCES_227)
-    for name, expected in FROZEN_WHEEL_SOURCES_227.items():
+    assert len(files) == len(FROZEN_WHEEL_SOURCES_231) == 18
+    assert set(files) == set(FROZEN_WHEEL_SOURCES_231)
+    for name, expected in FROZEN_WHEEL_SOURCES_231.items():
         path = ROOT / name
         assert path.is_file() and not path.is_symlink(), name
         assert hashlib.sha256(path.read_bytes()).hexdigest() == expected, name

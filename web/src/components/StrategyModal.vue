@@ -39,6 +39,7 @@ function dec(it: Item) { const v = draft[it.key] as number; (draft[it.key] as nu
 function reset() { Object.assign(draft, STRATEGY_DEFAULT, { templateId: props.value.templateId || 'personal' }) }
 async function save() {
   if (!imBoundAccount.value) { message.info('请先在系统设置中绑定本人消息账号，再保存个人策略；公共行情不受影响。'); return }
+  if (!(Number(draft.step) > 0)) { message.error('起始参考步幅必须大于 0'); return }
   const request = ++saveGeneration, key = bindingScope()
   const r = await api.saveStrategy({ ...draft, templateId: draft.templateId || 'personal' })
   if (request !== saveGeneration || key !== bindingScope() || !props.open) return

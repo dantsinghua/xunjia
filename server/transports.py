@@ -15,8 +15,8 @@ import sqlite3
 import stat
 import time
 
-from .receiver_ledger import account_lock, _ledger_transaction, _ReplicaBodies, _ReplicaIdentity, _replica_locked, ReplicaExpired
-from relay.protocol import (Binding, Codec, EnvelopeNotReady, EnvelopeRejected, ProtocolError, canonical, digest, envelope,
+from .receiver_ledger import account_lock, ledger_transaction, ReplicaBodies, ReplicaIdentity, replica_locked, ReplicaExpired
+from relay.protocol import (TRANSPORTS, Binding, Codec, EnvelopeNotReady, EnvelopeRejected, ProtocolError, canonical, digest, envelope,
                             result, token, validate_command, validate_session_reset)
 
 
@@ -50,7 +50,7 @@ def _retained_ledger(path, owner_scope, file_identity, now, limit):
             or not isinstance(owner_scope['owner_user_id'],str) or not owner_scope['owner_user_id']
             or len(owner_scope['owner_user_id'])>160 or not owner_scope['owner_user_id'].isprintable()):
         raise ProtocolError('REPLICA_OWNER_SCOPE_MISMATCH')
-    identity=_ReplicaIdentity(owner_scope['owner_user_id'],token(owner_scope['workbench_id']),
+    identity=ReplicaIdentity(owner_scope['owner_user_id'],token(owner_scope['workbench_id']),
                               token(owner_scope['account_uid']),owner_scope['channel'])
     path=Path(os.path.abspath(path))
     _retained_file(path,file_identity)
@@ -63,7 +63,7 @@ def _retained_ledger(path, owner_scope, file_identity, now, limit):
         if publication:parts.insert(0,identity.owner_user_id)
         if identity.channel!='qidian':parts.append(identity.channel)
         scope='xunjia:'+digest(parts)
-        replicas=_ReplicaBodies(path,identity,scope)
+        replicas=ReplicaBodies(path,identity,scope)
         replicas.validate_scope(owner_scope,now,limit)
         if 'replica_policy' in tables:
             replicas.require_policy(db, owner_scope)
@@ -101,7 +101,7 @@ def _retained_metadata(path, owner_scope, file_identity, now, limit):
 
 def register_retained_deadlines(*, path, owner_scope, file_identity, source_deadlines, now):
     """Commit bounded deadline metadata without taking native execution ownership."""
-    _ReplicaBodies.validate_deadlines(source_deadlines)
+    ReplicaBodies.validate_deadlines(source_deadlines)
     with _retained_metadata(path,owner_scope,file_identity,now,max(1,len(source_deadlines))) as (db,replicas):
         replicas.register_deadlines(db,source_deadlines,now)
 
@@ -156,7 +156,7 @@ class _Store:
             CREATE TABLE IF NOT EXISTS tx_event(scope TEXT,id TEXT,seq INTEGER,original_hash TEXT,data TEXT,uploaded INTEGER DEFAULT 0,replay INTEGER DEFAULT 0,PRIMARY KEY(scope,id),UNIQUE(scope,seq));
             CREATE TABLE IF NOT EXISTS tx_event_control(scope TEXT,id TEXT,data TEXT,PRIMARY KEY(scope,id));
             ''')
-        self._replicas = _ReplicaBodies(self.path, binding, self.scope)
+        self._replicas = ReplicaBodies(self.path, binding, self.scope)
 
     def body_expired(self, data, db=None, *, now=None):
         if db is None:
@@ -175,7 +175,7 @@ class _Store:
         self.codec._validate(data, allow_expired=True)
         return self.body_expired(data, db)
 
-    @_replica_locked
+    @replica_locked
     def scrub_replica_bodies(self, *, owner_scope, source_deadlines, now, limit):
         self._replicas.validate(self, owner_scope, now, limit)
         counts = dict(scrubbed=0, deferred=0, unverified=0)
@@ -203,10 +203,10 @@ class _Store:
 
     @contextmanager
     def db(self):
-        with _ledger_transaction(self.path) as db:
+        with ledger_transaction(self.path) as db:
             yield db
 
-    @_replica_locked
+    @replica_locked
     def packet(self, identity, data, codec, *, retained_media_refs=()):
         fingerprint = digest({k:v for k,v in data.items() if k not in ('created_at','expires_at','transport_replay')})
         with self.db() as db:
@@ -214,38 +214,44 @@ class _Store:
             source=self._replicas.source(data)
             row = db.execute('SELECT rowid,* FROM tx_packet WHERE scope=? AND id=?',(self.scope,identity)).fetchone()
             if row and row['fingerprint']!=fingerprint:raise ProtocolError('同一信封ID内容冲突')
-            prepared=None
-            if self._replicas.media_refs(db,source) and not self._replicas.media_requirements(db,source):
-                if row:
-                    if not row['blob'] or self._replicas.proven_source(db,'tx_packet',row['rowid'],row['blob'])!=source:
-                        raise ProtocolError('REPLICA_MEDIA_PROVENANCE_REQUIRED')
-                    verified=codec._authenticated(bytes(row['blob']))
-                    codec._validate(verified,allow_expired=True)
-                    self._replicas.record_media(db,source,verified)
-                else:
-                    prepared=codec.pack(data)
-                    self._replicas.record_media(db,source,data)
+            prepared=self._record_packet_media(db,row,source,data,codec)
             if self.body_expired(data, db):raise ReplicaExpired('REPLICA_BODY_EXPIRED')
             self._replicas.validate_media(db,source,data,retained_media_refs,self.clock())
-            if row:
-                if self.media_restore_needed(db,identity,data):
-                    if not retained_media_refs:raise ReplicaExpired('REPLICA_MEDIA_REFERENCE_REQUIRED')
-                    return self._restore_media_packet(db,row,data,codec)
-                blob=bytes(row['blob'])
-                data=dict(data)
-                expired=row['expires']<=codec.clock()
-                if data['kind']=='event' and (expired or row['replay']):data['transport_replay']=True
-                replay_upgrade=data['kind']=='event' and data.get('transport_replay') is True and not row['replay']
-                if replay_upgrade or expired and data['kind'] in ('query','cancel','receipt','catalog','contacts','manifest','event'):
-                    blob=codec.pack(data)
-                    db.execute('UPDATE tx_packet SET blob=?,expires=?,replay=? WHERE scope=? AND id=?',(blob,data['expires_at'],int(data.get('transport_replay') is True),self.scope,identity))
-                else:codec.unpack(blob)
-                self._record_packet(db,identity,blob,data)
-                return blob
+            if row:return self._existing_packet(db,row,identity,data,codec,retained_media_refs)
             blob = prepared if prepared is not None else codec.pack(data)
             db.execute('INSERT INTO tx_packet VALUES(?,?,?,?,?,?)',(self.scope,identity,fingerprint,blob,data['expires_at'],int(data.get('transport_replay') is True)))
             self._record_packet(db,identity,blob,data)
             return blob
+
+    def _record_packet_media(self, db, row, source, data, codec):
+        """Record media provenance before first packing; returns the new packed blob, if any."""
+        if not self._replicas.media_refs(db,source) or self._replicas.media_requirements(db,source):return None
+        if not row:
+            prepared=codec.pack(data)
+            self._replicas.record_media(db,source,data)
+            return prepared
+        if not row['blob'] or self._replicas.proven_source(db,'tx_packet',row['rowid'],row['blob'])!=source:
+            raise ProtocolError('REPLICA_MEDIA_PROVENANCE_REQUIRED')
+        verified=codec._authenticated(bytes(row['blob']))
+        codec._validate(verified,allow_expired=True)
+        self._replicas.record_media(db,source,verified)
+        return None
+
+    def _existing_packet(self, db, row, identity, data, codec, retained_media_refs):
+        if self.media_restore_needed(db,identity,data):
+            if not retained_media_refs:raise ReplicaExpired('REPLICA_MEDIA_REFERENCE_REQUIRED')
+            return self._restore_media_packet(db,row,data,codec)
+        blob=bytes(row['blob'])
+        data=dict(data)
+        expired=row['expires']<=codec.clock()
+        if data['kind']=='event' and (expired or row['replay']):data['transport_replay']=True
+        replay_upgrade=data['kind']=='event' and data.get('transport_replay') is True and not row['replay']
+        if replay_upgrade or expired and data['kind'] in ('query','cancel','receipt','catalog','contacts','manifest','event'):
+            blob=codec.pack(data)
+            db.execute('UPDATE tx_packet SET blob=?,expires=?,replay=? WHERE scope=? AND id=?',(blob,data['expires_at'],int(data.get('transport_replay') is True),self.scope,identity))
+        else:codec.unpack(blob)
+        self._record_packet(db,identity,blob,data)
+        return blob
 
     def media_restore_needed(self, db, identity, data):
         packet=db.execute('SELECT blob FROM tx_packet WHERE scope=? AND id=?',(self.scope,identity)).fetchone()
@@ -349,7 +355,7 @@ class _Store:
             db.execute('UPDATE tx_outbox SET status=?,evidence=? WHERE scope=? AND id=? AND op=?',(status,evidence,self.scope,command['command_id'],op))
         return result(command,status,evidence)
 
-    @_replica_locked
+    @replica_locked
     def message(self, data, db=None):
         if db is None:
             with self.db() as connection:
@@ -398,7 +404,7 @@ class _Store:
             position=row['position']
         db.execute('INSERT INTO tx_cursor VALUES(?,?,?,?) ON CONFLICT(scope,stream,epoch) DO UPDATE SET position=MAX(position,excluded.position)',(self.scope,stream,epoch,position))
 
-    @_replica_locked
+    @replica_locked
     def stage(self, stream, epoch, position, data=None, reason='', *, download_blob=None):
         source='src_'+hashlib.sha256(f'{self.scope}|{stream}|{epoch}|{position}'.encode()).hexdigest()
         # Only authenticated, durably staged controls participate in the
@@ -512,7 +518,7 @@ class _Store:
         if terminal:return next(r for r in reversed(found) if r['status'] in terminal)
         return found[-1] if found else None
 
-    @_replica_locked
+    @replica_locked
     def event(self, event, control=None):
         event={k:v for k,v in event.items() if k not in ('transport','source_token','mail_uid','uidvalidity','object_key','received_at','transport_replay')}
         source_seq=event.pop('source_seq',None)
@@ -655,7 +661,7 @@ class _Transport:
         self.flush_publications()
         return identity
 
-    @_replica_locked
+    @replica_locked
     def _queue_publication(self,data):
         self.store.packet(data['message_id'],data,self.codec)
         with self.store.db() as db:
@@ -736,7 +742,7 @@ class _Transport:
     def queue_event(self,event,*,routes=None,control=None):
         # The caller may enqueue every authorized route before touching network.
         routes=tuple(routes) if routes is not None else (self.route,)
-        if not routes or not set(routes)<={'oss','mail'}:raise ProtocolError('上行路由集合无效')
+        if not routes or not set(routes)<=set(TRANSPORTS):raise ProtocolError('上行路由集合无效')
         self.codec._validate(self._event_envelope(event,control))
         with self._replicas.lock():
             with self.store.db() as db:
@@ -762,7 +768,7 @@ class _Transport:
         if type(first_seq) is not int or type(last_seq) is not int or first_seq<1 or last_seq<first_seq or last_seq-first_seq+1>200:
             raise ValueError('管理员重放范围须为连续1至200条源记录')
         routes=tuple(routes) if routes is not None else (self.route,)
-        if not routes or not set(routes)<={'oss','mail'}:raise ProtocolError('上行路由集合无效')
+        if not routes or not set(routes)<=set(TRANSPORTS):raise ProtocolError('上行路由集合无效')
         with self._replicas.lock(), self.store.db() as db:
             db.execute('BEGIN IMMEDIATE')
             rows=db.execute('SELECT id,seq,data FROM tx_event WHERE scope=? AND seq>=? AND seq<=? ORDER BY seq',(self.store.scope,first_seq,last_seq)).fetchall()
@@ -808,7 +814,10 @@ class TransportRouter:
     """Use exact frozen command route. Missing routes never trigger fallback."""
     def __init__(self,adapters):self.adapters=adapters
     def _adapter(self,command):
-        route=command.get('transport');adapter=self.adapters.get((command.get('owner_user_id'),command.get('account_uid'),route)) or self.adapters.get(route)
+        route=command.get('transport')
+        # A command frozen on the retired mail route stays readable but can never be routed.
+        if route not in TRANSPORTS:raise TransportUnavailable('TRANSPORT_ROUTE_RETIRED')
+        adapter=self.adapters.get((command.get('owner_user_id'),command.get('account_uid'),route)) or self.adapters.get(route)
         if adapter is None:raise TransportUnavailable('NOT_CONFIGURED: TRANSPORT')
         binding=adapter.binding
         if any(command.get(k)!=getattr(binding,k) for k in ('owner_user_id','account_uid','workbench_id')):raise ProtocolError('传输绑定身份不符')

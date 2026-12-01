@@ -101,7 +101,7 @@ def groups_of(static_row: dict, clearing: str | None) -> frozenset[str]:
     六个维度的组。这里**不**建 6 倍行数的成员表,而是:
       - group_name 只存"主组" = 清算组 bond-clearing_*。选它是因为六个维度里只有清算
         由报价本身决定,其余五个都是券的静态属性,匹配时 join bond_static 即可推出;
-      - 网关 / REST 按订阅匹配时用本函数(或 _group_predicate 的 SQL 等价物)算全集。
+      - 网关 / REST 按订阅匹配时用本函数(或 server/market_filter_sql.py 中的 SQL 等价物)算全集。
     代价:idx_latest_group 只对清算维度有索引价值,静态维度走 bond_static 自己的索引;
     在 400 只券的量级下无感,生产若要按组高频扫表再换成员表,协议不受影响。
     """

@@ -16,6 +16,20 @@
 - XUNJIA_QUOTE_SOURCE：可保持空，不从客户其他存款业务数据库猜行情数据源。
 - XUNJIA_ALLOWED_ORIGINS：同源前端正常不需要额外指定，跨域使用时由部署者填写。
 
+- XUNJIA_DIFY_MAINTAINERS：除工作流设置外，机构网关（`/api/im/mq-config`）、Innodealing 行情（`/api/im/quote`）与 QT（`/api/im/qt-quote`）共享连接配置的写入、启停和连接测试也只对其中的 SSO 用户开放；为空时这些页面只读。非维护者仍可只提交 `qt_account_ids` 登记本人 QT 号。
+- XUNJIA_INSTITUTION_ALLOWED_HOSTS、XUNJIA_QT_ALLOWED_HOSTS：维护者填写的机构网关/QT 地址若为本机、链路本地、组播、未指定或保留地址，默认拒绝保存；确属部署网关时把主机名或 IP 以英文逗号分隔列入。当前已生效的地址保持可用。
+- 登录会话有效期 24 小时，令牌带唯一 `jti`，`POST /api/auth/logout` 即吊销；门户 SSO 签名在时间窗内只能兑换一次。吊销/兑换记录在 `XUNJIA_STATE_DIR/auth/session-ledger.json`（0600）。
+- 未登录访问 `/api/health*` 只返回 service、engine、build_id、release_id、boot_id、pid、alive、ready、reasons、automation_ready、automation_state、live_chain_verified、dev_login_enabled；完整诊断需登录。
+- XUNJIA_TOOL_RATE_PER_MINUTE（默认 240）、XUNJIA_TOOL_RATE_BURST（默认 60）：公开工具 `/api/tools/*`、`/api/agent/tools/*` 按来源 IP 限流，超限 429 `TOOL_RATE_LIMITED`，请求体过大 413 `TOOL_REQUEST_TOO_LARGE`。反向代理后所有调用方按代理同一 IP 计数，请按实际并发调整。
+- XUNJIA_NEGOTIATION_<字段大写>：谈价引擎参数覆盖（如 `XUNJIA_NEGOTIATION_COMMAND_TTL_SECONDS` 默认 120），完整字段、默认值与范围见 `deploy/INSTALL.md`「谈价引擎与连接池配置」。
+- XUNJIA_DB_POOL_SIZE（默认 16，1–128）、XUNJIA_DB_POOL_IDLE_SECONDS（默认 300 秒，1–3600）：OceanBase 连接池上限与空闲回收时间。
+
+库名固定为 `xunjia_business`：预检对其他库名直接返回 `CONFIG_DATABASE_MUST_BE_XUNJIA_BUSINESS`。
+
+现场可选文件（不随包分发）：
+- `release-signing.pub`：与升级通道相同的 Ed25519 公钥（root 所有、不可被组/其他写）。放置后安装与增量升级只接受带有效 `config/RELEASE-SIGNATURE.json` 的包；签名私钥口令从环境变量 `XUNJIA_UPGRADE_KEY_PASSPHRASE` 读取（仅构建机）。
+- 包内 `RELEASE-SIGNATURE.json` 是发布签名，首次安装会随模板一起复制到现场配置目录，可保留。
+
 永远不要让升级包覆盖现场已经填过的 xunjia.env；安装器在检测到现场原文件时会保留。
 
 ## 唯一现役文件通道
@@ -35,7 +49,7 @@ sm4_key: REPLACE_WITH_16B
 
 询价工作台只选择企点账号；微信由同一采集宿主发布，交由南银消费。若询价与南银在同一主机运行，两端机构连接 JSON 的 `directory_state_dir` 必须指向同一可读写的绝对目录：共享 `<directory_state_dir>/<institution_id>/directory.db`，并通过同一 `.consume` 短锁串行取目录/组织文件，避免破坏性下载争抢。两端业务状态和账号收发账本仍使用各自独立目录。
 
-保存配置、连接测试和目录刷新不授予外发权限；更换机构配置或账号会归档旧执行工作区并要求重新选择，原消息、价量、回执、UNKNOWN 和审计保留，旧任务不迁移、不重发。文件接口 accepted 或 pending 不能当成原生已发回执。
+保存配置、连接测试和目录刷新不授予外发权限；同一机构、同一网关续期证书时暂停外发，验证成功后保留原绑定、历史和待对账记录。同机构更换 SM4 时原未决命令待核对，新发送须等采集端确认新密钥。换机构、换账号或无法证明身份连续时归档旧执行工作区并重新选择，历史与回执保留，旧任务不自动重发。文件接口 accepted 或 pending 不能当成原生已发回执。
 
 ## V2.2 双阶段配置
 

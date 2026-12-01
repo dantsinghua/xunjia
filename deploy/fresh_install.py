@@ -13,11 +13,16 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from urllib.parse import urlsplit, unquote
 
 from common import (validate_config, DeployError, atomic_json, config_fingerprint, effective_env,
-                    fsync_dir, read_env, safe_prefix, safe_service,
+                    fsync_dir, read_env, safe_prefix, safe_service, sha256,
                     verify_bundle)
+from release_signature import ANCHOR_FILE, SignatureError, trust_anchor, verify_bundle_signature
+from sysutil import DATABASE
+
+QUARANTINE_DAYS = 30
 
 
 def require_system():
@@ -113,7 +118,7 @@ def verify_old_prefix(prefix, *, control_unit_dir=None):
         return None
     original = identity(prefix)
     reject_mounts(prefix)
-    allowed = {'app', 'venv', 'python', 'config', 'state', 'current', 'releases',
+    allowed = {'.business', 'app', 'venv', 'python', 'config', 'state', 'current', 'releases',
                'backups', 'deployments', 'logs', 'control', '.xunjia-deploy.lock', '.xunjia-incremental.lock'}
     if any(path.name not in allowed for path in prefix.iterdir()):
         raise DeployError('FRESH_UNKNOWN_PREFIX_CONTENT')
@@ -211,6 +216,43 @@ def fresh_upgrade_guard(prefix):
         yield
 
 
+def verified_site_anchor(bundle, prefix):
+    """Only the already installed site's key can authorize replacement of a signed site."""
+    try:
+        anchor = trust_anchor(prefix)
+        supplied = Path(bundle) / ANCHOR_FILE
+        if anchor is None and supplied.exists():
+            raise DeployError('FRESH_SIGNING_ANCHOR_MUST_BE_PROVISIONED_SEPARATELY')
+        if anchor is not None:
+            verify_bundle_signature(bundle, anchor)
+            if supplied.exists() and supplied.read_bytes() != anchor:
+                raise DeployError('FRESH_SIGNING_ANCHOR_CHANGED')
+        return anchor
+    except SignatureError as exc:
+        raise DeployError(str(exc)) from None
+
+
+def isolate_prefix(prefix, isolated, anchor):
+    if anchor is None:
+        os.replace(prefix, isolated)
+        return
+    # Exchanging directories leaves a verified key at the live pathname even
+    # if the machine loses power between isolating the old tree and installing.
+    import ctypes
+    key = isolated / ANCHOR_FILE
+    key.parent.mkdir(mode=0o700)
+    with key.open('xb') as dest:
+        dest.write(anchor)
+        os.fchmod(dest.fileno(), 0o600)
+        dest.flush()
+        os.fsync(dest.fileno())
+    fsync_dir(key.parent)
+    fsync_dir(isolated)
+    exchange = getattr(ctypes.CDLL(None, use_errno=True), 'renameat2', None)
+    if exchange is None or exchange(-100, os.fsencode(prefix), -100, os.fsencode(isolated), 2):
+        raise DeployError('FRESH_ATOMIC_SIGNING_ANCHOR_HANDOFF_UNAVAILABLE')
+
+
 def plan(manager, *, control_unit_dir=None):
     prefix = safe_prefix(manager.prefix)
     safe_service(manager.service.name)
@@ -220,9 +262,10 @@ def plan(manager, *, control_unit_dir=None):
     if bundle.is_relative_to(prefix) or prefix.is_relative_to(bundle):
         raise DeployError('FRESH_PACKAGE_PREFIX_OVERLAP')
     version = verify_bundle(bundle)
+    verified_site_anchor(bundle, prefix)
     values = effective_env(read_env(bundle / 'config/xunjia.env'), prefix, prefix / 'app')
     validate_config(values, ready=True,config_dir=prefix/"config")
-    if urlsplit(values['XUNJIA_DATABASE_URL']).path != '/xunjia_business':
+    if urlsplit(values['XUNJIA_DATABASE_URL']).path != '/' + DATABASE:
         raise DeployError('FRESH_DATABASE_MUST_BE_XUNJIA_BUSINESS')
     if any('REPLACE_' in value for value in values.values()):
         raise DeployError('FRESH_TEMPLATE_VALUES_UNFILLED')
@@ -232,7 +275,7 @@ def plan(manager, *, control_unit_dir=None):
         raise DeployError('FRESH_WEB_MUST_BE_DEDICATED')
     if values.get('XUNJIA_QUOTE_SOURCE')=='qb':
         db=urlsplit(values['XUNJIA_DATABASE_URL'])
-        expected=(db.hostname,db.port or 3306,unquote(db.username or ''),unquote(db.password or ''),'xunjia_business')
+        expected=(db.hostname,db.port or 3306,unquote(db.username or ''),unquote(db.password or ''),DATABASE)
         try:
             actual=(values.get('QB_MYSQL_HOST'),int(values.get('QB_MYSQL_PORT','3306')),
                     values.get('QB_MYSQL_USER'),values.get('QB_MYSQL_PASSWORD'),values.get('QB_MYSQL_DB'))
@@ -289,16 +332,101 @@ def runtime_check(manager, evidence):
                ['--bundle', str(manager.bundle), '--prefix', str(manager.prefix), '--site-config'])
 
 
-def database_step(manager, evidence, apply):
+def database_step(manager, evidence, apply, consent=None):
     stage = 'database-apply' if apply else 'database-check'
     root = database_audit_root(manager.prefix)
     if root.is_symlink():
         raise DeployError('FRESH_DATABASE_AUDIT_PATH_UNSAFE')
     root.mkdir(mode=0o700, exist_ok=True)
-    child_step(manager, evidence, 'database-apply' if apply else 'database-check', 'database_upgrade.py',
-               ['--config', str(manager.prefix / 'config/xunjia.env'),
-                '--evidence', str(root / (evidence.name + '-' + stage)),
-                '--apply' if apply else '--check', '--service', manager.service.name])
+    arguments = ['--config', str(manager.prefix / 'config/xunjia.env'),
+                 '--evidence', str(root / (evidence.name + '-' + stage)),
+                 '--apply' if apply else '--check', '--service', manager.service.name]
+    if apply and consent:
+        arguments += ['--confirm-drop', consent['confirm_drop']]
+        if consent.get('backup_proof'):
+            arguments += ['--backup-proof', consent['backup_proof']['path'],
+                          '--backup-sha256', consent['backup_proof']['sha256']]
+    child_step(manager, evidence, stage, 'database_upgrade.py', arguments)
+
+
+def drop_confirmation(values):
+    return DATABASE + '@' + (urlsplit(values.get('XUNJIA_DATABASE_URL', '')).hostname or '')
+
+
+def require_consent(manager, values, original, confirm_drop, backup_proof):
+    """Typed target confirmation and a bound backup artifact precede any stop or move."""
+    expected = drop_confirmation(values)
+    if confirm_drop != expected:
+        raise DeployError('FRESH_CONFIRM_DROP_REQUIRED', '--confirm-drop ' + expected)
+    proof = None
+    if backup_proof is not None:
+        path = Path(backup_proof).absolute()
+        if (path.is_symlink() or not path.is_file() or path.stat().st_size == 0
+                or path.resolve().is_relative_to(manager.prefix)):
+            raise DeployError('FRESH_BACKUP_PROOF_INVALID')
+        from backup_evidence import verified_backup
+        dsn = urlsplit(values['XUNJIA_DATABASE_URL'])
+        try:
+            proof = verified_backup(path, dsn.hostname, dsn.port or 3306, DATABASE)
+        except ValueError as exc:
+            raise DeployError(str(exc)) from None
+    elif original is not None:
+        # An old installation can hold business rows, qa-history.db and UNKNOWN ledgers.
+        raise DeployError('FRESH_BACKUP_PROOF_REQUIRED', '--backup-proof <verified backup file>')
+    return {'confirm_drop': confirm_drop, 'backup_proof': proof}
+
+
+def quarantine_isolated(path, expected, prefix, consent):
+    """Keep the proven old prefix inside the new state tree for retention, never rmtree it."""
+    if (path.parent != prefix.parent or not path.name.startswith('.xunjia-old-')
+            or identity(path) != expected):
+        raise DeployError('FRESH_ISOLATION_IDENTITY_CHANGED')
+    reject_mounts(path)
+    root = prefix / 'state/quarantine'
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.resolve() != root:
+        raise DeployError('FRESH_QUARANTINE_PATH_UNSAFE')
+    destination = root / ('fresh-' + time.strftime('%Y%m%d-%H%M%S') + '-' + path.name.removeprefix('.xunjia-old-'))
+    os.replace(path, destination)
+    # Retention counts its period from the newest timestamp in the tree.
+    os.utime(destination)
+    fsync_dir(root)
+    fsync_dir(prefix.parent)
+    atomic_json(destination.with_name(destination.name + '.json'),
+                {'kind': 'fresh-install-old-prefix', 'path': str(destination), 'origin': str(prefix),
+                 'identity': expected, 'created_at': time.time(), 'retain_days': QUARANTINE_DAYS,
+                 'backup_proof': (consent or {}).get('backup_proof')})
+    return destination
+
+
+def prune_quarantine(prefix, *, now=None, days=QUARANTINE_DAYS):
+    """Remove only quarantines this installer recorded, after the retention period."""
+    root = prefix / 'state/quarantine'
+    if not root.is_dir() or root.is_symlink() or root.resolve() != root:
+        return []
+    now = time.time() if now is None else now
+    removed = []
+    for record in sorted(root.glob('fresh-*.json')):
+        try:
+            if record.is_symlink() or record.stat().st_size > 65536:
+                continue
+            meta = json.loads(record.read_text(encoding='utf8'))
+            target = root / record.name.removesuffix('.json')
+            if (meta.get('kind') != 'fresh-install-old-prefix' or meta.get('path') != str(target)
+                    or now - float(meta.get('created_at', now)) < days * 86400):
+                continue
+            if target.exists() and (target.is_symlink() or not target.is_dir()
+                                    or identity(target)[1] != meta['identity'][1]):
+                continue
+            if target.exists():
+                reject_mounts(target)
+                shutil.rmtree(target)
+            record.unlink()
+            fsync_dir(root)
+            removed.append(str(target))
+        except (OSError, ValueError, TypeError, KeyError, IndexError, DeployError):
+            continue
+    return removed
 
 
 def install_unit(manager):
@@ -327,33 +455,34 @@ def enable_service(manager):
     systemctl('enable', safe_service(manager.service.name))
 
 
-def remove_isolated(path, expected, parent):
-    if (path.parent != parent or not path.name.startswith('.xunjia-old-')
-            or identity(path) != expected):
-        raise DeployError('FRESH_ISOLATION_IDENTITY_CHANGED')
-    reject_mounts(path)
-    shutil.rmtree(path)
-    fsync_dir(parent)
-
-
-def run_fresh_install(manager, *, apply=False, control_unit_dir=None):
+def run_fresh_install(manager, *, apply=False, control_unit_dir=None, confirm_drop=None, backup_proof=None):
     options = {'control_unit_dir': control_unit_dir} if control_unit_dir is not None else {}
     version, values, original, fingerprint = plan(manager, **options)
     if not apply:
         return {'mode': 'check', 'status': 'fresh_plan_valid', 'build_id': version['build_id'],
-                'database': 'xunjia_business', 'prefix': str(manager.prefix),
-                'service': manager.service.name, 'old_prefix_present': original is not None}
+                'database': DATABASE, 'prefix': str(manager.prefix),
+                'service': manager.service.name, 'old_prefix_present': original is not None,
+                'confirm_drop': drop_confirmation(values), 'backup_proof_required': original is not None}
+    consent = require_consent(manager, values, original, confirm_drop, backup_proof)
     require_system()
     with fresh_lock(manager.prefix), fresh_upgrade_guard(manager.prefix):
         # Re-read all mutable site input and ownership immediately before stopping.
         version, values, original, fingerprint = plan(manager, **options)
+        consent = require_consent(manager, values, original, confirm_drop, backup_proof)
+        if hasattr(manager.service, 'prepare_business_account'):
+            manager.service.prepare_business_account()
+        anchor = verified_site_anchor(manager.bundle, manager.prefix)
+        installed_config = dict(fingerprint)
+        if anchor is not None:
+            installed_config[Path(ANCHOR_FILE).name] = {'mode': 0o600, 'sha256': hashlib.sha256(anchor).hexdigest()}
         evidence = Path(tempfile.mkdtemp(prefix='.xunjia-fresh-evidence-', dir=manager.prefix.parent))
         os.chmod(evidence, 0o700)
         record = {'operation': 'fresh-install', 'build_id': version['build_id'],
                   'prefix': str(manager.prefix), 'service': manager.service.name,
                   'database_started': False, 'phase': 'PREPARED',
                   'database_check_evidence': str(database_audit_root(manager.prefix) / (evidence.name + '-database-check')),
-                  'database_apply_evidence': str(database_audit_root(manager.prefix) / (evidence.name + '-database-apply'))}
+                  'database_apply_evidence': str(database_audit_root(manager.prefix) / (evidence.name + '-database-apply')),
+                  'consent': consent}
         def phase(name):
             record['phase'] = name
             atomic_json(evidence / 'result.json', record)
@@ -382,7 +511,9 @@ def run_fresh_install(manager, *, apply=False, control_unit_dir=None):
                     record['isolated_identity'] = original
                     phase('ISOLATING_OLD_PREFIX')
                     # Replace only our empty reserved destination with the proven old prefix.
-                    os.replace(manager.prefix, isolated)
+                    if trust_anchor(manager.prefix) != anchor:
+                        raise DeployError('FRESH_SIGNING_ANCHOR_CHANGED')
+                    isolate_prefix(manager.prefix, isolated, anchor)
                     os.chmod(isolated, 0o700)
                     fsync_dir(manager.prefix.parent)
                     phase('OLD_ISOLATED')
@@ -394,14 +525,18 @@ def run_fresh_install(manager, *, apply=False, control_unit_dir=None):
             record['release_id'] = installed.get('release_id')
             phase('INSTALLED_STOPPED')
             with manager.lock():
-                if config_fingerprint(manager.prefix / 'config') != fingerprint:
+                if config_fingerprint(manager.prefix / 'config') != installed_config:
                     raise DeployError('FRESH_INSTALLED_CONFIG_CHANGED')
+                if hasattr(manager.service, 'prepare_business_release'):
+                    manager.service.prepare_business_release(manager.current(), fresh=True)
+                    from business_access import verify_launch_access
+                    verify_launch_access(manager.prefix,manager.current())
                 runtime_check(manager, evidence)
                 database_step(manager, evidence, False)
                 phase('DATABASE_CHECKED')
                 record['database_started'] = True
                 phase('DATABASE_APPLYING')
-                database_step(manager, evidence, True)
+                database_step(manager, evidence, True, consent)
                 phase('DATABASE_READY')
                 from full_install import prepare_full_control
                 record['upgrade_control'] = prepare_full_control(manager)
@@ -412,11 +547,15 @@ def run_fresh_install(manager, *, apply=False, control_unit_dir=None):
                 manager.check_health(manager.current(), values)
                 phase('SERVICE_READY')
                 enable_service(manager)
+                quarantined = None
                 if isolated is not None:
-                    remove_isolated(isolated, original, manager.prefix.parent)
+                    quarantined = quarantine_isolated(isolated, original, manager.prefix, consent)
+                    record['quarantined_prefix'] = str(quarantined)
                 phase('COMMITTED')
             return {'status': 'fresh_running_verified', 'build_id': version['build_id'],
-                    'evidence': str(evidence), 'old_prefix_removed': isolated is not None,
+                    'evidence': str(evidence), 'old_prefix_removed': False,
+                    'old_prefix_quarantined': str(quarantined) if quarantined else None,
+                    'quarantine_retain_days': QUARANTINE_DAYS,
                     'upgrade_control': record['upgrade_control']}
         except BaseException as exc:
             # Never restore old code or old data after a fresh database operation.

@@ -155,14 +155,14 @@ class CollectorReportingSettings:
                 raise OssboxSettingsError("file_auth_sm4_length_invalid")
         except UnicodeError:
             raise OssboxSettingsError("collector_credentials_missing") from None
-        if any(public.get(k) for k in ("client_cert_file", "client_key_file", "ca_file")) or urlsplit(public["base_url"]).hostname == "its-relay.yingmi.cn":
-            try:
-                from relay.file_gateway import GatewayAuth
-                from relay.file_gateway_connection import connection_client
-                connection_client(public, GatewayAuth(key, sm4.encode("utf-8")))
-            except Exception as exc:
-                code = getattr(exc, "code", "FILE_TLS_CONFIG_INVALID")
-                raise OssboxSettingsError(code.lower()) from None
+        # The runtime builds every client through connection_client; saving checks the same contract.
+        try:
+            from relay.file_gateway import GatewayAuth
+            from relay.file_gateway_connection import connection_client
+            connection_client(public, GatewayAuth(key, sm4.encode("utf-8")))
+        except Exception as exc:
+            code = getattr(exc, "code", "FILE_TLS_CONFIG_INVALID")
+            raise OssboxSettingsError(code.lower()) from None
         return public, secret
 
     async def save(self, body, *, actor):

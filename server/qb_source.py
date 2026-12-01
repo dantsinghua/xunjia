@@ -20,8 +20,8 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 import json
-import math
 import os
 import re
 import threading
@@ -35,22 +35,11 @@ from server import market_cache as db
 
 POLL_S = 0.5
 
-# 内部意向(本方底价/量),按 bondUniCode。行情之外的本方业务数据:由 /api/instruction/floor 等写入,
-# 出行/推送时 join 进 ib/ibv/io/iov;DIRTY 标记需立即推送(即使最优行情未变)的券。
-INTENT: dict[int, dict] = {}
-DIRTY: set[int] = set()
-MYSQL = dict(
-    host=os.environ.get("QB_MYSQL_HOST", "127.0.0.1"),
-    port=int(os.environ.get("QB_MYSQL_PORT", "3306")),
-    user=os.environ.get("QB_MYSQL_USER", "bondtrade"),
-    password=os.environ.get("QB_MYSQL_PASSWORD", ""),
-    database=os.environ.get("QB_MYSQL_DB", "bondtrade_test"),
-    charset="utf8mb4", autocommit=True, connect_timeout=5, read_timeout=8, write_timeout=8,
-)
-# 回放:XUNJIA_QB_REPLAY=<倍速>,把今天已录下的真实报价按原时间顺序加速重放(午休/收盘后压测用),
-# 走与实时完全相同的下游链路;写单独的缓存库,不污染实时那份。
+# 回放倍速:XUNJIA_QB_REPLAY=<倍速> 时由 QBMarket 选用 ReplayQBSource。
 REPLAY = float(os.environ.get("XUNJIA_QB_REPLAY", "0") or 0)
-DB_PATH = os.environ.get("XUNJIA_QUOTE_CACHE", os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "quotes_qb_replay.db" if REPLAY else "quotes_qb.db"))
+# 同一只券的详情历史在短时间内重复查询(问答候选、页面刷新)时复用结果。
+DETAIL_CACHE_SECONDS = 3.0
+_YIELD_STEP = Decimal("0.0001")
 
 _COLS = ("id", "bond_uni_code", "broker_id", "seq_ns", "tenor", "remain_days", "coupon_rate",
          "bid_quote_type", "ofr_quote_type", "bid_net_price", "ofr_net_price", "cnbd_date",
@@ -116,10 +105,21 @@ def _history_start(day):
 
 
 class QBSource:
+    # Live consumption persists its watermark/book checkpoint and measures ingest lag.
+    live = True
+    # Process-local handles; poll() rollback restores data state only.
+    _HANDLES = frozenset({"conn", "_lock", "connection_options", "_detail_lock", "_detail_conn",
+                          "_detail_owner", "_detail_cache"})
+
     def __init__(self, connection_options=None):
-        self.connection_options = dict(MYSQL if connection_options is None else connection_options)
+        self.connection_options = dict(connection_options or {})
         self.connection_options.update(connect_timeout=5, read_timeout=8, write_timeout=8)
         self._lock = threading.RLock()
+        # Detail history uses its own connection so it never waits for, or blocks, poll().
+        self._detail_lock = threading.Lock()
+        self._detail_conn: pymysql.connections.Connection | None = None
+        self._detail_owner = None
+        self._detail_cache: dict[int, tuple[float, dict]] = {}
         self.book_day: dt.date | None = None
         self._wall_day = _market_now().date()
         self._restored = False
@@ -137,11 +137,22 @@ class QBSource:
 
     # ------------------------------------------------------------ MySQL
     def _c(self):
-        if self.conn is None:
-            self.conn = pymysql.connect(**self.connection_options)
+        slot = "_detail_conn" if self._detail_owner == threading.get_ident() else "conn"
+        connection = getattr(self, slot)
+        if connection is None:
+            connection = pymysql.connect(**self.connection_options)
+            setattr(self, slot, connection)
         else:
-            self.conn.ping(reconnect=True)
-        return self.conn
+            connection.ping(reconnect=True)
+        return connection
+
+    def _discard_connection(self):
+        connection, self.conn = self.conn, None
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
 
     def _refresh_dict(self, force=False):
         if not force and time.time() - self._dict_ts < 10:
@@ -155,41 +166,6 @@ class QBSource:
         self._dict_ts = time.time()
 
     def _fetch(self, limit=5000) -> list[dict]:
-        if REPLAY:
-            return self._fetch_replay(limit)
-        return self._fetch_live(limit)
-
-    def _fetch_replay(self, limit: int) -> list[dict]:
-        if not hasattr(self, "_rp"):
-            today = _market_now().replace(hour=0, minute=0, second=0, microsecond=0)
-            self._rp = self._read_quotes("WHERE update_time >= %s ORDER BY update_time, id", (today,))
-            # 录制有空档(浏览器没开/午休):把 >5s 的空档压成 1s,回放不空转
-            shift = dt.timedelta(0)
-            for i in range(1, len(self._rp)):
-                gap = self._rp[i]["update_time"] - shift - self._rp[i - 1]["update_time"]
-                if gap > dt.timedelta(seconds=5):
-                    shift += gap - dt.timedelta(seconds=1)
-                self._rp[i]["update_time"] -= shift
-            self._rp_i = 0
-            self._rp_t0 = time.time()
-            self._rp_d0 = self._rp[0]["update_time"] if self._rp else _market_now()
-            self.stats["replay"] = {"speed": REPLAY, "total": len(self._rp)}
-        if self._rp_i >= len(self._rp) and self._rp:
-            self._rp_i, self._rp_t0 = 0, time.time()
-            self.book.clear()
-            self.last_best.clear()
-        clock = self._rp_d0 + dt.timedelta(seconds=(time.time() - self._rp_t0) * REPLAY)
-        out = []
-        while self._rp_i < len(self._rp) and len(out) < limit and self._rp[self._rp_i]["update_time"] <= clock:
-            r = dict(self._rp[self._rp_i])
-            r["update_time"] = _market_now()        # 重放时刻当作报价时刻,延迟统计才有意义
-            out.append(r)
-            self._rp_i += 1
-        self.stats["replay"]["pos"] = self._rp_i
-        self.stats["replay"]["clock"] = clock.strftime("%H:%M:%S")
-        return out
-
-    def _fetch_live(self, limit=5000) -> list[dict]:
         today = _market_now().replace(hour=0, minute=0, second=0, microsecond=0)
         return self._read_quotes("WHERE id > %s AND update_time >= %s ORDER BY id LIMIT %s",
                                  (self.last_id, today, limit))
@@ -207,6 +183,14 @@ class QBSource:
     def _f(v):
         return None if v is None else float(v)
 
+    @staticmethod
+    def _decimal(v):
+        try:
+            value = Decimal(str(v))
+        except (InvalidOperation, ValueError):
+            return None
+        return value if value.is_finite() else None
+
     def _best_side(self, rows, yield_key: str, vol_key: str, pick_max: bool):
         """同一侧:先取最优收益率,再把报在这个价上的量加总。
 
@@ -222,11 +206,13 @@ class QBSource:
             y = r.get(yield_key)
             if y is None:
                 continue
-            y = float(y)
-            if not math.isfinite(y):
+            # Same-price detection and size sums are exact; floats only at the output boundary.
+            y = self._decimal(y)
+            if y is None:
                 continue
             v = r.get(vol_key)
-            parsed.append((round(y, 4), 0.0 if not v else float(v), r))
+            v = self._decimal(v) if v else Decimal(0)
+            parsed.append((y.quantize(_YIELD_STEP, ROUND_HALF_EVEN), v if v is not None else Decimal(0), r))
         if not parsed:
             return None
         target = max(p[0] for p in parsed) if pick_max else min(p[0] for p in parsed)
@@ -241,9 +227,9 @@ class QBSource:
             p[2]["broker_id"],
         ))
         names = dict.fromkeys(self.broker_name(r["broker_id"]) for _, _, r in named)
-        vol = int(round(sum(p[1] for p in sized))) if sized else None
+        vol = int(sum((p[1] for p in sized), Decimal(0)).to_integral_value(ROUND_HALF_EVEN)) if sized else None
         row = named[0][2] if sized else fallback_row
-        return {"yield": target, "vol": vol, "side": "/".join(names), "row": row}
+        return {"yield": float(target), "vol": vol, "side": "/".join(names), "row": row}
 
     @staticmethod
     def _clearing(raw):
@@ -393,7 +379,7 @@ class QBSource:
 
     # ------------------------------------------------------------ 一轮
     def _restore_checkpoint(self):
-        if self._restored or REPLAY:
+        if self._restored or not self.live:
             return
         with db._lock:
             row = db.conn().execute("SELECT payload FROM qb_source_checkpoint WHERE singleton=1").fetchone()
@@ -412,71 +398,80 @@ class QBSource:
             self.last_best = {int(u): tuple(key) for u, key in state["last_best"].items()}
         self._restored = True
 
+    def _stale_attribution(self):
+        """Reconcile only changed price attribution from an older checkpoint.
+
+        Keep existing flows, prices, timestamps and normal restart deduplication.
+        """
+        force = set()
+        source_columns = ("best_bid_side", "best_ofr_side")
+        for uni in self.book:
+            previous = self.last_best.get(uni)
+            best = self._best(uni)
+            if previous and best and (len(previous) != len(db.DYN_COLS)+5
+                    or best.get('issue_time') != previous[len(db.DYN_COLS)]
+                    or best.get('settlement_quotes') != previous[db.DYN_COLS.index('settlement_quotes')]
+                    or any(best.get(k) != previous[db.DYN_COLS.index(k)] for k in source_columns)):
+                force.add(uni)
+        return force
+
+    def _save_checkpoint(self, c, rows, out, previous_wall_day):
+        if not self.live or not (rows or out or self._wall_day != previous_wall_day):
+            return
+        payload = {k: getattr(self, k) for k in ("last_id", "book_day", "book", "static_done", "last_best")}
+        payload["wall_day"] = self._wall_day
+        def encode(value):
+            if isinstance(value, (dt.datetime, dt.date)):
+                return value.isoformat()
+            return float(value)  # MySQL Decimal
+        c.execute("INSERT INTO qb_source_checkpoint VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET payload=excluded.payload",
+                  (json.dumps(payload, default=encode),))
+
+    def _rollback(self, saved):
+        handles = {k: v for k, v in self.__dict__.items() if k in self._HANDLES}
+        self.__dict__.clear()
+        self.__dict__.update(saved)
+        self.__dict__.update(handles)
+
     @_locked
     def poll(self) -> list[tuple[int, dict]]:
-        restoring = not self._restored and not REPLAY
+        restoring = not self._restored and self.live
         self._restore_checkpoint()
         # 读者也持同一把锁；失败时恢复缓存，成功后才对其它线程可见。
-        saved = dict(self.__dict__)
+        saved = {k: v for k, v in self.__dict__.items() if k not in self._HANDLES}
         self.book = {u: dict(brokers) for u, brokers in self.book.items()}
         self.static_done = dict(self.static_done)
         self.last_best = dict(self.last_best)
-        force = set(DIRTY)
-        # 领取本批标记；写入过程中产生的新标记不能在提交时一并清除。
-        DIRTY.difference_update(force)
         try:
             # 取源数据不占 SQLite 锁；MySQL 连接由 source 锁串行化。
             self._refresh_dict()
-            if restoring:
-                # Reconcile only changed price attribution from an older checkpoint.
-                # Keep existing flows, prices, timestamps and normal restart deduplication.
-                source_columns = ("best_bid_side", "best_ofr_side")
-                for uni in self.book:
-                    previous = self.last_best.get(uni)
-                    best = self._best(uni)
-                    if previous and best and (len(previous) != len(db.DYN_COLS)+5
-                            or best.get('issue_time') != previous[len(db.DYN_COLS)]
-                            or best.get('settlement_quotes') != previous[db.DYN_COLS.index('settlement_quotes')]
-                            or any(best.get(k) != previous[db.DYN_COLS.index(k)] for k in source_columns)):
-                        force.add(uni)
+            force = self._stale_attribution() if restoring else set()
             rows = self._fetch()
             with db.transaction() as c:
                 out = self._poll_rows(rows, force)
                 if rows:
                     self.last_id = max(self.last_id, max(r["id"] for r in rows))
-                if not REPLAY and (rows or out or self._wall_day != saved["_wall_day"]):
-                    payload = {k: getattr(self, k) for k in ("last_id", "book_day", "book", "static_done", "last_best")}
-                    payload["wall_day"] = self._wall_day
-                    def encode(value):
-                        if isinstance(value, (dt.datetime, dt.date)):
-                            return value.isoformat()
-                        return float(value)  # MySQL Decimal
-                    c.execute("INSERT INTO qb_source_checkpoint VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET payload=excluded.payload",
-                              (json.dumps(payload, default=encode),))
+                self._save_checkpoint(c, rows, out, saved["_wall_day"])
         except BaseException:
-            DIRTY.update(force)
-            self.__dict__.clear()
-            self.__dict__.update(saved)
+            self._rollback(saved)
+            # A failed round may leave the MySQL session mid-result; reconnect next round.
+            self._discard_connection()
             # COMMIT 后连接故障可能无法确认结果；下一轮以持久水位裁决，避免重复流水。
             self._restored = False
             raise
         return out
 
-    def _poll_rows(self, rows, force) -> list[tuple[int, dict]]:
-        """更新簿并持久化本批，返回 [(flow_id, quote)] 供上层推送。"""
-        self.stats["polls"] += 1
-        if not getattr(self, "_purged_unnamed", False):
-            self.stats["dropped_unnamed"] = db.drop_unnamed()
-            self._purged_unnamed = True
-        self.stats["rows_read"] += len(rows)
-        if rows and not REPLAY:   # 入库 → 本轮读到 的滞后(诊断延迟用)
-            now = time.time()
-            lags = sorted((now - _market_stamp(r["capture_time"])) * 1000 for r in rows if r.get("capture_time"))
-            if lags:
-                self._lags = (getattr(self, "_lags", []) + lags)[-2000:]
-                sl = sorted(self._lags)
-                self.stats["read_lag_ms"] = {"p50": int(sl[len(sl) // 2]), "p95": int(sl[int(len(sl) * .95) - 1]), "n": len(sl)}
-        touched = set(force)
+    def _record_lag(self, rows):
+        """入库 → 本轮读到 的滞后(诊断延迟用)。"""
+        now = time.time()
+        lags = sorted((now - _market_stamp(r["capture_time"])) * 1000 for r in rows if r.get("capture_time"))
+        if lags:
+            self._lags = (getattr(self, "_lags", []) + lags)[-2000:]
+            sl = sorted(self._lags)
+            self.stats["read_lag_ms"] = {"p50": int(sl[len(sl) // 2]), "p95": int(sl[int(len(sl) * .95) - 1]), "n": len(sl)}
+
+    def _advance_book(self, rows, touched) -> dict[int, int]:
+        """Roll the business day and merge newer broker rows; return uni -> capture ms."""
         today = _market_now().date()
         row_days = [_market_day(r["update_time"]) for r in rows if r.get("update_time")]
         next_day = max(row_days, default=self.book_day)
@@ -492,7 +487,7 @@ class QBSource:
             if self.book_day and (not r.get("update_time") or _market_day(r["update_time"]) < self.book_day):
                 continue
             u = int(r["bond_uni_code"])
-            if r.get("capture_time") and not REPLAY:
+            if r.get("capture_time") and self.live:
                 cap[u] = max(cap.get(u, 0), int(_market_stamp(r["capture_time"]) * 1000))
             b = self.book.setdefault(u, {})
             cur = b.get(r["broker_id"])
@@ -504,6 +499,9 @@ class QBSource:
             if not done and self.named(u):
                 touched.add(u)
                 self.last_best.pop(u, None)   # 强制出一条新 flow,前端 headSync 才会把补齐简称的行换上
+        return cap
+
+    def _changed_quotes(self, touched, force, cap):
         statics, quotes = [], []
         for u in touched:
             if not self.named(u):
@@ -513,20 +511,33 @@ class QBSource:
             statics.append(self.static_row(u))
             self.static_done[u] = True
             best = self._best(u)
-            it = INTENT.get(u, {})
             if best is None:
                 times = [r["update_time"] for r in self.book.get(u, {}).values() if r.get("update_time")]
                 issue = max(times, key=_market_stamp) if times else _market_now()
                 best = {k: None for k in db.DYN_COLS if k.startswith("best_") or k == "firmness"}
                 best.update(clearing=None, settlement_quotes='{}', issue_time=int(_market_stamp(issue) * 1000))
-            key = tuple(best.get(k) for k in db.DYN_COLS) + (best["issue_time"], it.get("ib"), it.get("ibv"), it.get("io"), it.get("iov"))
+            # The trailing four slots are the retired shared-cache intent fields;
+            # keeping them preserves the persisted checkpoint key shape.
+            key = tuple(best.get(k) for k in db.DYN_COLS) + (best["issue_time"], None, None, None, None)
             if u not in force and self.last_best.get(u) == key:
                 continue
             self.last_best[u] = key
-            q = {"bond_uni_code": str(u), "group_name": db.clearing_group(best.get("clearing")),
-                 "status": "待询价", "ib": it.get("ib"), "ibv": it.get("ibv"),
-                 "io": it.get("io"), "iov": it.get("iov"), **best, "cap_ms": cap.get(u)}
-            quotes.append(q)
+            quotes.append({"bond_uni_code": str(u), "group_name": db.clearing_group(best.get("clearing")),
+                           "status": "待询价", **best, "cap_ms": cap.get(u)})
+        return statics, quotes
+
+    def _poll_rows(self, rows, force) -> list[tuple[int, dict]]:
+        """更新簿并持久化本批，返回 [(flow_id, quote)] 供上层推送。"""
+        self.stats["polls"] += 1
+        if not getattr(self, "_purged_unnamed", False):
+            self.stats["dropped_unnamed"] = db.drop_unnamed()
+            self._purged_unnamed = True
+        self.stats["rows_read"] += len(rows)
+        if rows and self.live:
+            self._record_lag(rows)
+        touched = set(force)
+        cap = self._advance_book(rows, touched)
+        statics, quotes = self._changed_quotes(touched, force, cap)
         self._upsert_static(statics)
         out = []
         if quotes:
@@ -539,20 +550,23 @@ class QBSource:
         return out
 
     # ------------------------------------------------------------ 详情
-    @_locked
     def detail(self, key: str) -> dict | None:
         """/api/bond/{windcode} 的 QB 版:key 可以是代码或 bondUniCode。"""
-        u = self.code2uni.get(key)
-        if u is None:
-            try:
-                u = int(key[3:] if key.startswith("UNI") else key)
-            except ValueError:
+        with self._lock:
+            u = self.code2uni.get(key)
+            if u is None:
+                try:
+                    u = int(key[3:] if key.startswith("UNI") else key)
+                except ValueError:
+                    return None
+            if u not in self.book and not self.named(u):
                 return None
-        if u not in self.book and not self.named(u):
-            return None
-        book = self.book.get(u, {})
+            quotes = self._detail_quotes(u)
+        return {"uni": u, "quotes": quotes, **self._history(u)}
+
+    def _detail_quotes(self, u):
         quotes = []
-        for bid, r in sorted(book.items()):
+        for bid, r in sorted(self.book.get(u, {}).items()):
             best = self._best_of([r]) or {}
             for best in (db.settlement_quotes(best.get('settlement_quotes')).values() or [best]):
                 quotes.append({
@@ -568,6 +582,33 @@ class QBSource:
                     "bid_quote_type": r.get("bid_quote_type"), "ofr_quote_type": r.get("ofr_quote_type"),
                     "bid_net_price": self._f(r.get("bid_net_price")), "ofr_net_price": self._f(r.get("ofr_net_price")),
                 })
+        return quotes
+
+    def _history(self, u):
+        """MySQL history on the detail connection, outside the book lock, briefly cached per bond."""
+        with self._detail_lock:
+            cached = self._detail_cache.get(u)
+            if cached and time.monotonic() < cached[0]:
+                return cached[1]
+            self._detail_owner = threading.get_ident()
+            try:
+                result = self._query_history(u)
+            except BaseException:
+                connection, self._detail_conn = self._detail_conn, None
+                if connection is not None:
+                    try:
+                        connection.close()
+                    except Exception:
+                        pass
+                raise
+            finally:
+                self._detail_owner = None
+            now = time.monotonic()
+            self._detail_cache = {k: v for k, v in self._detail_cache.items() if v[0] > now}
+            self._detail_cache[u] = (now + DETAIL_CACHE_SECONDS, result)
+            return result
+
+    def _query_history(self, u):
         trades, intra_bid, intra_ofr, intra_val = [], [], [], []
         as_of = dt.datetime.fromtimestamp(time.time(), _MARKET_ZONE)
         today = as_of.date()
@@ -590,15 +631,22 @@ class QBSource:
 
             # Only a source-dated ChinaBond yield can represent a valuation day.
             # Resolve corrections by quote time, then by ingestion id for ties.
-            c.execute("SELECT cnbd_date, cnbd_yield_mat FROM ("
-                      "SELECT cnbd_date, cnbd_yield_mat, ROW_NUMBER() OVER ("
-                      "PARTITION BY cnbd_date ORDER BY update_time DESC, id DESC) AS rn "
-                      "FROM qb_live_best_quote WHERE bond_uni_code=%s AND update_time <= %s "
-                      "AND cnbd_date >= %s AND cnbd_date <= %s AND cnbd_yield_mat IS NOT NULL"
-                      ") dated WHERE rn=1 ORDER BY cnbd_date", (u, cutoff, start, today))
-            for day, valuation in c.fetchall():
+            # Equality on bond and the cnbd_date range lead, then update_time, so
+            # both the per-day MAX and the join probe can use
+            # (bond_uni_code, cnbd_date, update_time).
+            c.execute("SELECT q.cnbd_date, q.cnbd_yield_mat, q.id FROM qb_live_best_quote q JOIN ("
+                      "SELECT cnbd_date, MAX(update_time) AS latest FROM qb_live_best_quote "
+                      "WHERE bond_uni_code=%s AND cnbd_date >= %s AND cnbd_date <= %s "
+                      "AND update_time <= %s AND cnbd_yield_mat IS NOT NULL GROUP BY cnbd_date"
+                      ") dated ON q.bond_uni_code=%s AND q.cnbd_date=dated.cnbd_date AND q.update_time=dated.latest "
+                      "WHERE q.cnbd_yield_mat IS NOT NULL ORDER BY q.cnbd_date, q.id DESC", (u, start, today, cutoff, u))
+            seen = set()
+            for day, valuation, _id in c.fetchall():
                 if isinstance(day, str):
                     day = dt.date.fromisoformat(day)
+                if day in seen:
+                    continue
+                seen.add(day)
                 hist["cnbd_val"].append({"t": _market_stamp(dt.datetime.combine(day, dt.time())), "y": float(valuation)})
 
             c.execute("SELECT trade_time, broker_id, deal_type, trade_yield FROM qb_live_trade "
@@ -619,6 +667,47 @@ class QBSource:
                     intra_ofr.append({"t": ts, "y": float(oy), "clearing": self._clearing(oc)})
                 if vy is not None:
                     intra_val.append({"t": ts, "y": float(vy)})
-        return {"uni": u, "quotes": quotes, "trades": trades,
-                "intra": {"bid": intra_bid, "ofr": intra_ofr, "val": intra_val},
+        return {"trades": trades, "intra": {"bid": intra_bid, "ofr": intra_ofr, "val": intra_val},
                 "hist": hist, "trades_total_today": trades_total_today}
+
+
+class ReplayQBSource(QBSource):
+    """XUNJIA_QB_REPLAY=<倍速>:把今天已录下的真实报价按原时间顺序加速重放(午休/收盘后压测用)。
+
+    走与实时完全相同的下游链路；不恢复、不写入实时消费水位，也不统计入库滞后。
+    """
+    live = False
+
+    def __init__(self, connection_options=None, *, speed):
+        super().__init__(connection_options)
+        self.speed = speed
+
+    def _fetch(self, limit=5000) -> list[dict]:
+        if not hasattr(self, "_rp"):
+            today = _market_now().replace(hour=0, minute=0, second=0, microsecond=0)
+            self._rp = self._read_quotes("WHERE update_time >= %s ORDER BY update_time, id", (today,))
+            # 录制有空档(浏览器没开/午休):把 >5s 的空档压成 1s,回放不空转
+            shift = dt.timedelta(0)
+            for i in range(1, len(self._rp)):
+                gap = self._rp[i]["update_time"] - shift - self._rp[i - 1]["update_time"]
+                if gap > dt.timedelta(seconds=5):
+                    shift += gap - dt.timedelta(seconds=1)
+                self._rp[i]["update_time"] -= shift
+            self._rp_i = 0
+            self._rp_t0 = time.time()
+            self._rp_d0 = self._rp[0]["update_time"] if self._rp else _market_now()
+            self.stats["replay"] = {"speed": self.speed, "total": len(self._rp)}
+        if self._rp_i >= len(self._rp) and self._rp:
+            self._rp_i, self._rp_t0 = 0, time.time()
+            self.book.clear()
+            self.last_best.clear()
+        clock = self._rp_d0 + dt.timedelta(seconds=(time.time() - self._rp_t0) * self.speed)
+        out = []
+        while self._rp_i < len(self._rp) and len(out) < limit and self._rp[self._rp_i]["update_time"] <= clock:
+            r = dict(self._rp[self._rp_i])
+            r["update_time"] = _market_now()        # 重放时刻当作报价时刻,延迟统计才有意义
+            out.append(r)
+            self._rp_i += 1
+        self.stats["replay"]["pos"] = self._rp_i
+        self.stats["replay"]["clock"] = clock.strftime("%H:%M:%S")
+        return out

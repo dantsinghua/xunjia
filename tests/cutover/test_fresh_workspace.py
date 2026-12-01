@@ -104,7 +104,7 @@ def test_replacement_config_clears_binding_and_retains_isolated_business(selecti
     s=selection;seed_command(s);before=counts(s)
     status=s['api'].get('/api/im/mq-config').json()['data']
     response=s['api'].put('/api/im/mq-config',json={'base_url':'https://replacement.invalid',
-        'config_yaml':'','expected_revision':status['revision']})
+        'config_yaml':json.dumps({'key':s['auth'].key,'sm4_key':s['auth'].sm4_key.decode('utf8')}),'expected_revision':status['revision']})
     assert response.status_code==200,response.text
     assert response.json()['data']['reset']
     assert s['repository'].binding_for(OWNER) is None

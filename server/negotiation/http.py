@@ -7,33 +7,41 @@ import base64
 from datetime import datetime,timedelta
 from zoneinfo import ZoneInfo
 from typing import Literal
-import io
 import json
-from contextlib import nullcontext
+import tempfile
+from contextlib import closing,nullcontext
 from fastapi import APIRouter,Body,Query,Request,HTTPException
-from fastapi.responses import Response,StreamingResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import StreamingResponse
 from .prices import InvalidFact,Price,number,comparison
 from .store import encoded, native_sent_at
-from .application_store import status_label as label
+from ..channel_readiness import ChannelUnavailable
+from .application_store import TRANSPORT_RETIRED, status_label as label
+from .runtime import Inbox
 from ..market import parse_filter
 from ..quote_runtime import public_static
 def router(service,market,tools,transport,*,collector_selection=None):
     r=APIRouter(prefix='/api');store=service.store;commands=service.commands_core
     def owner(req):return req.state.user.user_id
     def submission(req, operation):
-        from ..channel_readiness import ChannelUnavailable
-        lock=collector_selection._lock if collector_selection else nullcontext()
-        with lock:
+        # The shared collector lock covers only reading the selected context.
+        # Valuation, gateway and database work run outside it; the service
+        # re-checks this binding fence inside its commit transaction.
+        fence=None
+        with collector_selection._lock if collector_selection else nullcontext():
             if collector_selection:
-                context=store.preferences(owner(req)).get('context_id')
+                binding=store.binding_for(owner(req))
+                if binding is None:raise PermissionError('尚未绑定本人采集账号，请先在账号设置中完成绑定')
+                context=binding.get('context_id')
                 if context and req.headers.get('X-Xunjia-Context')!=context:
                     raise ChannelUnavailable('ACCOUNT_CONTEXT_CHANGED','当前账号或配置已变化，请重新读取并填写本次发送；未提交')
-            try:return {'ok':True,'data':operation()}
-            except (ValueError,PermissionError) as exc:
-                if hasattr(exc,'submitted'):raise
-                # These are pre-commit domain rejections; server/network faults
-                # remain uncertain and must be queried with the same request id.
-                raise ChannelUnavailable('SUBMISSION_REJECTED',str(exc)) from None
+                if binding:fence={key:binding.get(key) for key in ('account_uid','workbench_id','version','context_id')}
+        try:return {'ok':True,'data':operation(fence)}
+        except (ValueError,PermissionError) as exc:
+            if hasattr(exc,'submitted'):raise
+            # These are pre-commit domain rejections; server/network faults
+            # remain uncertain and must be queried with the same request id.
+            raise ChannelUnavailable('SUBMISSION_REJECTED',str(exc)) from None
 
     def require_online(req):
         guard=getattr(collector_selection,"require_online",None)
@@ -50,6 +58,7 @@ def router(service,market,tools,transport,*,collector_selection=None):
         return row[0]['thread_id']
     def adapter(b,route=None):
         route=route or b['transport'];adapters=getattr(transport,'adapters',{})
+        if route!='oss':raise InvalidFact(TRANSPORT_RETIRED)
         a=adapters.get((b['owner_user_id'],b['account_uid'],route))
         if a is None:raise InvalidFact('传输适配器尚未配置')
         return a
@@ -84,10 +93,10 @@ def router(service,market,tools,transport,*,collector_selection=None):
             revision=after
             while not await request.is_disconnected():
                 if not authorized():return
-                data=await asyncio.to_thread(store.snapshot,who)
+                current=await asyncio.to_thread(store.projection_version,who)
                 if not authorized():return
-                if data['revision']>revision:
-                    revision=data['revision'];yield 'id: '+str(revision)+'\nevent: changed\ndata: '+encoded({'revision':revision})+'\n\n'
+                if current>revision:
+                    revision=current;yield 'id: '+str(revision)+'\nevent: changed\ndata: '+encoded({'revision':revision})+'\n\n'
                 else:yield ': keepalive\n\n'
                 await asyncio.sleep(1)
         return StreamingResponse(events(),media_type='text/event-stream',headers={'X-Accel-Buffering':'no'})
@@ -95,6 +104,26 @@ def router(service,market,tools,transport,*,collector_selection=None):
     def correct_association(request:Request,message_id:str,body:dict=Body(default_factory=dict)):
         return {'ok':True,'data':store.correct_association(owner(request),body.get('thread_id'),message_id,
             body.get('member_ids'),body.get('expected_revision'),body.get('reason'))}
+    @r.get('/negotiation/quarantine')
+    def quarantine(request:Request,state:Literal['QUARANTINED','WAITING_TARGET','REPLAYED','DISCARDED']|None=None,
+                   limit:int=Query(100,ge=1,le=500),after:str|None=Query(None,max_length=64)):
+        who=owner(request)
+        binding=store.binding_for(who)
+        items=store.quarantined(who,state=state,limit=limit+1,after=after)
+        return {'ok':True,'data':[store.public_quarantine(who,binding,item) for item in items[:limit]],
+                'next':items[limit-1]['quarantine_id'] if len(items)>limit else None}
+    @r.post('/negotiation/quarantine/{quarantine_id}/replay')
+    def replay_quarantine(request:Request,quarantine_id:str):
+        return {'ok':True,'data':Inbox(service,transport).replay(owner(request),quarantine_id)}
+    @r.post('/negotiation/quarantine/{quarantine_id}/discard')
+    def discard_quarantine(request:Request,quarantine_id:str):
+        if not store.resolve_quarantine(owner(request),quarantine_id,'DISCARDED'):raise InvalidFact('QUARANTINE_NOT_REPLAYABLE')
+        return {'ok':True,'data':{'quarantine_id':quarantine_id,'state':'DISCARDED'}}
+    @r.post('/negotiation/threads/{thread_id}/analysis/skip')
+    def skip_analysis(request:Request,thread_id:str,body:dict=Body(default_factory=dict)):
+        # Only the owner's own current thread; the store re-checks the dead-letter range.
+        return {'ok':True,'data':store.skip_failed_analysis(owner(request),thread_id,analysis_id=body.get('analysis_id'),
+            through_revision=body.get('through_revision'),reason=body.get('reason'))}
     def set_sending(request, allowed, **scope):
         store.set_sending(owner(request), allowed, **scope)
         return {'ok': True, 'data': {**scope, 'analysis_enabled': True}}
@@ -146,11 +175,11 @@ def router(service,market,tools,transport,*,collector_selection=None):
     def send_direct(request:Request,body:dict=Body(default_factory=dict)):
         if set(body)-{'request_id','items'}:
             raise InvalidFact('直接发送只接受本次询价参数及请求编号')
-        return submission(request,lambda:service.send_direct(owner(request),body.get('request_id'),body.get('items')))
+        return submission(request,lambda fence:service.send_direct(owner(request),body.get('request_id'),body.get('items'),binding_fence=fence))
     @r.post('/im/rfq/send')
     def confirm(request:Request,body:dict=Body(default_factory=dict)):
         if 'items' in body:raise InvalidFact('须先预览并确认，不能直接发送原始明细')
-        return submission(request,lambda:service.confirm(owner(request),body.get('batch_id'),body.get('expected_version'),body.get('request_id')))
+        return submission(request,lambda fence:service.confirm(owner(request),body.get('batch_id'),body.get('expected_version'),body.get('request_id'),binding_fence=fence))
     @r.get('/im/rfq/status')
     def rfq_status(request:Request):
         who=owner(request)
@@ -233,7 +262,7 @@ def router(service,market,tools,transport,*,collector_selection=None):
                 'time':m['occurred_at'],'received_at':m['received_at'],'revision':m['ingest_revision'],
                 'projection_revision':data['revision'],'analysis_state':m['analysis_state'],
                 'received':True,'landed':True,'contexts':contexts,'bond':contexts[0]['code'] if len(contexts)==1 else '',
-                'bond_state':'解析中' if m['analysis_state']=='QUEUED' else '待核验' if m['analysis_state']=='NEEDS_REVIEW' else '已分析','tag':m['analysis_state'],'kind':m['kind'],'target_id':m['target_id']})
+                'bond_state':'解析中' if m['analysis_state']=='QUEUED' else '待核验' if m['analysis_state']=='NEEDS_REVIEW' else '解析失败待人工' if m['analysis_state']=='FAILED_REVIEW' else '已分析','tag':m['analysis_state'],'kind':m['kind'],'target_id':m['target_id']})
         messages.sort(key=lambda m:(m['time'],m['revision']))
         return {'ok':True,'data':{'revision':data['revision'],'cp':{'cp_id':cp,'name':cp},'messages':messages,
           'hasMore':len(positions)>limit,'nextCursor':base64.urlsafe_b64encode(str(min(selected)).encode()).decode().rstrip('=') if len(positions)>limit else None}}
@@ -247,10 +276,10 @@ def router(service,market,tools,transport,*,collector_selection=None):
             'analysis_pending':s['analysis_pending'],'trader':request.state.user.display_name} for s in rows]}
     @r.post('/monitor/send')
     def send(request:Request,body:dict=Body(default_factory=dict)):
-        return submission(request,lambda:service.manual_send(owner(request),body.get('cp'),body.get('text'),body.get('request_id')))
+        return submission(request,lambda fence:service.manual_send(owner(request),body.get('cp'),body.get('text'),body.get('request_id'),binding_fence=fence))
     @r.post('/im/send')
     def im_send(request:Request,body:dict=Body(default_factory=dict)):
-        return submission(request,lambda:service.manual_send(owner(request),body.get('uin'),body.get('text'),body.get('request_id')))
+        return submission(request,lambda fence:service.manual_send(owner(request),body.get('uin'),body.get('text'),body.get('request_id'),binding_fence=fence))
     @r.post('/session/{session_id}/takeover')
     def takeover(request:Request,session_id:str):
         return set_sending(request, False, member_id=session_id)
@@ -316,7 +345,7 @@ def router(service,market,tools,transport,*,collector_selection=None):
             return {'links':[],'hints':{'selection':'请先配置文件中转，再选择采集端工作台与台内企点号'}}
         b=bound(request);links=[]
         checks=store.preferences(owner(request)).get('collector_directory_checks',{}) if collector_selection and collector_selection.configured else {}
-        for route in ('oss','mail'):
+        for route in ('oss',):
             try:adapter(b,route);configured=True
             except InvalidFact:configured=False
             check=checks.get(route,{})
@@ -337,7 +366,8 @@ def router(service,market,tools,transport,*,collector_selection=None):
               'state':('缓存目录已校验' if stale else '目录已校验') if tested else '未检查' if configured else '未配置',
               'account':{'id':b['account_uid'],'self_uid':b['account_uid'],'label':b['account_uid'],'state':'已绑定'},
               'form':{route:{'workbench_id':b['workbench_id'],'account_uid':b['account_uid']}},'contacts':[],'secret_set':configured})
-        return {'active_id':b['account_uid']+':'+b['transport'],'links':links,'binding_version':b['version']}
+        retired={'code':'TRANSPORT_RETIRED','hint':TRANSPORT_RETIRED.partition(':')[2]} if b['transport']!='oss' else {}
+        return {'active_id':b['account_uid']+':'+b['transport'],'links':links,'binding_version':b['version'],**retired}
     @r.get('/im/links')
     def links(request:Request):return {'ok':True,'data':links_view(request)}
     @r.get('/im/contacts')
@@ -384,7 +414,7 @@ def router(service,market,tools,transport,*,collector_selection=None):
         return market.page(owner(request),filter_spec=spec,before=before,before_uni=beforeUni,limit=limit)
     @r.post('/bonds/resolve')
     def resolve(request:Request,body:dict=Body(default_factory=dict)):
-        return market.resolve_page(owner(request),body.get('selection',body))
+        return streamed_json(market.resolve_page(owner(request),body.get('selection',body)),'data')
     @r.get('/brokers')
     def brokers():return {'ok':True,'data':market.brokers_provider() if market.brokers_provider else []}
     @r.get('/bond-static/all')
@@ -439,10 +469,28 @@ def router(service,market,tools,transport,*,collector_selection=None):
         who=owner(request);has_binding=store.binding_for(who) is not None
         prefs=store.preferences(who) if has_binding else {}
         return {'ok':True,'data':{**strategy_view(prefs),'bound':has_binding}}
+    def strategy_value(body):
+        """Persist only the known template fields; unknown request keys are not stored."""
+        template=body.get('template_id')
+        if not isinstance(template,str) or not 1<=len(template.strip())<=64:raise InvalidFact('策略必须有1到64字的名称')
+        value={'template_id':template}
+        if number(str(body.get('step_bp','')),'步幅')<=0:raise InvalidFact('策略步幅必须为正数')
+        value['step_bp']=body['step_bp']
+        for key in ('start_offset_bp','boundary_bp'):
+            if body.get(key) is not None:number(str(body[key]),key);value[key]=body[key]
+        if 'strict_match' in body:
+            if type(body['strict_match']) is not bool:raise InvalidFact('strict_match须为布尔值')
+            value['strict_match']=body['strict_match']
+        system=body.get('system',{})
+        if not isinstance(system,dict) or set(system)-{'s1_round_lot_wan','s2_crossday_bp'}:raise InvalidFact('策略系统参数无效')
+        for item in system.values():
+            if item is not None:number(str(item),'策略系统参数')
+        if system:value['system']=system
+        if len(encoded(value))>4096:raise InvalidFact('策略内容过大')
+        return value
     @r.post('/strategy')
     def set_strategy(request:Request,body:dict=Body(default_factory=dict)):
-        if not body.get('template_id') or number(str(body.get('step_bp','')))<0:raise InvalidFact('策略必须有名称及正步幅')
-        prefs=store.save_preferences(owner(request),{'strategy':body})
+        prefs=store.save_preferences(owner(request),{'strategy':strategy_value(body)})
         return {'ok':True,'data':strategy_view(prefs)}
     @r.post('/rfq/stop')
     def rfq_stop(request:Request,body:dict=Body(default_factory=dict)):
@@ -463,14 +511,37 @@ def router(service,market,tools,transport,*,collector_selection=None):
                     cell=WriteOnlyCell(sheet,value=value[:32767]);cell.data_type='s';value=cell
                 cells.append(value)
             sheet.append(cells)
-        stream=io.BytesIO();wb.save(stream)
-        return Response(stream.getvalue(),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':'attachment; filename="xunjia.xlsx"'})
+        stream=tempfile.SpooledTemporaryFile(max_size=8<<20)
+        try:
+            wb.save(stream);size=stream.tell();stream.seek(0)
+        except BaseException:
+            stream.close();raise
+        def chunks():
+            with stream:
+                while block:=stream.read(1<<16):yield block
+        return StreamingResponse(chunks(),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                                 headers={'Content-Disposition':'attachment; filename="xunjia.xlsx"','Content-Length':str(size)})
+    def streamed_json(payload,field,batch=500):
+        """Same bytes as the default JSON response, encoding the large list in batches."""
+        def dumps(value):
+            return json.dumps(jsonable_encoder(value),ensure_ascii=False,allow_nan=False,separators=(',',':'))
+        def body():
+            for index,(key,value) in enumerate(payload.items()):
+                head=('{' if index==0 else ',')+dumps(key)+':'
+                if key!=field:
+                    yield (head+dumps(value)).encode();continue
+                yield (head+'[').encode()
+                for start in range(0,len(value),batch):
+                    yield ((',' if start else '')+','.join(dumps(item) for item in value[start:start+batch])).encode()
+                yield b']'
+            yield b'}'
+        return StreamingResponse(body(),media_type='application/json')
     @r.get('/bonds/export')
     def export_bonds(request:Request,filter:str=''):
         spec=parse_filter(filter);rows=market.rows(owner(request),spec)
         if spec['channel']=='qt':
             from ..qt_quotes import COLUMNS
-            rows=[{**row,**{'qt_'+key:value for key,value in row['qt_fields'].items()}} for row in rows]
+            rows=({**row,**{'qt_'+key:value for key,value in row['qt_fields'].items()}} for row in rows)
             columns=[('code','代码'),('name','债券'),('ibv','bid vol（万）'),('ib','bid底价'),('io','ofr底价'),('iov','ofr vol（万）')]
             columns += [('qt_'+column['key'],column['label']+' ['+column['tag']+']') for column in COLUMNS]
             columns += [('qt_status','QT记录状态')]
@@ -508,10 +579,10 @@ def router(service,market,tools,transport,*,collector_selection=None):
         params=[owner(request),selected['account_uid'],selected['workbench_id'],lo,hi]
         if peer:query+=' AND t.peer_uid=?';params.append(peer)
         from itertools import islice
-        rows=stream_rows(store.db,query+' ORDER BY m.occurred_at,m.message_id'+('' if cuts else ' LIMIT 100001'),tuple(params))
-        visible=(row for row in rows if row['thread_id'] not in cuts or
-            row['ingest_revision']>cuts[row['thread_id']] and not row['historical'])
-        response=spreadsheet(islice(visible,100001),[('occurred_at','时间'),('direction','方向'),('text','原文')])
+        with closing(stream_rows(store.db,query+' ORDER BY m.occurred_at,m.message_id'+('' if cuts else ' LIMIT 100001'),tuple(params))) as rows:
+            visible=(row for row in rows if row['thread_id'] not in cuts or
+                row['ingest_revision']>cuts[row['thread_id']] and not row['historical'])
+            response=spreadsheet(islice(visible,100001),[('occurred_at','时间'),('direction','方向'),('text','原文')])
         current=bound(request)
         if any(current.get(k) != selected.get(k) for k in ('account_uid','workbench_id','context_id','version')):
             raise HTTPException(409,'生成导出文件期间绑定账号已变化，请重新导出')

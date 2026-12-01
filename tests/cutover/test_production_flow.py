@@ -13,6 +13,7 @@ from server.auth import AuthConfig
 from server.negotiation.settings import Aggregation
 from server.negotiation.prices import Price
 from server.negotiation.reply_render import render_reply_plan
+from tests.negotiation_support import store_group
 NOW=datetime(2026,10,17,10,tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
 OWNER='cutover-test-owner'
 class User:
@@ -156,8 +157,8 @@ def test_bond_pause_does_not_pause_other_bond_in_same_thread(desk):
     a=next(g for g in groups if g['bond_code']=='SYN-A');b=next(g for g in groups if g['bond_code']=='SYN-B')
     response=c.post('/negotiation/wrong',json={})
     assert c.post('/api/negotiation/groups/'+a['group_id']+'/sending',json={'allowed':False}).status_code==200
-    assert app.state.repository.group(OWNER,a['group_id'])['send_allowed']==0
-    assert app.state.repository.group(OWNER,b['group_id'])['send_allowed']==1
+    assert store_group(app.state.repository, OWNER,a['group_id'])['send_allowed']==0
+    assert store_group(app.state.repository, OWNER,b['group_id'])['send_allowed']==1
     raw(app,b['peers'][0]['thread_id'],'SYN-B 3.10出500万')
     app.state.negotiation_engine.run_once();app.state.dispatcher.run_once()
     assert len(transport.sent)==2
@@ -179,8 +180,11 @@ def test_parallel_confirm_is_one_batch_with_no_duplicate_groups_or_commands(desk
     assert len({v['group_ids'][0] for v in values})==1
     assert len(app.state.inquiry.commands(OWNER))==1
 def test_no_measured_profile_disables_auto_analysis_without_fake_window(tmp_path):
-    app=create_app(submission_guard=lambda _owner: None, database_url='sqlite:///'+str(tmp_path/'p.db'),enable_background=False,chatflows=FakeFlows())
+    from server.auth import AuthUser
+    app=create_app(submission_guard=lambda _owner: None, database_url='sqlite:///'+str(tmp_path/'p.db'),enable_background=False,chatflows=FakeFlows(),
+                   auth_config=AuthConfig(sso_secret='synthetic-flow',session_secret='synthetic-flow-session-key-over-32-bytes'))
     with TestClient(app) as c:
-        data=c.get('/api/health').json()['data']
+        # Readiness blockers are details for signed-in callers.
+        data=c.get('/api/health',headers={'Authorization':'Bearer '+app.state.auth.issue_token(AuthUser('ops','ops'))}).json()['data']
         assert data['engine']=='v22' and not data['analysis_ready']
         assert 'AGGREGATION_MEASUREMENT_REQUIRED' in data['analysis_blockers']

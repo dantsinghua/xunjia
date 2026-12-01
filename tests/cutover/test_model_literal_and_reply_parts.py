@@ -70,7 +70,7 @@ def test_invalid_literal_shape_is_rejected_without_dropping_its_valid_sibling(li
 
 
 @pytest.mark.parametrize('operation,side,case_id,expected', [
-    ('减', 'bid', 'bp-minus', '2.53'), ('加', 'ofr', 'bp-plus', '3.04')])
+    ('减', 'bid', 'bp-minus', '2.5318'), ('加', 'ofr', 'bp-plus', '3.0372')])
 def test_generated_code_literal_bp_flows_through_the_real_engine_valuation(desk, operation, side, case_id, expected):
     app, _, flows, native, _ = desk
     peer = setup_groups(desk, stopped=False)['SYN-A']['peers'][0]

@@ -5,7 +5,11 @@ import argparse,sys
 
 def service_unit_text(prefix, description='Xunjia Agent'):
     return (f'[Unit]\nDescription={description}\nAfter=network-online.target\nWants=network-online.target\n'
-            f'[Service]\nType=simple\nUser=root\nGroup=root\nWorkingDirectory={prefix}/app\n'
+            f'[Service]\nType=simple\nUser=xunjia\nGroup=xunjia\nWorkingDirectory={prefix}/app\n'
+            f'ExecStartPre=+/usr/bin/python3 -I -B {prefix}/app/deploy/business_access.py {prefix}\n'
+            'Environment=XUNJIA_BUSINESS_SERVICE=1\n'
+            f'ProtectSystem=strict\nReadWritePaths={prefix}/state {prefix}/config\n'
+            f'InaccessiblePaths=-{prefix}/state/upgrade -{prefix}/state/quarantine -{prefix}/state/nginx-mount -{prefix}/control\n'
             f'ExecStart={prefix}/app/deploy/start.sh\nRestart=on-failure\nRestartSec=3\n'
             'UMask=0077\nNoNewPrivileges=true\nPrivateTmp=true\n[Install]\nWantedBy=multi-user.target\n')
 

@@ -3,6 +3,7 @@ import pytest
 
 from test_production_flow import OWNER, confirm, desk, draft, item, raw
 from test_acceptance_contract import current, setup_groups
+from tests.negotiation_support import store_group
 
 
 @pytest.mark.parametrize("intake", ["before_global_stop", "during_global_stop"])
@@ -29,7 +30,7 @@ def test_new_batch_confirmation_does_not_resume_old_bond_or_its_old_input(desk, 
     preview = draft(client, [item("SYN-B", ["peer-b"])], key="new-batch-b")
     authorized = confirm(client, preview, key="confirm-b-only")
     assert len(authorized["group_ids"]) == 1
-    assert app.state.repository.group(OWNER, authorized["group_ids"][0])["bond_code"] == "SYN-B"
+    assert store_group(app.state.repository, OWNER, authorized["group_ids"][0])["bond_code"] == "SYN-B"
     app.state.negotiation_engine.run_once()
     app.state.dispatcher.run_once()
 

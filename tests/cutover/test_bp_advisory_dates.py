@@ -5,7 +5,7 @@ is substituted. All authorization is isolated SQLite with no transport/worker.
 """
 from datetime import datetime,date,timedelta
 from pathlib import Path
-from decimal import Decimal,ROUND_HALF_UP
+from decimal import Decimal,ROUND_HALF_UP, ROUND_CEILING
 import json
 from types import SimpleNamespace
 
@@ -17,6 +17,7 @@ from server import qb_source,market_cache
 from server.app import create_app
 from server.auth import AuthConfig,AuthUser
 from server.quote_runtime import QBMarket
+from tests.negotiation_support import store_group
 
 OWNER='bp-advisory-isolated-owner'
 
@@ -62,7 +63,7 @@ def boot(tmp_path,monkeypatch,request):
     for name in ['XUNJIA_REFERENCE_CONFIG','XUNJIA_TRANSPORT_CONFIG','XUNJIA_MQ_CONNECTION_CONFIG','XUNJIA_STATE_DIR']:
         monkeypatch.delenv(name,raising=False)
     monkeypatch.setattr(market_cache,'_conn',None)
-    monkeypatch.setattr(qb_source,'REPLAY',0);monkeypatch.setattr(qb_source,'DIRTY',set());monkeypatch.setattr(qb_source,'INTENT',{})
+    monkeypatch.setattr(qb_source,'REPLAY',0)
     for k,v in {'XUNJIA_QUOTE_SOURCE':'qb','XUNJIA_QUOTE_CACHE':str(tmp_path/'quote.db'),
         'QB_MYSQL_HOST':'isolated-old-db.invalid','QB_MYSQL_PORT':'3306','QB_MYSQL_USER':'synthetic-reader',
         'QB_MYSQL_PASSWORD':'synthetic-only','QB_MYSQL_DB':'synthetic-bondtrade','XUNJIA_QUOTE_AUTOSTART':'0'}.items():monkeypatch.setenv(k,v)
@@ -99,12 +100,13 @@ def boot(tmp_path,monkeypatch,request):
 
 
 def policies(s):
+    from decimal import ROUND_CEILING
     result=[]
     for row,(uni,code,name) in zip(s['database'].rows,s['database'].meta):
         value=Decimal(str(row['cnbd_yield_mat'])) if row['cnbd_yield_mat'] is not None else Decimal('2.9872')
         result.append({'code':code,'name':name,'peer_ids':['synthetic-peer'],'our_side':'BUY',
             'volume_wan':'1000','opening_yield_pct':str((value+Decimal('.15')).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)),
-            'limit_yield_pct':str((value+Decimal('.05')).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)),
+            'limit_yield_pct':str((value+Decimal('.05')).quantize(Decimal('.01'),rounding=ROUND_CEILING)),
             'step_bp':'2','pricing_basis':'bp'})
     return result
 
@@ -124,7 +126,7 @@ def test_old_quote_rows_null_dates_and_no_calendar_environment_reach_three_bond_
     assert all(row['cnbd_date'] is None for row in s['database'].rows)
     value=preview(s)
     assert len(value['items'])==3
-    assert [item['limit_yield_pct'] for item in value['items']]==['3.04','1.70','3.17']
+    assert [item['limit_yield_pct'] for item in value['items']]==['3.04','1.71','3.18']  # BUY minimum rounds up
     answer=confirm(s,value);assert answer.status_code==200,answer.text
     assert len(answer.json()['data']['group_ids'])==3
     assert len(answer.json()['data']['commands'])==1
@@ -202,7 +204,7 @@ def test_recorded_real_three_bond_null_dates_use_actual_environment_entry_withou
         assert snapshot['valuation_date'] is None
         assert Decimal(snapshot['yield_pct'])==source['cnbd_yield_mat']
         assert item['valuation_warnings']
-        assert Decimal(item['limit_yield_pct'])==(source['cnbd_yield_mat']+Decimal('.05')).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)
+        assert Decimal(item['limit_yield_pct'])==(source['cnbd_yield_mat']+Decimal('.05')).quantize(Decimal('.01'),rounding=ROUND_CEILING)
     assert s['app'].state.inquiry.commands(OWNER)==[]
 
 
@@ -239,7 +241,7 @@ def test_date_and_snapshot_only_refresh_are_noop_even_with_existing_authorized_c
     from dataclasses import replace
     s=boot;answer=confirm(s,preview(s));assert answer.status_code==200
     store=s['app'].state.repository;group_id=answer.json()['data']['group_ids'][0]
-    original=store.group(OWNER,group_id);code=original['bond_code']
+    original=store_group(store, OWNER,group_id);code=original['bond_code']
     val=s['reader'].valuation(code)
     before=store.snapshot(OWNER);commands=s['app'].state.inquiry.commands(OWNER)
     changed=replace(val,trading_date='2099-12-31',snapshot_id='metadata-only-new-publication')

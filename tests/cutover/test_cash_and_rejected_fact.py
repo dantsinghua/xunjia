@@ -4,6 +4,7 @@ from test_production_flow import OWNER,desk,raw
 from test_acceptance_contract import setup_groups,observation,parser,current
 from server.bond_tools import BondTools
 from server.reference_data import ReferenceSnapshot
+from tests.negotiation_support import store_group
 class Terms:
     def snapshot(self):
         return ReferenceSnapshot('synthetic-terms-snapshot','2026-10-17',
@@ -50,12 +51,12 @@ def test_rejected_new_price_marks_previous_quote_uncertain_in_group_cover(desk):
     flows.analyze=parser(lambda snapshot,msg:[observation(peer,msg,price='3.15',finality='FINAL',segment=msg['text'])])
     raw(app,peer['thread_id'],'SYN-A 3.15出500万，已让至最终价')
     app.state.negotiation_engine.run_once()
-    assert app.state.repository.group(OWNER,group['group_id'])['summary']['final_confirmed_volume_wan']=='500'
+    assert store_group(app.state.repository, OWNER,group['group_id'])['summary']['final_confirmed_volume_wan']=='500'
     flows.analyze=parser(lambda snapshot,msg:[observation(peer,msg,price='9.99',finality='FINAL',segment=msg['text'])])
     message=raw(app,peer['thread_id'],'SYN-A 3.11出500万，价格变了',seq=2)
     app.state.negotiation_engine.run_once()
     assert current(app,peer).price.value=='3.15','Rejected parse must not overwrite the old durable fact'
-    assert app.state.repository.group(OWNER,group['group_id'])['summary']['final_confirmed_volume_wan']=='0'
+    assert store_group(app.state.repository, OWNER,group['group_id'])['summary']['final_confirmed_volume_wan']=='0'
     raw_view=client.get('/api/negotiation/messages/'+peer['thread_id']).json()['data']['messages']
     assert next(row for row in raw_view if row['message_id']==message)['analysis_state']=='NEEDS_REVIEW'
 def test_updated_context_can_confirm_final_after_an_earlier_indicative_quote(desk):
@@ -72,4 +73,4 @@ def test_updated_context_can_confirm_final_after_an_earlier_indicative_quote(des
     app.state.negotiation_engine.run_once()
     quote=current(app,peer)
     assert quote.finality=='FINAL' and quote.assertion=='QUOTE'
-    assert app.state.repository.group(OWNER,group['group_id'])['summary']['final_confirmed_volume_wan']=='500'
+    assert store_group(app.state.repository, OWNER,group['group_id'])['summary']['final_confirmed_volume_wan']=='500'

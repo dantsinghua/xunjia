@@ -34,7 +34,7 @@ def test_real_qa_request_uses_this_application_authentication(ui):
     requests = [request for request in ui[3] if request.url.endswith("/api/qa")]
     assert len(requests) == 1
     assert requests[0].headers.get("authorization") == "Bearer synthetic-qa-token"
-    assert requests[0].headers.get("x-auth-token") == "synthetic-qa-token"
+    assert requests[0].headers.get("x-auth-token") is None
 
 
 @pytest.mark.parametrize("status", [200, 403, 503])
@@ -43,7 +43,9 @@ def test_stop_rejection_does_not_display_a_successful_stop(ui, status):
     state["bot_error"] = status
     page.goto(url + "/#/monitor")
     expect(page.locator(".bot-status")).to_have_text("正常")
+    expect(page.get_by_role("switch", name="机器人自动发送总开关")).to_have_attribute("aria-checked", "true")
     page.locator(".bot-sw").click()
+    page.get_by_role("button", name="确认停止").click()
     expect(page.get_by_text("独立验收-拒绝停止", exact=True)).to_be_visible()
     expect(page.locator(".bot-status")).to_have_text("正常")
     expect(page.locator(".bot-sw")).to_have_class(re.compile(r"\bon\b"))

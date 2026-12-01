@@ -19,8 +19,8 @@ def snapshot():
 
 def test_old_nine_removed_inside_exact_database_and_twenty_created_with_qa_metadata():
     plan = fresh.plan_fresh(snapshot())
-    assert len(plan["steps"]) == 30
-    assert [x["kind"] for x in plan["steps"]] == ["drop_table"] * 9 + ["create_table"] * 20 + ['initialize_qa_history']
+    assert len(plan["steps"]) == 31
+    assert [x["kind"] for x in plan["steps"]] == ["drop_table"] * 9 + ["create_table"] * 21 + ['initialize_qa_history']
     assert all("`xunjia_business`." in step["sql"] for step in plan["steps"])
     assert all(not re.match(r"(?:DROP DATABASE|INSERT|UPDATE|TRUNCATE|DELETE)\b", step["sql"], re.I) for step in plan["steps"][:-1])
     assert plan['steps'][-1]['sql']=="INSERT IGNORE INTO `xunjia_business`.`xj2_qa_meta` (`key`,`value`) VALUES ('created_at',UNIX_TIMESTAMP())"
@@ -34,7 +34,7 @@ def test_views_removed_before_tables_and_new_database_created_when_missing():
     before.update(database_exists=False, objects=[])
     plan = fresh.plan_fresh(before)
     assert plan["steps"][0]["kind"] == "create_database"
-    assert len(plan["steps"]) == 22
+    assert len(plan["steps"]) == 23
 
 
 @pytest.mark.parametrize("key,value", [
@@ -244,6 +244,7 @@ class MetadataConnection:
 
 
 VALUES = {"XUNJIA_DATABASE_URL": "oceanbase://site:p%40ss@db:3306/xunjia_business"}
+CONFIRM = "xunjia_business@db"
 
 
 def test_check_mode_only_reads_and_retains_old_objects(tmp_path):
@@ -259,9 +260,9 @@ def test_complete_fresh_flow_uses_real_schema_health_and_clears_old_tables(tmp_p
     stopped = []
     monkeypatch.setattr(fresh, "require_service_stopped", lambda service: stopped.append(service))
     db = MetadataConnection()
-    result = fresh.run_fresh(VALUES, tmp_path / "apply", apply=True, connect=lambda **kw: db)
+    result = fresh.run_fresh(VALUES, tmp_path / "apply", apply=True, connect=lambda **kw: db, confirm_drop=CONFIRM)
     assert result == {"status": "FRESH_SCHEMA_VERIFIED", "database": "xunjia_business",
-                      "ddl_executed": 30, "tables": 20, "history_preserved": False}
+                      "ddl_executed": 31, "tables": 21, "history_preserved": False}
     assert db.tables == set(fresh.TABLES) | {'xj2_qa_session','xj2_qa_turn','xj2_qa_meta','xj2_qa_import'}
     assert len(stopped) == 2
     assert json.loads((tmp_path / "apply/schema-health.json").read_text())["ready"]
@@ -276,7 +277,7 @@ def test_unknown_persists_across_new_evidence_directory_and_cannot_reapply(tmp_p
         connections.append(db)
         return db
     with pytest.raises(fresh.UpgradeError, match="DDL_OUTCOME_UNKNOWN"):
-        fresh.run_fresh(VALUES, tmp_path / "first", apply=True, connect=connect)
+        fresh.run_fresh(VALUES, tmp_path / "first", apply=True, connect=connect, confirm_drop=CONFIRM)
     before = (tmp_path / "first/RESULT.json").read_bytes()
     with pytest.raises(fresh.UpgradeError, match="PREVIOUS_DDL_REQUIRES_READONLY_RECONCILIATION"):
         fresh.run_fresh(VALUES, tmp_path / "second", apply=True, connect=connect)
@@ -326,7 +327,7 @@ def test_qb_mismatch_rejected_before_any_connection(tmp_path, key, value):
 
 def test_qb_schema_uses_current_fixed_four_tables_and_one_view():
     plan = fresh.plan_fresh(snapshot(), quote_enabled=True)
-    assert len(plan["steps"]) == 35
+    assert len(plan["steps"]) == 36
     extras = plan["steps"][-5:]
     assert [x["kind"] for x in extras] == ["create_table"] * 4 + ["create_view"]
     assert {x["object"] for x in extras} == set(fresh.QB_TABLES) | {fresh.QB_VIEW}
@@ -352,16 +353,16 @@ def test_qb_ddl_rejects_additional_statements_or_external_reference(monkeypatch)
 def test_qb_addition_never_changes_core_and_qa_table_contract():
     plain = fresh.plan_fresh({**snapshot(), "objects": []})
     quoted = fresh.plan_fresh({**snapshot(), "objects": []}, quote_enabled=True)
-    assert len(plain['steps'])==21
-    assert plain["steps"] == quoted["steps"][:21]
+    assert len(plain['steps'])==22
+    assert plain["steps"] == quoted["steps"][:22]
 
 
 def test_complete_qb_fresh_schema_is_twenty_four_tables_one_view_but_dictionary_not_ready(tmp_path, monkeypatch):
     monkeypatch.setattr(fresh, "require_service_stopped", lambda service: None)
     db = MetadataConnection()
-    result = fresh.run_fresh(QB_VALUES, tmp_path / "qb-apply", apply=True, connect=lambda **kw: db)
+    result = fresh.run_fresh(QB_VALUES, tmp_path / "qb-apply", apply=True, connect=lambda **kw: db, confirm_drop=CONFIRM)
     assert result["status"] == "FRESH_SCHEMA_VERIFIED"
-    assert result["tables"] == 24 and result["views"] == 1 and result["ddl_executed"] == 35
+    assert result["tables"] == 25 and result["views"] == 1 and result["ddl_executed"] == 36
     assert result["quote_schema_ready"] is True and result["dictionary_ready"] is False
     assert result["quote_status"] == "REAL_DICTIONARY_IMPORT_REQUIRED"
     assert db.tables == set(fresh.TABLES) | set(fresh.QB_TABLES) | {'xj2_qa_session','xj2_qa_turn','xj2_qa_meta','xj2_qa_import'}
@@ -379,5 +380,5 @@ def test_qb_final_structure_and_empty_dictionary_are_verified(tmp_path, monkeypa
     db = MetadataConnection()
     db.missing_quote_column, db.dictionary_count = missing, count
     with pytest.raises(fresh.UpgradeError, match=code):
-        fresh.run_fresh(QB_VALUES, tmp_path / "qb-failed-verify", apply=True, connect=lambda **kw: db)
+        fresh.run_fresh(QB_VALUES, tmp_path / "qb-failed-verify", apply=True, connect=lambda **kw: db, confirm_drop=CONFIRM)
     assert json.loads((tmp_path / "qb-failed-verify/RESULT.json").read_text())["status"] == "UNKNOWN"

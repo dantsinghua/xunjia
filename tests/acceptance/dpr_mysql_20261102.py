@@ -86,7 +86,10 @@ def test_dpr04_mysql_claim_sees_late_other_owner_unknown_after_snapshot(mysql_si
     class Runtime:
         configured = True
         _lock = RLock()
-        keys = SimpleNamespace(institution_id='isolated-institution')
+        from server.institution_runtime import InstitutionRuntime
+        _credential_tags = staticmethod(InstitutionRuntime._credential_tags)
+        config = {'base_url': 'https://workspace-fixture.invalid'}
+        keys = SimpleNamespace(institution_id='isolated-institution', sign_key=b'test-only-wire-key'.ljust(32, b'0'))
         directory = SimpleNamespace(
             account=lambda wb, uid: {'channel': 'qidian', 'account_id': 'slot-' + uid,
                                     'capabilities': ['negotiation-v22-watermark']},
@@ -165,12 +168,12 @@ def test_dpr05_real_mysql_transfer_failure_rolls_back_rows_and_import_markers(my
     source = QAHistory(tmp_path / 'source.db')
     sid = source.create('owner')['id']
     completed(source, 'owner', sid, 'request-one', 'original')
-    original_write = migration.write
-    def fail_turn(db, sql, args=()):
+    original_write = migration.write_many
+    def fail_turn(db, sql, rows):
         if sql.startswith('INSERT INTO `xunjia_business`.`xj2_qa_turn`'):
             raise RuntimeError('synthetic interrupted DML')
-        return original_write(db, sql, args)
-    monkeypatch.setattr(migration, 'write', fail_turn)
+        return original_write(db, sql, rows)
+    monkeypatch.setattr(migration, 'write_many', fail_turn)
     connection.begin()
     try:
         with pytest.raises(RuntimeError, match='interrupted DML'):

@@ -3,9 +3,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 import uuid
 from pathlib import Path
 from .schema import statements
+# Unauthenticated callers (deployment switch verification, probes) receive only
+# these fields; build/release/boot/pid prove which process answered.
+PUBLIC_FIELDS=('service','engine','build_id','release_id','boot_id','pid','alive','ready','reasons',
+               'automation_ready','automation_state','live_chain_verified','dev_login_enabled')
 def _parts(body):
     out=[]; start=0; depth=0
     for i, c in enumerate(body):
@@ -104,8 +110,21 @@ def release_identity():
     except (ValueError,KeyError,OSError):
         identity.update(build_id='invalid-metadata',release_id='invalid-metadata')
     return identity
-def health_report(repository, auth, identity, *, enabled, transport, chat):
-    schema=schema_health(repository)
+class SchemaHealthCache:
+    """Full schema introspection at most once per ttl; an unhealthy result is retried sooner."""
+    def __init__(self, repository, *, ttl=30.0, failure_ttl=2.0, clock=time.monotonic):
+        self.repository,self.ttl,self.failure_ttl,self.clock=repository,ttl,failure_ttl,clock
+        self._lock=threading.Lock();self._value=None;self._until=0.0
+    def __call__(self):
+        with self._lock:
+            if self._value is None or self.clock()>=self._until:
+                self._value=schema_health(self.repository)
+                self._until=self.clock()+(self.ttl if self._value['ready'] else self.failure_ttl)
+            return self._value
+def public_view(data):
+    return {key:data[key] for key in PUBLIC_FIELDS if key in data}
+def health_report(repository, auth, identity, *, enabled, transport, chat, schema=None):
+    schema=schema_health(repository) if schema is None else schema
     ready=bool(schema['ready'] and auth.configured and identity['build_id']!='invalid-metadata')
     reasons=[]
     if not schema['ready']:reasons.append(schema['code'])
@@ -116,4 +135,5 @@ def health_report(repository, auth, identity, *, enabled, transport, chat):
     return {'service':'xunjia',**identity,'ready':ready,'database_ready':schema['ready'],
             'schema':schema,'auth_configured':auth.configured,'reasons':reasons,
             'background_enabled':enabled,'automation_configured':automation,
-            'automation_ready':False,'automation_state':'live_chain_not_verified'}
+            'automation_ready':False,'automation_state':'live_chain_not_verified',
+            'dev_login_enabled':auth.config.dev_login is True}

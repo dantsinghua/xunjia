@@ -1,4 +1,4 @@
-﻿"""Explicit owner projection at the institutional transport boundary only.
+"""Explicit owner projection at the institutional transport boundary only.
 V2.2 business payload semantics, IDs, watermarks and native evidence stay intact.
 The server assigns the current authenticated workspace; collectors use the
 institution identity, not an invented employee mapping.

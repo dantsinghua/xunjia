@@ -9,7 +9,7 @@ from server.negotiation.store import Store
 
 
 def test_cash_audit_and_watermark_share_one_commit_and_replay():
-    s=Store('sqlite:///:memory:',initialize=True)
+    s=Store('sqlite:///:memory:',initialize=True,allow_unbound_threads=True)
     owner='local'
     group=s.create_group(owner,bond_code='LOCAL.IB',our_side='BUY',target_volume='100',trade_day='2026-11-29',
                          policy=LimitPolicy('ABSOLUTE','2.0'))

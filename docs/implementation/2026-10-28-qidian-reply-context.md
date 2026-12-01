@@ -154,6 +154,7 @@ ALTER TABLE xj2_message ADD COLUMN reply_json LONGTEXT NULL;
 ### 6.3 落点与覆盖面
 
 - 投影写在 `compact_context` 内部（约 184-304 行）：建议在函数内部新增嵌套辅助函数（命中索引 + 子对象生成），由 `message(row)`（约 193-196 行）统一调用——先去掉行中的七键 `reply`，再按 §6.1/§6.2 附上投影后的 `reply`。🔴 辅助函数必须是 `compact_context` 的**嵌套函数**，或在 `dify/negotiation_v22/build.py` 的 `projection` 拼接里追加对应 `inspect.getsource(...)`；否则导出的 Dify 业务投影 Code 节点会缺函数（`build.py` 只拼接 `analysis_reference_maps`、`analysis_reference_metadata`、`compact_context`、两个 feedback 校验函数与 `select_system_prompt`）。
+  （2026-11-30 更新：`build.py` 现已自动收集 `select_system_prompt` 在 `prompts.py` 中传递引用的函数与常量，并对同名顶层定义报错；本条为当时设计约束的历史记录。）
 - 必须覆盖模型视图中的**全部**消息行，包括现有代码不经 `message()` 的位置：`history_results[].messages`（经 `result.update(...)` 原样带入）、非生产 B 的 `current_inbound_message`（约 230-235 行直接 `dict(recent[-1])`）与 `unresolved_messages`。验收以「模型视图 JSON 中不存在 `source_text`、`source_direction`、`source_ext_msg_id`、`sender_id` 键」为准。
 - A 阶段别名映射只需在 `analysis_reference_metadata` 的 view 分支 `message(row)` 里加一处：行有 `reply` 对象且含 `message_id` 时做 `refs(row['reply'], 'message_id', 'm')`。结果解码方向（`encode=False`）不涉及 `reply`。
 - 槽位候选 `collect_candidates`、`literal_member_hints`、`window_reference_gaps`（`server/negotiation/slots.py`）仍只读各消息 `text`，不读 `reply`。

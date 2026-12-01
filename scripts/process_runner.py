@@ -226,6 +226,186 @@ def _pytest_contract(path, mode, expected_nodeids):
     return value, errors
 
 
+def _validate_request(command, cwd, pytest_mode, limits):
+    if (not command or not all(isinstance(arg,str) for arg in command)
+            or not cwd.is_dir() or not Path('/proc').is_dir()
+            or not hasattr(os,'pidfd_open') or not hasattr(signal,'pidfd_send_signal')):
+        raise ValueError('Execution prerequisite missing: command, cwd, Linux /proc or pidfd')
+    for name,value in limits:
+        if type(value) not in (int,float) or not math.isfinite(value) or value<=0:
+            raise ValueError('Invalid '+name)
+    if pytest_mode not in (None,'collect','run'):
+        raise ValueError('Unknown pytest mode')
+
+
+def _capture_sources(command, cwd, pytest_mode, expected_nodeids, directory, source_before, durable_inputs):
+    sources={Path(__file__).resolve()}
+    if pytest_mode:
+        sources.add(Path(__file__).parent/'execution/xunjia_pytest_evidence.py')
+    for arg in command[1:]:
+        path=Path(arg) if Path(arg).is_absolute() else cwd/arg
+        try:
+            if path.is_file():sources.add(path.resolve())
+        except OSError:
+            pass  # Inline code/ordinary arguments are not filesystem paths.
+    for nodeid in expected_nodeids or ():
+        path=cwd/nodeid.split('::',1)[0]
+        if path.is_file():sources.add(path.resolve())
+    (directory/'inputs').mkdir()
+    for path in sources:
+        data=path.read_bytes(); digest=hashlib.sha256(data).hexdigest()
+        captured=directory/'inputs'/digest
+        captured.write_bytes(data)
+        source_before[str(path)]=digest
+        durable_inputs[str(captured)]=digest
+
+
+def _child_command(command, env, run_id, pytest_mode, pytest_path):
+    child_env = dict(os.environ if env is None else env)
+    child_env[TOKEN_ENV] = run_id
+    actual_command = list(command)
+    if pytest_mode:
+        plugin_dir = Path(__file__).parent/'execution'
+        child_env['PYTHONPATH'] = str(plugin_dir)+os.pathsep+child_env.get('PYTHONPATH','')
+        child_env['XUNJIA_PYTEST_EVIDENCE'] = str(pytest_path)
+        actual_command += ['-p','xunjia_pytest_evidence']
+        if pytest_mode=='collect' and '--collect-only' not in actual_command:
+            actual_command.append('--collect-only')
+    return actual_command, child_env
+
+
+def _record_exit(result, process):
+    result['process_exit_code']=process.returncode
+    result.update(status='PASS' if process.returncode==0 else 'FAIL',exit_code=process.returncode)
+
+
+def _record_timeout(result, task, error, log_path, diagnostic_timeout, diagnostic_command):
+    result.update(status='TIMEOUT',exit_code=124,timed_out=True)
+    result['timeout_processes']=task.members()
+    try:
+        result['diagnostic']=diagnose(task,log_path,diagnostic_timeout,diagnostic_command)
+        if result['diagnostic'].get('error'):
+            error('diagnostic',RuntimeError(result['diagnostic']['error']))
+    except BaseException as exc:
+        error('diagnostic',exc)
+
+
+def _wait(process, task, result, error, deadline, cancelled, diagnostic):
+    while process.poll() is None:
+        task.members()
+        if process.poll() is not None:
+            _record_exit(result, process)
+            break
+        if cancelled:
+            raise KeyboardInterrupt('Task cancellation signal '+str(cancelled[-1]))
+        if time.monotonic()>=deadline:
+            _record_timeout(result, task, error, *diagnostic)
+            break
+        time.sleep(.02)
+    else:
+        _record_exit(result, process)
+
+
+def _release(task, log, result, error, cancelled, handlers, term_grace, kill_grace):
+    if task is not None:
+        try:
+            result['cleanup']=task.cleanup(term_grace,kill_grace)
+            result['process_exit_code']=task.process.poll()
+        except BaseException as exc:
+            result['cleanup']['complete']=False
+            error('cleanup',exc)
+    if log is not None:
+        log.close()
+    if cancelled:
+        result['cancelled']=True
+        if not result['timed_out']:
+            result.update(status='CANCELLED',exit_code=128+cancelled[-1])
+    for signum,previous in handlers.items():
+        signal.signal(signum,previous)
+
+
+def _record_failure_trace(result, events, emit, error, command, cwd, log_path):
+    if result['status']=='FAIL':
+        error('process_exit',RuntimeError('Command exited with code '+str(result['process_exit_code'])+'; original output retained'))
+    if not events:
+        try:emit('BEGIN',not_spawned=True,command=list(command),cwd=str(cwd))
+        except BaseException as exc:error('begin_record',exc)
+    if not log_path.exists():
+        try:
+            with log_path.open('x') as stream:
+                stream.write(json.dumps(result['errors'],ensure_ascii=False)+'\n')
+        except BaseException as exc:error('failure_log',exc)
+
+
+def _merge_diagnostic_cleanup(result):
+    diagnostic_cleanup=(result.get('diagnostic') or {}).get('cleanup')
+    if diagnostic_cleanup:
+        result['cleanup']['complete']=result['cleanup']['complete'] and diagnostic_cleanup['complete']
+        for key in ('remaining','term_sent','kill_sent','owned_processes'):
+            result['cleanup'][key].extend(diagnostic_cleanup[key])
+
+
+def _check_contract(result, cwd, log_path, expected_markers, expected_artifacts, pytest_mode, pytest_path, expected_nodeids):
+    output=log_path.read_text(errors='replace')
+    if any(marker not in output for marker in expected_markers):
+        raise ValueError('Expected command completion marker is missing')
+    for path in expected_artifacts:
+        path=Path(path) if Path(path).is_absolute() else cwd/path
+        if not path.is_file():raise ValueError('Expected artifact missing: '+str(path))
+    if pytest_mode:
+        result['pytest'],issues=_pytest_contract(pytest_path,pytest_mode,expected_nodeids)
+        if issues:raise ValueError('; '.join(issues))
+
+
+def _check_source_drift(result, error, source_before):
+    result['source_drift']=[]
+    for path,expected in source_before.items():
+        try:
+            if not Path(path).is_file() or _hash(path)!=expected:
+                result['source_drift'].append(path)
+        except BaseException as exc:
+            result['source_drift'].append(path)
+            error('source_inspection',exc)
+    if result['source_drift']:
+        error('source_drift',ValueError('Execution inputs changed while the command was running'))
+
+
+def _evidence_manifest(run_id, command, cwd, directory, log_path, events_path, pytest_path,
+                       expected_artifacts, durable_inputs, source_before):
+    files=dict(durable_inputs)
+    for path in (log_path,events_path,pytest_path):
+        if path.is_file():files[str(path.resolve())]=_hash(path)
+    diagnostic_path=Path(str(log_path)+'.diagnostic.log')
+    if diagnostic_path.is_file():files[str(diagnostic_path.resolve())]=_hash(diagnostic_path)
+    outputs={}
+    for value in expected_artifacts:
+        path=Path(value) if Path(value).is_absolute() else cwd/value
+        if path.is_file():
+            data=path.read_bytes();digest=hashlib.sha256(data).hexdigest()
+            captured=directory/('artifact-'+digest)
+            captured.write_bytes(data);files[str(captured)]=digest
+            outputs[str(path)]=str(captured)
+    return {'run_id':run_id,'files':files,'source_inputs':source_before,
+            'output_artifacts':outputs,'boot_id':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+            'command_sha256':hashlib.sha256(json.dumps(list(command)).encode()).hexdigest()}
+
+
+def _publish_result(result, error, directory, result_path):
+    try:
+        write_result(result_path,result)
+    except BaseException as exc:
+        error('result_record',exc)
+        result['passed']=False
+        if not result['cancelled']:result.update(status='ERROR',exit_code=125)
+        # Preserve a faulty writer's partial result, never publish it as PASS.
+        if result_path.exists():
+            os.replace(result_path,directory/'uncommitted-result.json')
+        result_path=directory/'emergency-result.json'
+        result['evidence']['result']=str(result_path)
+        try:_atomic_json(result_path,result)
+        except BaseException as fallback:error('emergency_record',fallback)
+
+
 def run_command(command, *, cwd, log_path, timeout, env=None, progress_path=None,
                 expected_markers=(), expected_artifacts=(), pytest_mode=None,
                 expected_nodeids=None, term_grace=.5, kill_grace=1.0,
@@ -258,44 +438,10 @@ def run_command(command, *, cwd, log_path, timeout, env=None, progress_path=None
     def on_signal(signum, _frame):
         cancelled.append(signum)
     try:
-        if (not command or not all(isinstance(arg,str) for arg in command)
-                or not cwd.is_dir() or not Path('/proc').is_dir()
-                or not hasattr(os,'pidfd_open') or not hasattr(signal,'pidfd_send_signal')):
-            raise ValueError('Execution prerequisite missing: command, cwd, Linux /proc or pidfd')
-        for name,value in [('timeout',timeout),('term_grace',term_grace),('kill_grace',kill_grace),('diagnostic_timeout',diagnostic_timeout)]:
-            if type(value) not in (int,float) or not math.isfinite(value) or value<=0:
-                raise ValueError('Invalid '+name)
-        if pytest_mode not in (None,'collect','run'):
-            raise ValueError('Unknown pytest mode')
-        sources={Path(__file__).resolve()}
-        if pytest_mode:
-            sources.add(Path(__file__).parent/'execution/xunjia_pytest_evidence.py')
-        for arg in command[1:]:
-            path=Path(arg) if Path(arg).is_absolute() else cwd/arg
-            try:
-                if path.is_file():sources.add(path.resolve())
-            except OSError:
-                pass  # Inline code/ordinary arguments are not filesystem paths.
-        for nodeid in expected_nodeids or ():
-            path=cwd/nodeid.split('::',1)[0]
-            if path.is_file():sources.add(path.resolve())
-        (directory/'inputs').mkdir()
-        for path in sources:
-            data=path.read_bytes(); digest=hashlib.sha256(data).hexdigest()
-            captured=directory/'inputs'/digest
-            captured.write_bytes(data)
-            source_before[str(path)]=digest
-            durable_inputs[str(captured)]=digest
-        child_env = dict(os.environ if env is None else env)
-        child_env[TOKEN_ENV] = run_id
-        actual_command = list(command)
-        if pytest_mode:
-            plugin_dir = Path(__file__).parent/'execution'
-            child_env['PYTHONPATH'] = str(plugin_dir)+os.pathsep+child_env.get('PYTHONPATH','')
-            child_env['XUNJIA_PYTEST_EVIDENCE'] = str(pytest_path)
-            actual_command += ['-p','xunjia_pytest_evidence']
-            if pytest_mode=='collect' and '--collect-only' not in actual_command:
-                actual_command.append('--collect-only')
+        _validate_request(command, cwd, pytest_mode, [('timeout',timeout),('term_grace',term_grace),
+                          ('kill_grace',kill_grace),('diagnostic_timeout',diagnostic_timeout)])
+        _capture_sources(command, cwd, pytest_mode, expected_nodeids, directory, source_before, durable_inputs)
+        actual_command, child_env = _child_command(command, env, run_id, pytest_mode, pytest_path)
         result['executed_command'] = actual_command
         if threading.current_thread() is threading.main_thread():
             for signum in (signal.SIGINT,signal.SIGTERM):
@@ -305,89 +451,25 @@ def run_command(command, *, cwd, log_path, timeout, env=None, progress_path=None
                                    stderr=subprocess.STDOUT,start_new_session=True)
         task = OwnedTask(process,run_id)
         emit('BEGIN',pid=process.pid,command=actual_command,cwd=str(cwd),timeout=timeout)
-        deadline = started+timeout
-        while process.poll() is None:
-            task.members()
-            if process.poll() is not None:
-                result['process_exit_code']=process.returncode
-                result.update(status='PASS' if process.returncode==0 else 'FAIL',exit_code=process.returncode)
-                break
-            if cancelled:
-                raise KeyboardInterrupt('Task cancellation signal '+str(cancelled[-1]))
-            if time.monotonic()>=deadline:
-                result.update(status='TIMEOUT',exit_code=124,timed_out=True)
-                result['timeout_processes']=task.members()
-                try:
-                    result['diagnostic']=diagnose(task,log_path,diagnostic_timeout,diagnostic_command)
-                    if result['diagnostic'].get('error'):
-                        error('diagnostic',RuntimeError(result['diagnostic']['error']))
-                except BaseException as exc:
-                    error('diagnostic',exc)
-                break
-            time.sleep(.02)
-        else:
-            result['process_exit_code']=process.returncode
-            result.update(status='PASS' if process.returncode==0 else 'FAIL',exit_code=process.returncode)
+        _wait(process, task, result, error, started+timeout, cancelled,
+              (log_path, diagnostic_timeout, diagnostic_command))
     except KeyboardInterrupt as exc:
         result.update(status='CANCELLED',exit_code=128+(cancelled[-1] if cancelled else signal.SIGINT),cancelled=True)
         error('cancelled',exc)
     except BaseException as exc:
         error('execution',exc)
     finally:
-        if task is not None:
-            try:
-                result['cleanup']=task.cleanup(term_grace,kill_grace)
-                result['process_exit_code']=task.process.poll()
-            except BaseException as exc:
-                result['cleanup']['complete']=False
-                error('cleanup',exc)
-        if log is not None:
-            log.close()
-        if cancelled:
-            result['cancelled']=True
-            if not result['timed_out']:
-                result.update(status='CANCELLED',exit_code=128+cancelled[-1])
-        for signum,previous in handlers.items():
-            signal.signal(signum,previous)
+        _release(task, log, result, error, cancelled, handlers, term_grace, kill_grace)
         result['elapsed_seconds']=round(time.monotonic()-started,6)
-    if result['status']=='FAIL':
-        error('process_exit',RuntimeError('Command exited with code '+str(result['process_exit_code'])+'; original output retained'))
-    if not events:
-        try:emit('BEGIN',not_spawned=True,command=list(command),cwd=str(cwd))
-        except BaseException as exc:error('begin_record',exc)
-    if not log_path.exists():
-        try:
-            with log_path.open('x') as stream:
-                stream.write(json.dumps(result['errors'],ensure_ascii=False)+'\n')
-        except BaseException as exc:error('failure_log',exc)
-    diagnostic_cleanup=(result.get('diagnostic') or {}).get('cleanup')
-    if diagnostic_cleanup:
-        result['cleanup']['complete']=result['cleanup']['complete'] and diagnostic_cleanup['complete']
-        for key in ('remaining','term_sent','kill_sent','owned_processes'):
-            result['cleanup'][key].extend(diagnostic_cleanup[key])
+    _record_failure_trace(result, events, emit, error, command, cwd, log_path)
+    _merge_diagnostic_cleanup(result)
     if result['status']=='PASS':
         try:
-            output=log_path.read_text(errors='replace')
-            if any(marker not in output for marker in expected_markers):
-                raise ValueError('Expected command completion marker is missing')
-            for path in expected_artifacts:
-                path=Path(path) if Path(path).is_absolute() else cwd/path
-                if not path.is_file():raise ValueError('Expected artifact missing: '+str(path))
-            if pytest_mode:
-                result['pytest'],issues=_pytest_contract(pytest_path,pytest_mode,expected_nodeids)
-                if issues:raise ValueError('; '.join(issues))
+            _check_contract(result, cwd, log_path, expected_markers, expected_artifacts,
+                            pytest_mode, pytest_path, expected_nodeids)
         except BaseException as exc:
             error('contract',exc)
-    result['source_drift']=[]
-    for path,expected in source_before.items():
-        try:
-            if not Path(path).is_file() or _hash(path)!=expected:
-                result['source_drift'].append(path)
-        except BaseException as exc:
-            result['source_drift'].append(path)
-            error('source_inspection',exc)
-    if result['source_drift']:
-        error('source_drift',ValueError('Execution inputs changed while the command was running'))
+    _check_source_drift(result, error, source_before)
     if not result['cleanup']['complete']:
         error('cleanup_incomplete',RuntimeError('Owned task cleanup could not be verified'))
     if result['errors'] and result['status']=='PASS':
@@ -400,39 +482,13 @@ def run_command(command, *, cwd, log_path, timeout, env=None, progress_path=None
         if result['status']=='PASS':result.update(status='ERROR',exit_code=125)
     try:
         _atomic_json(events_path,{'events':events})
-        files=dict(durable_inputs)
-        for path in (log_path,events_path,pytest_path):
-            if path.is_file():files[str(path.resolve())]=_hash(path)
-        diagnostic_path=Path(str(log_path)+'.diagnostic.log')
-        if diagnostic_path.is_file():files[str(diagnostic_path.resolve())]=_hash(diagnostic_path)
-        outputs={}
-        for value in expected_artifacts:
-            path=Path(value) if Path(value).is_absolute() else cwd/value
-            if path.is_file():
-                data=path.read_bytes();digest=hashlib.sha256(data).hexdigest()
-                captured=directory/('artifact-'+digest)
-                captured.write_bytes(data);files[str(captured)]=digest
-                outputs[str(path)]=str(captured)
-        _atomic_json(manifest_path,{'run_id':run_id,'files':files,'source_inputs':source_before,
-            'output_artifacts':outputs,'boot_id':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
-            'command_sha256':hashlib.sha256(json.dumps(list(command)).encode()).hexdigest()})
+        _atomic_json(manifest_path,_evidence_manifest(run_id, command, cwd, directory, log_path, events_path,
+                                                      pytest_path, expected_artifacts, durable_inputs, source_before))
     except BaseException as exc:
         error('evidence',exc)
         if result['status']=='PASS':result.update(status='ERROR',exit_code=125)
     result['passed']=result['status']=='PASS' and result['cleanup']['complete'] and not result['errors']
-    try:
-        write_result(result_path,result)
-    except BaseException as exc:
-        error('result_record',exc)
-        result['passed']=False
-        if not result['cancelled']:result.update(status='ERROR',exit_code=125)
-        # Preserve a faulty writer's partial result, never publish it as PASS.
-        if result_path.exists():
-            os.replace(result_path,directory/'uncommitted-result.json')
-        result_path=directory/'emergency-result.json'
-        result['evidence']['result']=str(result_path)
-        try:_atomic_json(result_path,result)
-        except BaseException as fallback:error('emergency_record',fallback)
+    _publish_result(result, error, directory, result_path)
     return result
 
 

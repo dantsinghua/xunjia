@@ -18,9 +18,8 @@ from .retention_cursor import ensure_singleton_cursor, singleton_page
 def _has_reference(db, wb, uid, digest, since):
     return (db.execute("SELECT 1 FROM ip_native_media_ref WHERE workbench=? AND account=? AND hash=? AND stamp>=? LIMIT 1",
                        (wb, uid, digest, since)).fetchone()
-            or db.execute("""SELECT 1 FROM ip_archive a,json_each(a.body,'$.media') m
-                             WHERE a.workbench=? AND a.account=? AND a.stamp>=? AND json_extract(m.value,'$.sha256')=? LIMIT 1""",
-                          (wb, uid, since, digest)).fetchone())
+            or db.execute("SELECT 1 FROM ip_archive_media WHERE workbench=? AND account=? AND hash=? AND stamp>=? LIMIT 1",
+                          (wb, uid, digest, since)).fetchone())
 
 
 def _verified(content, size, digest):
@@ -35,6 +34,12 @@ class InstitutionArchive(BaseInstitutionArchive):
             db.execute("CREATE TABLE IF NOT EXISTS ip_media_content(workbench TEXT,account TEXT,hash TEXT,size INTEGER,data BLOB NOT NULL,stored_at REAL,PRIMARY KEY(workbench,account,hash))")
             db.execute("CREATE TABLE IF NOT EXISTS ip_media_cache(workbench TEXT,account TEXT,hash TEXT,observed_at REAL NOT NULL,cached_at REAL,pruned_at REAL,code TEXT,PRIMARY KEY(workbench,account,hash))")
             ensure_singleton_cursor(db, 'ip_archive_cleanup')
+            # Rows written by a rolled-back release without the media index would
+            # otherwise look unreferenced to prune(); re-index them idempotently.
+            db.execute("""INSERT OR IGNORE INTO ip_archive_media
+                SELECT a.workbench,a.account,json_extract(j.value,'$.sha256'),a.id,a.stamp
+                FROM ip_archive a,json_each(a.body,'$.media') j
+                WHERE json_extract(j.value,'$.sha256') IS NOT NULL""")
 
     def db(self):
         return sqlite_rows(self.path, timeout=self.db_timeout, full_sync=True)

@@ -12,12 +12,22 @@ const dirty = computed(() => !!state.value && (['base_url', ...tlsFields] as con
 const loading = ref(false), busy = ref(false), error = ref(''), notice = ref('')
 const tested = ref<MqConnectionTest | null>(null)
 let disposed = false
+// 旧后端不返回 can_manage 时按可维护处理。
+const canManage = computed(() => state.value?.can_manage !== false)
 
 function applyStatus(value: MqConfig) {
   state.value = value
   form.base_url = value.base_url || ''
   for (const key of tlsFields) form[key] = value[key] || ''
 }
+const gatewayChange = computed(() => {
+  if (!state.value?.configured) return ''
+  try {
+    const target = new URL(form.base_url), current = new URL(state.value.base_url)
+    if (target.origin === current.origin && target.pathname.replace(/\/+$/, '') === current.pathname.replace(/\/+$/, '')) return ''
+    return '变更网关地址、端口或基础路径需由运维在服务端提供新网关的认证信息。当前连接和账号未改变。'
+  } catch { return '请输入完整的 HTTPS 网关地址。' }
+})
 function changed() { tested.value = null; notice.value = '' }
 async function refresh() {
   if (loading.value || busy.value) return
@@ -30,7 +40,8 @@ async function refresh() {
   finally { loading.value = false }
 }
 async function act(kind: 'save' | 'test') {
-  if (busy.value || loading.value || !state.value) return
+  if (busy.value || loading.value || !state.value || !canManage.value) return
+  if (gatewayChange.value) { error.value = gatewayChange.value; return }
   if (!state.value.credentials_set) { error.value = '服务端尚未配置认证信息，请联系运维完成配置'; return }
   error.value = ''; notice.value = ''; tested.value = null
   busy.value = true
@@ -80,20 +91,22 @@ onBeforeUnmount(() => { disposed = true })
         <span>工作台：{{ displayedBinding?.workbench_id || '尚未绑定' }}</span>
       </div>
       <p v-if="state.note">{{ state.note }}</p>
+      <p v-if="!canManage" role="status" data-testid="mq-readonly">仅配置维护者可修改</p>
       <p v-if="!state.credentials_set" role="alert">服务端尚未配置认证信息，请联系运维完成配置</p>
       <form autocomplete="off" :data-xunjia-unsaved="dirty ? 'true' : undefined" @submit.prevent="act('save')" @input="changed">
-        <fieldset :disabled="busy || loading">
+        <fieldset :disabled="busy || loading || !canManage">
           <label>文件中转地址 base_url<input v-model="form.base_url" name="mq-base-url" type="url" autocomplete="off" placeholder="https://its-relay.yingmi.cn" required /></label>
           <label>客户端证书路径（服务端 .crt）<input v-model="form.client_cert_file" name="mq-client-cert" autocomplete="off" placeholder="/etc/its-relay/client.crt" /></label>
           <label>客户端私钥路径（服务端 .key）<input v-model="form.client_key_file" name="mq-client-key" autocomplete="off" placeholder="/etc/its-relay/client.key" /></label>
           <label>服务器 CA 路径（可选）<input v-model="form.ca_file" name="mq-ca-file" autocomplete="off" placeholder="留空使用系统信任库" /></label>
         </fieldset>
-        <p class="hint">更换连接配置会归档旧工作区并重新选择账号，保留历史事实和待核对记录；不会迁移或重发旧任务。原样保存不归档。</p>
+        <p v-if="gatewayChange" role="alert">{{ gatewayChange }}</p>
+        <p class="hint">同一机构、同一网关续期会暂时暂停发送，验证后保留账号、历史及待核对记录。更换机构或网关需重新确认账号；未决消息不会自动重发。</p>
         <p class="hint">正式环境使用 HTTPS 双向认证与 accesstoken。填写运行服务所在机器上的证书路径，不上传或回显私钥内容。</p>
         <p class="hint">测试只调用 pending 接口，不上传、下载或发送消息；通过不代表真实消息收发全链成功。</p>
         <div class="controls settings-actions">
-          <button class="btn-ghost" type="button" :disabled="busy || loading || !state.credentials_set" data-testid="mq-test" @click="act('test')">测试连接</button>
-          <button class="btn-primary" type="submit" :disabled="busy || loading || !state.credentials_set" data-testid="mq-save">保存并连接文件中转</button>
+          <button class="btn-ghost" type="button" :disabled="busy || loading || !state.credentials_set || !canManage || !!gatewayChange" data-testid="mq-test" @click="act('test')">测试连接</button>
+          <button class="btn-primary" type="submit" :disabled="busy || loading || !state.credentials_set || !canManage || !!gatewayChange" data-testid="mq-save">保存并连接文件中转</button>
           <button class="btn-ghost" type="button" :disabled="busy || loading" @click="refresh">重新读取配置</button>
         </div>
       </form>

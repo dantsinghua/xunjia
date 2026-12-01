@@ -557,35 +557,26 @@ def test_protected_first_page_does_not_starve_later_expired_file(managed_files):
     assert not expired.exists()
 
 
-def test_legacy_allowlist_excludes_private_packages_and_maintenance_scripts(tmp_path, monkeypatch):
-    monkeypatch.setattr(upgrades, 'LEGACY_DIRECTORIES', (str(tmp_path),))
-    assert upgrades.legacy_file(tmp_path / 'upgrade.py')
-    assert upgrades.legacy_file(tmp_path / 'net-result-123.json')
-    for name in ('signing.key', 'watch.py', 'net.py', 'xjkeep.sh', 'private.zip', 'account.db', 'institution-auth.yaml'):
-        assert not upgrades.legacy_file(tmp_path / name)
-    assert not upgrades.legacy_file(Path('/root/Xunjia-Private-20261026.zip'))
+def test_files_outside_prefix_are_never_retention_kinds(tmp_path):
+    # Operator downloads under /root or other homes are not products this system registered.
+    assert not hasattr(upgrades, 'LEGACY_DIRECTORIES') and not hasattr(upgrades, 'legacy_file')
+    with pytest.raises(ValueError, match='RETENTION_KIND_INVALID'):
+        upgrades.register_artifact(SimpleNamespace(), tmp_path, 'legacy')
 
 
 @pytest.mark.parametrize('name', ['install.py', 'install.sh', 'channel.json'])
-def test_bootstrap_files_expire_only_inside_registered_download_namespace(managed_files, tmp_path, monkeypatch, name):
+def test_previously_registered_legacy_downloads_are_kept(managed_files, tmp_path, name):
     s = managed_files
-    root = tmp_path / 'downloads' / 'xjbridge'
-    downloaded = root / 'remote' / 'xj-remote-upgrade' / name
+    downloaded = tmp_path / 'downloads' / 'xjbridge' / 'remote' / 'xj-remote-upgrade' / name
     downloaded.parent.mkdir(parents=True)
     downloaded.write_text('{}' if name.endswith('.json') else 'public bootstrap source')
-    protected = s.prefix / 'config' / name
-    protected.write_text('{}' if name.endswith('.json') else 'active configuration')
-    unrelated = tmp_path / name
-    unrelated.write_text('unrelated operator file')
-    monkeypatch.setattr(upgrades, 'LEGACY_DIRECTORIES', (str(root),))
-    for path in (downloaded, protected, unrelated):
-        age_tree(path, NOW - 31 * DAY)
-        s.candidates.append((path, 'legacy'))
-    assert upgrades.legacy_file(downloaded), 'Only these exact bootstrap names in known download directories should expire'
-    assert not upgrades.legacy_file(Path('/root') / name)
-    result = upgrades.prune_artifacts(s.store, s.prefix)
-    assert result['removed'] == 1 and not downloaded.exists()
-    assert protected.exists() and unrelated.read_text() == 'unrelated operator file'
+    age_tree(downloaded, NOW - 31 * DAY)
+    digest, stamp = upgrades.fingerprint(downloaded)
+    with s.store.db() as db:
+        db.execute('INSERT INTO artifact(path,kind,created_at,fingerprint) VALUES(?,?,?,?)',
+                   (str(downloaded), 'legacy', stamp, digest))
+    upgrades.prune_artifacts(s.store, s.prefix)
+    assert downloaded.exists()
 
 
 def test_safe_removal_of_registered_tree_never_follows_child_symlink(tmp_path):

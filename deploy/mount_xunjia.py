@@ -1,163 +1,43 @@
-"""Add /xunjia/ to the existing South Bank HTTP site without replacing its routes."""
+"""Install just the inquiry routes while keeping the shared portal available."""
 from __future__ import annotations
+
 import argparse
-import hashlib
+from contextlib import contextmanager
+from html.parser import HTMLParser
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
+import shlex
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
+from typing import NamedTuple
+import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
-class MountError(ValueError):pass
+if __package__:
+    from . import common, mount_bootstrap as frozen
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import mount_bootstrap as frozen
+    import common
 
-def digest(data):return hashlib.sha256(data).hexdigest()
+MountError = frozen.MountError
+atomic_write = frozen.atomic_write
+digest = frozen.digest
+http_read = frozen.http_read
+restore_transaction = frozen.restore_transaction
 
-def atomic_write(path, data, original=None):
-    temp=path.with_name(path.name+'.xunjia-new')
-    if temp.exists()or temp.is_symlink():raise MountError('STAGING_FILE_EXISTS')
-    fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o644)
-    try:
-        with os.fdopen(fd,'wb')as stream:stream.write(data);stream.flush();os.fsync(stream.fileno())
-        if original is not None:
-            shutil.copystat(original,temp)
-            st=original.stat();os.chown(temp,st.st_uid,st.st_gid)
-        os.replace(temp,path)
-        parent=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
-        try:os.fsync(parent)
-        finally:os.close(parent)
-    finally:
-        if temp.exists():temp.unlink()
+DEFAULT_BACKEND = 'http://127.0.0.1:18770'
+LOCATIONS = 'nginx-xunjia-locations.conf'
+LEGACY_LOCATIONS = 'nginx-xunjia-locations.legacy.conf'
+MAP = 'nginx-xunjia-map.conf'
 
-def plan(config_dir, snippets):
-    config_dir=Path(config_dir);site=config_dir/'conf.d/njcb.conf';main=config_dir/'nginx.conf'
-    for p in (config_dir,config_dir/'conf.d',site,main):
-        if p.is_symlink():raise MountError('CONFIG_SYMLINK_UNREVIEWED')
-    before=site.read_bytes();text=before.decode('utf-8')
-    if not re.search(r'^\s*include\s+'+re.escape(str(config_dir/'conf.d/*.conf'))+r'\s*;',main.read_text(),re.M):
-        raise MountError('HTTP_CONFIG_INCLUDE_NOT_CONFIRMED')
-    masked=re.sub(r'''"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|#[^\r\n]*''',
-                  lambda m:''.join(c if c in '\r\n' else ' ' for c in m[0]),text)
-    starts=list(re.finditer(r'\bserver\s*\{',masked))
-    if len(starts)!=1 or not re.search(r'^\s*listen\s+(?:80|0\.0\.0\.0:80|\[::\]:80)(?:\s|;)',masked,re.M):
-        raise MountError('UNIQUE_EXISTING_PORT80_SITE_REQUIRED')
-    if not re.search(r'proxy_pass\s+http://127\.0\.0\.1:8000(?:/)?\s*;',text):
-        raise MountError('EXISTING_SOUTH_BANK_UPSTREAM_NOT_CONFIRMED')
-    location=config_dir/'xunjia-locations.conf';mapping=config_dir/'conf.d/xunjia-map.conf'
-    include='include '+str(location)+';'
-    newline='\r\n'if b'\r\n'in before else'\n'
-    if include in text:
-        if text.count(include)!=1:raise MountError('DUPLICATE_XUNJIA_INCLUDE')
-        after=before
-    else:
-        if '/xunjia'in text:raise MountError('EXISTING_XUNJIA_ROUTE_UNREVIEWED')
-        position=starts[0].end();after=(text[:position]+newline+'    '+include+text[position:]).encode('utf-8')
-    files={site:after,mapping:Path(snippets,'nginx-xunjia-map.conf').read_bytes(),location:Path(snippets,'nginx-xunjia-locations.conf').read_bytes()}
-    for p,data in files.items():
-        if p.is_symlink():raise MountError('TARGET_SYMLINK_UNREVIEWED')
-        if p!=site and p.exists()and p.read_bytes()!=data:
-            legacy = Path(snippets) / 'nginx-xunjia-locations.legacy.conf'
-            if p != location or not legacy.is_file() or p.read_bytes() != legacy.read_bytes():
-                raise MountError('EXISTING_XUNJIA_SNIPPET_DIFFERS')
-    return site,before,files
-
-def nginx_run(binary, main, operation):
-    args=[str(binary),'-c',str(main),'-t']if operation=='test'else[str(binary),'-c',str(main),'-s','reload']
-    try:r=subprocess.run(args,capture_output=True,text=True,timeout=30)
-    except (OSError,subprocess.TimeoutExpired):raise MountError('NGINX_'+operation.upper()+'_FAILED')from None
-    if r.returncode:raise MountError('NGINX_'+operation.upper()+'_FAILED')
-
-def http_read(path, host):
-    request=urllib.request.Request('http://127.0.0.1'+path,headers={'Host':host})
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request,timeout=8)as response:
-        data=response.read(2097153)
-        if len(data)>2097152:raise MountError('HTTP_CHECK_TOO_LARGE')
-        return response.status,data
-
-def durable_record(path, record):
-    atomic_write(Path(path), json.dumps(record, sort_keys=True).encode())
-    fd = os.open(Path(path).parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:os.fsync(fd)
-    finally:os.close(fd)
-
-
-def restore_transaction(record, runner, check=None):
-    """Validate every owned before/after byte before restoring any nginx file."""
-    config = Path(record['config_dir'])
-    backup = Path(record['backup'])
-    if config.resolve()!=config or backup.resolve()!=backup:
-        raise MountError('NGINX_RECOVERY_PATH_UNPROVEN')
-    allowed = {config/'conf.d/njcb.conf', config/'conf.d/xunjia-map.conf', config/'xunjia-locations.conf'}
-    if {Path(item['path']) for item in record['files']} != allowed:
-        raise MountError('NGINX_RECOVERY_FILES_UNPROVEN')
-    changes=[]
-    for item in record['files']:
-        path=Path(item['path'])
-        if path.is_symlink() or path.parent.resolve()!=path.parent:
-            raise MountError('NGINX_RECOVERY_PATH_UNPROVEN')
-        actual=digest(path.read_bytes()) if path.exists() else None
-        if actual not in (item['before'],item['after']):
-            raise MountError('CONFIG_CHANGED_DURING_APPLY_NO_OVERWRITE')
-        saved=None
-        if item['before'] is not None:
-            source=backup/path.name
-            if source.is_symlink() or not source.is_file() or digest(source.read_bytes())!=item['before']:
-                raise MountError('NGINX_RECOVERY_BACKUP_INVALID')
-            saved=source.read_bytes()
-        if actual!=item['before']:changes.append((path,item,saved))
-    for path,item,saved in reversed(changes):
-        if path.is_symlink() or (digest(path.read_bytes()) if path.exists() else None)!=item['after']:
-            raise MountError('CONFIG_CHANGED_DURING_APPLY_NO_OVERWRITE')
-        if saved is None:path.unlink()
-        else:
-            atomic_write(path,saved,backup/path.name)
-            os.chmod(path,item['mode']);os.chown(path,item['uid'],item['gid'])
-        fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
-        try:os.fsync(fd)
-        finally:os.close(fd)
-    runner('test');runner('reload')
-    if check is not None:check()
-    record['status']='ROLLED_BACK'
-    durable_record(backup/'RESULT.json',record)
-
-
-def apply(config_dir, snippets, backup_root, runner, check, *, persist=None):
-    site,before,files=plan(config_dir,snippets)
-    runner('test')
-    check('before')
-    backup=Path(backup_root)/('mount-'+str(time.time_ns()));backup.mkdir(parents=True,mode=0o700)
-    snapshots={p:p.read_bytes()if p.exists()else None for p in files}
-    entries=[]
-    for p,data in snapshots.items():
-        st=p.stat() if data is not None else None
-        if data is not None:
-            shutil.copy2(p,backup/p.name)
-            with (backup/p.name).open('rb') as stream:os.fsync(stream.fileno())
-        entries.append({'path':str(p),'before':digest(data)if data is not None else None,
-                        'after':digest(files[p]),'mode':st.st_mode&0o777 if st else None,
-                        'uid':st.st_uid if st else None,'gid':st.st_gid if st else None})
-    record={'site':str(site),'config_dir':str(config_dir),'before_sha256':digest(before),
-            'backup':str(backup),'changed_files':[],'files':entries,'status':'PREPARED'}
-    durable_record(backup/'RESULT.json',record)
-    if persist is not None:persist(record)  # Durable ownership BEFORE the first mutation.
-    try:
-        for p,data in files.items():
-            if (p.read_bytes()if p.exists()else None)!=snapshots[p]:raise MountError('CONFIG_CHANGED_DURING_PREPARATION')
-            if snapshots[p]!=data:
-                atomic_write(p,data,p if p.exists()else None);record['changed_files'].append(str(p))
-        runner('test');runner('reload');check('after')
-        record.update(status='XUNJIA_MOUNT_READY',after_sha256=digest(site.read_bytes()))
-        durable_record(backup/'RESULT.json',record)
-        if persist is not None:persist(record)
-        return record
-    except Exception:
-        restore_transaction(record,runner)
-        if persist is not None:persist(record)
-        raise
 
 def running_nginx(config):
     binary=Path(shutil.which('nginx')or'/usr/sbin/nginx').resolve()
@@ -182,45 +62,278 @@ def running_nginx(config):
     if len(configs)!=1 or Path(configs[0])!=config/'nginx.conf':raise MountError('RUNNING_NGINX_CONFIG_MISMATCH')
     return binary
 
+def nginx_run(binary, main, operation):
+    args = [str(binary), '-c', str(main)] + (['-t'] if operation == 'test' else ['-s','reload'])
+    try:
+        subprocess.run(args, capture_output=True, check=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        raise MountError('NGINX_'+operation.upper()+'_FAILED') from None
+
+
+def backend_url(values):
+    host = values.get('XUNJIA_HOST', '127.0.0.1')
+    try:
+        if not re.fullmatch(r'[A-Za-z0-9.:-]+', host) or not 1 <= int(values.get('XUNJIA_PORT', 18770)) <= 65535:
+            raise ValueError
+        if ':' in host:
+            ipaddress.IPv6Address(host)
+    except (TypeError, ValueError):
+        raise MountError('INVALID_BUSINESS_ENDPOINT') from None
+    return common.health_url(values, '')
+
+
+def configured_backend(prefix, bundle):
+    for directory in (prefix,bundle):
+        path = Path(directory) / 'config/xunjia.env'
+        if path.exists() or path.is_symlink():
+            return backend_url(common.read_env(path))
+    return DEFAULT_BACKEND
+
+
+def previously_installed(path, data, backup_root):
+    if backup_root is None:
+        return False
+    root = Path(backup_root)
+    if root.resolve() != root:
+        raise MountError('NGINX_RECOVERY_PATH_UNPROVEN')
+    checksum = digest(data)
+    for record in root.glob('mount-*/RESULT.json'):
+        if record.resolve() != record or record.stat().st_size > 65536:
+            continue
+        item = json.loads(record.read_bytes())
+        if (item.get('status') == 'XUNJIA_MOUNT_READY' and item.get('config_dir') == str(path.parent)
+                and any(f.get('path') == str(path) and f.get('after') == checksum for f in item.get('files', []))):
+            return True
+    return False
+
+
+@contextmanager
+def rendered_snippets(config, snippets, backend, backup_root):
+    """Render business proxy targets while keeping the independent control upstream fixed."""
+    snippets = Path(snippets)
+    if not backend:
+        yield snippets
+        return
+    current = Path(config) / 'xunjia-locations.conf'
+    if current.is_symlink():
+        raise MountError('TARGET_SYMLINK_UNREVIEWED')
+    installed = current.read_bytes() if current.is_file() else None
+    if installed is None and backend == DEFAULT_BACKEND:
+        yield snippets
+        return
+    original = (snippets / LOCATIONS).read_bytes()
+    legacy = snippets / LEGACY_LOCATIONS
+    old = legacy.read_bytes() if legacy.is_file() else None
+    if backend == DEFAULT_BACKEND and installed in (None, original, old):
+        yield snippets
+        return
+    literal = b'proxy_pass ' + DEFAULT_BACKEND.encode('ascii') + b'/;'
+    replacement = b'proxy_pass ' + backend.encode('ascii') + b'/;'
+    if original.count(literal) != 2:
+        raise MountError('BUSINESS_ROUTE_TEMPLATE_UNREVIEWED')
+    with TemporaryDirectory(prefix='xunjia-routes-') as temp:
+        root = Path(temp)
+        desired = original.replace(literal, replacement)
+        (root / LOCATIONS).write_bytes(desired)
+        shutil.copyfile(snippets / MAP, root / MAP)
+        if installed is not None and installed != desired:
+            trusted = installed in (original,old) or (old and installed == old.replace(literal,replacement))
+            if not trusted and not previously_installed(current, installed, backup_root):
+                raise MountError('EXISTING_XUNJIA_SNIPPET_DIFFERS')
+            (root / LEGACY_LOCATIONS).write_bytes(installed)
+        yield root
+
+
+def plan(config_dir, snippets, *, backend=None, backup_root=None):
+    with rendered_snippets(config_dir, snippets, backend, backup_root) as rendered:
+        return frozen.plan(config_dir, rendered)
+
+
+def apply(config_dir, snippets, backup_root, runner, check, *, persist=None, backend=None):
+    with rendered_snippets(config_dir, snippets, backend, backup_root) as rendered:
+        site, before, planned = frozen.plan(config_dir, rendered)
+
+        def verify(phase):
+            if phase == 'before':
+                if site.read_bytes() != before:
+                    raise MountError('CONFIG_CHANGED_DURING_PREPARATION')
+            elif any(p.is_symlink() or p.read_bytes() != data for p, data in planned.items()):
+                # The only permitted change in the shared vhost is the reviewed include.
+                raise MountError('CONFIG_CHANGED_DURING_APPLY_NO_OVERWRITE')
+            check(phase)
+
+        return frozen.apply(config_dir, rendered, backup_root, runner, verify, persist=persist)
+
+
+def portal_host(site):
+    """Prefer an exact server_name from the reviewed port-80 server block."""
+    text = re.sub(rb'#[^\r\n]*', b'', site or b'')
+    for values in re.findall(rb'^\s*server_name\s+([^;]+);', text, re.M):
+        for value in values.split():
+            if re.fullmatch(rb'[a-zA-Z0-9][a-zA-Z0-9.\-]*', value):
+                return value.decode('ascii')
+    return '127.0.0.1'
+
+
+class PortalAssets(HTMLParser):
+    def __init__(self, body):
+        super().__init__()
+        self.paths = []
+        self.feed(body.decode('utf-8', errors='replace'))
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == 'link' and 'stylesheet' in (attrs.get('rel') or '').lower().split():
+            path = attrs.get('href')
+        elif tag == 'script':
+            path = attrs.get('src')
+        else:
+            return
+        if not path or path.startswith('//') or len(self.paths) >= 3 or len(path) > 512:
+            return
+        parts = urlsplit(path)
+        if (parts.scheme or parts.netloc or parts.fragment or '..' in parts.path.split('/')
+                or not re.fullmatch(r'/?[A-Za-z0-9._~/-]+\.(css|m?js)', parts.path)
+                or not re.fullmatch(r'[A-Za-z0-9_=&.-]*', parts.query)):
+            return
+        path = '/' + path.lstrip('/')
+        if not path.startswith('/xunjia/') and path not in self.paths:
+            self.paths.append(path)
+
+
+def _changing_numbers(first, second):
+    """Infer only decimal fields already observed varying before nginx changes."""
+    parts = re.split(rb'([0-9]+)',first)
+    other = re.split(rb'([0-9]+)',second)
+    if len(parts)!=len(other) or parts[::2]!=other[::2] or not any(part.strip() for part in parts[::2]):
+        return ()
+    return tuple(i for i in range(1,len(parts),2) if parts[i]!=other[i])
+
+
+def _page_signature(body, changing):
+    if not changing:
+        return digest(body)
+    parts = re.split(rb'([0-9]+)',body)
+    for index in changing:
+        if index>=len(parts):
+            return ''
+        parts[index]=b'\x00'
+    return digest(b''.join(parts))
+
+
+class PortalProof(NamedTuple):
+    signature: str
+    changing: tuple
+    assets: dict
+
+
+def portal_identity(host):
+    status, body = http_read('/', host)
+    if status != 200:
+        raise MountError('SOUTH_BANK_ROOT_UNAVAILABLE')
+    assets = {}
+    for path in PortalAssets(body).paths:
+        try:
+            code, data = http_read(path, host)
+        except MountError as error:
+            if str(error) == 'HTTP_CHECK_TOO_LARGE':
+                continue
+            raise
+        if code != 200:
+            raise MountError('SOUTH_BANK_ASSET_UNAVAILABLE')
+        assets[path] = digest(data)
+    root_hash=digest(body)
+    status, sample=http_read('/',host)
+    if status!=200:
+        raise MountError('SOUTH_BANK_ROOT_UNAVAILABLE')
+    changing=_changing_numbers(body,sample) if sample!=body else ()
+    if sample!=body and not changing:
+        raise MountError('SOUTH_BANK_ROOT_UNPROVEN')
+    return root_hash, PortalProof(_page_signature(body,changing), changing, assets)
+
+
+def verify_portal(host, previous):
+    status, body = http_read('/', host)
+    if status != 200:
+        raise MountError('SOUTH_BANK_ROOT_UNAVAILABLE')
+    if _page_signature(body,previous.changing)!=previous.signature:
+        raise MountError('SOUTH_BANK_ROOT_CHANGED')
+    paths = PortalAssets(body).paths
+    for path, checksum in previous.assets.items():
+        if path not in paths:
+            raise MountError('SOUTH_BANK_ASSET_CHANGED')
+        code, data = http_read(path, host)
+        if code != 200 or digest(data) != checksum:
+            raise MountError('SOUTH_BANK_ASSET_CHANGED')
+
+
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--apply',action='store_true');args=parser.parse_args()
-    config=Path('/etc/nginx');snippets=Path(__file__).resolve().parent
-    site,before,files=plan(config,snippets)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--prefix', type=Path, default=Path('/home/xunjia'))
+    parser.add_argument('--config-dir', type=Path, default=Path('/etc/nginx'))
+    args = parser.parse_args()
+    prefix = common.safe_prefix(args.prefix)
+    config = args.config_dir
+    snippets = Path(__file__).resolve().parent
+    env_file = prefix / 'config/xunjia.env'
+    configured = common.read_env(env_file) if env_file.exists() or env_file.is_symlink() else {}
+    values = common.effective_env(configured, prefix, prefix / 'app')
+    backend = backend_url(values)
+    site, before, files = plan(config, snippets, backend=backend, backup_root=prefix/'state/nginx-mount')
     if not args.apply:
-        print(json.dumps({'status':'CHECK_ONLY','site':str(site),'changes':[str(p)for p,d in files.items()if not p.exists()or p.read_bytes()!=d]}));return
-    if os.geteuid()!=0:raise MountError('ROOT_REQUIRED_FOR_NGINX_CONFIG')
-    sys.path.insert(0,str(snippets))
-    from common import verify_bundle
-    expected=verify_bundle(snippets.parent)['frontend_build']
-    binary=running_nginx(config)
-    local=Path('/home/xunjia/app/frontend/dist/assets/build-version.json')
-    current=json.loads(local.read_text())
-    if any(current.get(k)!=expected.get(k) for k in ('version','source_hash')):
+        print(json.dumps({'status':'CHECK_ONLY','site':str(site),'changes':[str(p) for p,data in files.items() if not p.exists() or p.read_bytes()!=data]}))
+        return
+    if os.geteuid() != 0:
+        raise MountError('ROOT_REQUIRED_FOR_NGINX_CONFIG')
+    if __package__:
+        from .common import verify_bundle
+    else:
+        from common import verify_bundle
+    expected = verify_bundle(snippets.parent)['frontend_build']
+    binary = running_nginx(config)
+    local = Path(os.path.join(values['XUNJIA_WEB_DIST'], 'assets/build-version.json'))
+    current = json.loads(local.read_text())
+    keys = ('version','source_hash')
+    if any(current.get(k) != expected[k] for k in keys):
         raise MountError('INSTALL_THIS_FRONTEND_BEFORE_MOUNTING')
-    version=current['version'];root_hash=None
+    host = portal_host(before)
+    portal_proof = None
+
     def check(phase):
-        nonlocal root_hash
-        if phase=='before':
-            root_hash=digest(http_read('/','158.188.1.200')[1])
-            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:18770/assets/build-version.json',timeout=8)as r:
-                remote=json.load(r)
-                if any(remote.get(k)!=expected.get(k) for k in ('version','source_hash')):
+        nonlocal portal_proof
+        if phase == 'before':
+            _, portal_proof = portal_identity(host)
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(backend + '/assets/build-version.json',timeout=8) as response:
+                direct = json.load(response)
+                if any(direct.get(k) != expected[k] for k in keys):
                     raise MountError('BACKEND_FRONTEND_VERSION_MISMATCH')
             return
-        deadline=time.monotonic()+12
-        while time.monotonic()<deadline:
+        deadline = time.monotonic() + 12
+        while True:
             try:
-                if digest(http_read('/','158.188.1.200')[1])!=root_hash:raise MountError('SOUTH_BANK_ROOT_CHANGED')
-                data=json.loads(http_read('/xunjia/assets/build-version.json','158.188.1.200')[1])
-                if all(data.get(k)==expected.get(k) for k in ('version','source_hash')):return
-            except (OSError,ValueError):pass
+                verify_portal(host, portal_proof)
+                actual = json.loads(http_read('/xunjia/assets/build-version.json',host)[1])
+                if all(actual.get(k) == expected[k] for k in keys):
+                    return
+            except MountError:
+                raise
+            except (OSError, ValueError):
+                pass
+            if time.monotonic() >= deadline:
+                raise MountError('PREFIX_HTTP_CHECK_FAILED')
             time.sleep(.5)
-        raise MountError('PREFIX_HTTP_CHECK_FAILED')
-    print(json.dumps(apply(config,snippets,Path('/home/xunjia/state/nginx-mount'),lambda op:nginx_run(binary,config/'nginx.conf',op),check)))
 
-if __name__=='__main__':
+    result = apply(config,snippets,prefix/'state/nginx-mount',lambda op:nginx_run(binary,config/'nginx.conf',op),
+                   check, backend=backend)
+    print(json.dumps(result))
+
+
+if __name__ == '__main__':
     os.umask(0o077)
-    try:main()
+    try:
+        main()
     except Exception as exc:
-        code=str(exc)if isinstance(exc,MountError)and re.fullmatch('[A-Z0-9_]+',str(exc))else'CHECK_FAILED_'+type(exc).__name__
-        print(code);raise SystemExit(2)
+        code=str(exc) if isinstance(exc,MountError) and re.fullmatch('[A-Z0-9_]+',str(exc)) else 'CHECK_FAILED_'+type(exc).__name__
+        print(code)
+        raise SystemExit(2)

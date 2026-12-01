@@ -5,7 +5,9 @@ import { newRequestId } from './lib/requestId'
  *  这里逐端做 normalize(照 bondtrade web 的 normalizeInstr 套路)。
  *  请求失败保留失败语义，不用演示数据填补正式交易视图。 */
 import { STRATEGY_DEFAULT, type BondRow, type BondDetail, type ChatMsg, type Counterparty, type DetailRow, type Strategy, type TraceView } from './lib/types'
-import { authFetch, HttpError, requestJson } from './lib/http'
+import { authFetch, HttpError, isSubmitRejected, requestJson } from './lib/http'
+import { reviewErrorText } from './lib/manualReview'
+import { DeterministicError } from './lib/polling'
 import { normBonds } from './api/bondRows'
 import { normalizeBondDetail } from './api/bondDetail'
 import { emptySummary, normChat, normCp, normDetailRows, normSummary } from './api/monitor'
@@ -18,8 +20,10 @@ import type {
   CollectorSelectionResult, NativeHistoryPage, TransferFilePage, MqConfig, MqConfigInput,
   MqConnectionTest, UpgradeDiagnostics, UpgradeSyncStatus, DifyFlowState, QaWorkflowState,
   QaWorkflowInput, QaWorkflowAnswer, QaSession, QaSessionDetail, QaRequestScope,
-  QtSourceState, QtSourceInput, BondsResp,
+  QtSourceState, QtSourceInput, BondsResp, QuoteSourceState, QuoteSourceProbe, ImLinkTest, ImContactsPayload,
+  NegotiationSnapshot, AnalysisSkipResult, QuarantineState, QuarantinedInbound, QuarantineResolution,
 } from './api/contracts'
+import type { ImLink } from './lib/imLink'
 
 export type {
   BondRow, BondStatus, BondDetail, Counterparty, ChatMsg, DetailRow, Strategy, QaResult, TraceView, ChartSpec,
@@ -89,9 +93,7 @@ export const api = {
      ① 枚举 { windcodes }            —— 用户手点了几只
      ② 谓词 { selectAll, groups, except } —— 用户点了全选
      全选必须走谓词:几十万行下枚举会把前端 O(1) 的全选打回原形,请求体也能到几 MB。 */
-  rfqStart: (sel: Selection) => result(() => jpost<Resp<BulkResult>>('/api/rfq/start', sel), { started: [], count: 0 }),
   rfqStop: (sel: Selection) => result(() => jpost<Resp<BulkResult>>('/api/rfq/stop', sel), { stopped: [], count: 0 }),
-  floor: (sel: Selection, bp: number) => result(() => jpost<Resp<BulkResult>>('/api/instruction/floor', { ...sel, bp }), { applied: [], bp }),
   getStrategy: (signal?: AbortSignal) => result(async () => {
     const r = await requestJson<Resp<Dict>>('/api/strategy', { signal })
     return { ...r, data: r.ok ? normStrategy(r.data) : { ...STRATEGY_DEFAULT } }
@@ -107,7 +109,7 @@ export const api = {
   async negotiationUpdates(after:number,signal:AbortSignal,onRevision:(revision:number)=>void,onOpen:()=>void):Promise<void> {
     // EventSource cannot attach this application's bearer token; use the shared authenticated transport.
     const response=await authFetch('/api/negotiation/updates?'+new URLSearchParams({after:String(after)}),{signal,headers:{Accept:'text/event-stream'}})
-    if(!response.headers.get('Content-Type')?.includes('text/event-stream')||!response.body)throw new Error('增量通知暂不可用，定时补拉仍继续')
+    if(!response.headers.get('Content-Type')?.includes('text/event-stream')||!response.body)throw new DeterministicError('增量通知暂不可用，定时补拉仍继续')
     onOpen()
     const reader=response.body.getReader(),decoder=new TextDecoder()
     let buffer='',revision=after
@@ -175,19 +177,18 @@ export const api = {
         }
       }
       return { ok: false, blocked: false, hint: r?.hint || '未发送', data: { ...empty, reason: String(r?.hint || '') } }
-    } catch {
-      return { ok: false, blocked: false, hint: '发送请求没有完成', data: { ...empty, reason: '发送请求没有完成' } }
+    } catch (e) {
+      // 服务端明确未提交(如账号上下文已变)不是未完成;其余失败结果未知。
+      const hint = isSubmitRejected(e) ? reviewErrorText(e, '未发送') : '发送请求没有完成'
+      return { ok: false, blocked: false, hint, data: { ...empty, reason: hint } }
     }
   },
   setFloor: (codes: string[], value: string | number, kind: 'bp' | 'yield' = 'bp') => jpost<Resp<{ bp?: number; value?: number }>>('/api/im/inquiry/floor', kind === 'yield' ? { codes, kind, value } : { codes, kind, bp: value }),
-  widenFloor: (code: string) => result(() => jpost<Resp<{ before: number; after: number }>>('/api/im/inquiry/floor/widen', { code }), {} as { before: number; after: number }),
   pauseSession: (member_id: string) => result(() => jpost<Resp<{ member_id: string }>>('/api/im/inquiry/session/pause', { member_id }), {} as { member_id: string }),
   resumeSession: (member_id: string) => result(() => jpost<Resp<{ member_id: string }>>('/api/im/inquiry/session/resume', { member_id }), {} as { member_id: string }),
   memberSending: (memberId:string,allowed:boolean) => result(()=>jpost<Resp<Dict>>('/api/negotiation/members/'+encodeURIComponent(memberId)+'/sending',{allowed}),{}),
   groupSending: (groupId:string,allowed:boolean) => result(()=>jpost<Resp<Dict>>('/api/negotiation/groups/'+encodeURIComponent(groupId)+'/sending',{allowed}),{}),
   markInquiry: (code: string, status: string) => result(() => jpost<Resp<{ code: string; status: string }>>('/api/im/inquiry/status', { code, status }), {} as { code: string; status: string }),
-  takeover: (id: string) => result(() => jpost<Resp<{ ok: boolean }>>(`/api/session/${encodeURIComponent(id)}/takeover`, {}), { ok: true }),
-  abandon: (id: string) => result(() => jpost<Resp<{ ok: boolean }>>(`/api/session/${encodeURIComponent(id)}/abandon`, {}), { ok: true }),
   detail: (cp: Counterparty) => result(async () => {
     const r = await jget<Resp<Dict[]>>(`/api/monitor/detail?cp=${encodeURIComponent(cp.id)}`)
     return { ...r, data: normDetailRows(r.data ?? []) } as Resp<DetailRow[]>
@@ -221,15 +222,17 @@ export const api = {
     if (!blob.size) throw new Error('服务端返回空诊断文件，未下载')
     return { blob, filename: 'upgrade-' + jobId.replace(/[^A-Za-z0-9_-]/g, '_') + '.txt' }
   },
-  imLinks: () => jget<{ ok: boolean; data: { active_id: string; links: Dict[] }; hints: Record<string, string> }>('/api/im/links'),
-  imSave: (id: string | null, body: Dict) => id
-    ? writeJson('PUT', '/api/im/links/' + id, body)
-    : jpost('/api/im/links', body),
-  imDelete: (id: string) => requestJson('/api/im/links/' + id, { method: 'DELETE' }),
-  imTest: (id: string, accountId?: string) => jpost('/api/im/links/' + id + '/test', accountId ? { account_id: accountId } : {}),
-  imActivate: (id: string, version?:number) => jpost('/api/im/links/' + id + '/activate', {expected_version:version}),
-  imContacts: (refresh = false) => jget<{ ok: boolean; hint?: string; data: Dict }>('/api/im/contacts' + (refresh ? '?refresh=1' : '')),
-  imSend: (uin: string, text: string, requestId: string = newRequestId()) => jpost<{ ok: boolean; blocked?: boolean; hint?: string; data: Dict }>('/api/im/send', { uin, text, idempotency_key: requestId, request_id:requestId }),
+  imLinks: () => jget<Resp<{ active_id?: string; links: ImLink[] }> & { hints?: Record<string, string> }>('/api/im/links'),
+  imTest: (id: string, accountId?: string) => jpost<Resp<ImLinkTest | undefined>>('/api/im/links/' + id + '/test', accountId ? { account_id: accountId } : {}),
+  imActivate: (id: string, version?:number) => jpost<Resp<{ links: ImLink[] }>>('/api/im/links/' + id + '/activate', {expected_version:version}),
+  imContacts: (refresh = false, signal?: AbortSignal) => requestJson<Resp<ImContactsPayload>>('/api/im/contacts' + (refresh ? '?refresh=1' : ''), { signal }),
+  negotiationState: (signal?: AbortSignal) => requestJson<Resp<NegotiationSnapshot>>('/api/negotiation/state', { signal }),
+  skipFailedAnalysis: (threadId: string, body: { analysis_id: string; through_revision: number; reason: string }) =>
+    jpost<Resp<AnalysisSkipResult>>('/api/negotiation/threads/' + encodeURIComponent(threadId) + '/analysis/skip', body),
+  quarantine: (state?: QuarantineState, limit = 100, signal?: AbortSignal, after?: string) =>
+    requestJson<Resp<QuarantinedInbound[]> & {next?: string | null}>('/api/negotiation/quarantine?' + new URLSearchParams({ ...(state ? { state } : {}), ...(after ? {after} : {}), limit: String(limit) }), { signal }),
+  resolveQuarantine: (id: string, action: 'replay' | 'discard') =>
+    jpost<Resp<QuarantineResolution>>('/api/negotiation/quarantine/' + encodeURIComponent(id) + '/' + action, {}),
   negotiationCapacity: () => jget<Resp<CounterpartyCapacity>>('/api/negotiation/capacity'),
   imRfqPreview: (items: (RfqPolicy & {peer_ids:string[]})[], requestId: string) =>
     jpost<Resp<RfqPreview>>('/api/im/rfq/preview', {request_id:requestId, items}),
@@ -244,18 +247,18 @@ export const api = {
   selectImBinding: (body: CollectorSelection) => jpost<Resp<CollectorSelectionResult>>('/api/im/binding/select', {
     workbench_id: body.workbench_id, account_uid: body.account_uid, expected_version: body.version,
   }),
-  startQuoteSource: (revision:string, signal?:AbortSignal) => writeJson('POST', '/api/im/quote/start', {expected_revision:revision}, { signal }),
-  stopQuoteSource: (signal?:AbortSignal) => writeJson('POST', '/api/im/quote/stop', {}, { signal }),
+  startQuoteSource: (revision:string, signal?:AbortSignal) => writeJson<Resp<QuoteSourceState>>('POST', '/api/im/quote/start', {expected_revision:revision}, { signal }),
+  stopQuoteSource: (signal?:AbortSignal) => writeJson<Resp<QuoteSourceState>>('POST', '/api/im/quote/stop', {}, { signal }),
   qtSource: () => jget<Resp<QtSourceState>>('/api/im/qt-quote'),
   saveQtSource: (body:QtSourceInput) => writeJson<Resp<QtSourceState>>('PUT', '/api/im/qt-quote', body),
   startQtSource: (revision:string) => jpost<Resp<QtSourceState>>('/api/im/qt-quote/start',{expected_revision:revision}),
   stopQtSource: (revision:string) => jpost<Resp<QtSourceState>>('/api/im/qt-quote/stop',{expected_revision:revision}),
   testQtSource: (revision:string) => jpost<Resp<{ok:boolean;note:string;saved:boolean;reused?:boolean;code?:string}>>('/api/im/qt-quote/test',{expected_revision:revision}),
-  quoteSource: (signal?:AbortSignal) => requestJson<{ ok: boolean; hint?: string; data: { account: string; password_set: boolean; revision:string } }>('/api/im/quote',{signal}),
+  quoteSource: (signal?:AbortSignal) => requestJson<Resp<QuoteSourceState>>('/api/im/quote',{signal}),
   saveQuoteSource: (body: { account: string; password: string; expected_revision:string }, signal?:AbortSignal) =>
-    writeJson('PUT', '/api/im/quote', body, { signal }),
+    writeJson<Resp<QuoteSourceState>>('PUT', '/api/im/quote', body, { signal }),
   testQuoteSource: (body: { account: string; password: string; expected_revision:string }, signal?:AbortSignal) =>
-    writeJson('POST', '/api/im/quote/test', body, { signal }),
+    writeJson<Resp<QuoteSourceProbe | undefined>>('POST', '/api/im/quote/test', body, { signal }),
   imReceipt: (cmdId: string) => jget<{ ok: boolean; hint?: string; data: { cmd_id: string; status: string; ok: boolean; code: string; reason: string } }>('/api/im/receipts/' + encodeURIComponent(cmdId)),
 
   difyFlow: (stage: 'analysis'|'reply', signal?: AbortSignal) => requestJson<Resp<DifyFlowState>>('/api/dify/'+stage+'/config', {signal}),

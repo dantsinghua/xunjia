@@ -14,6 +14,7 @@ from server.negotiation.reply_render import render_reply_plan
 from test_production_flow import OWNER, desk
 from test_reply_text_repair import reply_case, replies, unchanged_facts
 from test_dify_output_contract_recovery import make_client, http_error, generated_error_carrier
+from tests.negotiation_support import command_basis
 
 
 def safe_response(context):
@@ -25,7 +26,7 @@ def safe_response(context):
 def test_a_later_worker_may_safely_regenerate_an_unsent_candidate_from_the_same_facts(desk, failure):
     case = reply_case(desk)
     engine = case.app.state.negotiation_engine
-    basis = engine.commands.basis(OWNER, case.peer['member_id'])
+    basis = command_basis(engine.commands, OWNER, case.peer['member_id'])
     calls = []
     def rejected(context):
         calls.append(context)
@@ -38,7 +39,7 @@ def test_a_later_worker_may_safely_regenerate_an_unsent_candidate_from_the_same_
     assert first['state'] == 'RETRY' and not replies(case)
     assert engine.decide_member(OWNER, case.peer['member_id']) is None
     case.clock.value += 6
-    assert engine.commands.basis(OWNER, case.peer['member_id']) == basis
+    assert command_basis(engine.commands, OWNER, case.peer['member_id']) == basis
     def repaired(context):
         calls.append(context)
         return safe_response(context)
@@ -65,7 +66,7 @@ def test_two_request_cap_and_stage_deadline_do_not_become_a_basis_lifetime_cap(d
             holder.update(client=client, opener=opener, clock=clock)
         return holder['client'].call(context)
     case.flows.decide = model
-    basis = engine.commands.basis(OWNER, case.peer['member_id'])
+    basis = command_basis(engine.commands, OWNER, case.peer['member_id'])
     first = engine.decide_member(OWNER, case.peer['member_id'])
     assert first['state'] == 'RETRY' and len(holder['opener'].calls) == 2
     assert holder['client'].last_evidence['request_attempts'] == 2
@@ -74,7 +75,7 @@ def test_two_request_cap_and_stage_deadline_do_not_become_a_basis_lifetime_cap(d
     assert len(holder['opener'].calls) == 2 and not replies(case)
     case.clock.value += 6
     holder['clock'].sleep(6)
-    assert engine.commands.basis(OWNER, case.peer['member_id']) == basis
+    assert command_basis(engine.commands, OWNER, case.peer['member_id']) == basis
     result = engine.decide_member(OWNER, case.peer['member_id'])
     assert result['state'] == 'QUEUED' and len(logical) == 2
     assert len(holder['opener'].calls) == 3, 'The third HTTP request belongs to a later worker attempt, not the failed call'
@@ -83,7 +84,7 @@ def test_two_request_cap_and_stage_deadline_do_not_become_a_basis_lifetime_cap(d
     unchanged_facts(case)
 
 
-def test_backend_rejection_can_be_regenerated_by_run_once_without_new_peer_facts(desk):
+def test_backend_rejection_is_terminal_for_run_once_without_new_peer_facts(desk):
     case = reply_case(desk)
     engine = case.app.state.negotiation_engine
     calls = []
@@ -101,7 +102,7 @@ def test_backend_rejection_can_be_regenerated_by_run_once_without_new_peer_facts
     case.flows.decide = repaired
     engine.run_once()
     case.app.state.dispatcher.run_once()
-    assert len(calls) == 2 and len(replies(case)) == 1 and len(case.native.sent) == 2
+    assert len(calls) == 1 and not replies(case) and len(case.native.sent) == 1
     unchanged_facts(case)
 
 

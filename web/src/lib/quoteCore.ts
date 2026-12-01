@@ -20,10 +20,12 @@ import type {
 export { MAX_PENDING_PER_GROUP } from './quotePortBuffer'
 /** 心跳间隔;超过 2 个心跳没收到任何网关消息视为半开连接,主动断掉走重连 */
 export const HEARTBEAT_MS = 30_000
-/** 断线指数退避:1s→2s→4s→8s→上限 15s;连上后归零 */
+/** 断线指数退避:1s→2s→4s→8s→上限 15s,±20% 抖动;连上后归零 */
 const BACKOFF_MS = [1000, 2000, 4000, 8000, 15000]
-/** 静态表整表拉取失败后的重试退避,同一张表 */
-const STATIC_RETRY_MS = BACKOFF_MS
+const jittered = (attempt: number) => Math.round(BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)] * (0.8 + Math.random() * 0.4))
+/** 网关拒绝令牌(4401)或来源(4403):重连只会带同一令牌再被拒。 */
+export const AUTH_REJECTED_CLOSE = 4401
+export const ORIGIN_REJECTED_CLOSE = 4403
 
 export type { CorePort, PortHandle } from './quotePortBuffer'
 
@@ -41,6 +43,8 @@ export class QuoteCore {
   private authToken = ''
   private userScope = ''
   private authenticated = false
+  /** 当前令牌已被网关拒绝;换新令牌(重新 INIT)前不再重连 */
+  private rejected = false
   private staticGeneration = 0
   private retry = 0
   private reconnects = 0
@@ -123,6 +127,7 @@ export class QuoteCore {
     if (this.authToken !== ids.authToken) {
       this.teardownSocket()
       this.authToken = ids.authToken
+      this.rejected = false; this.retry = 0
       this.staticGeneration++; this.staticState = 'idle'
       this.cancelStaticRetry()
     }
@@ -132,6 +137,7 @@ export class QuoteCore {
       this.wsUrl = ids.wsUrl || defaultWsUrl()
       if (ids.staticBase) this.staticBase = appPath(ids.staticBase)
     }
+    if (this.rejected) st.port.postMessage({ type: 'AUTH_FAILED', at: Date.now() })
     this.ensureSocket()
     this.ensureStatic()
     // 立刻回一条 STAT 当握手:主线程用"收到第一条消息"判定这一级传输层可用(见 quoteClient 的三级降级)
@@ -195,7 +201,7 @@ export class QuoteCore {
   /* ------------------------------------------------------------------ */
 
   private ensureSocket() {
-    if (this.closed || this.ws || this.reconnectTimer || !this.wsUrl) return
+    if (this.closed || this.rejected || this.ws || this.reconnectTimer || !this.wsUrl) return
     this.connect()
   }
 
@@ -222,7 +228,7 @@ export class QuoteCore {
       let m: GatewayInMsg
       try { m = JSON.parse(String(ev.data)) as GatewayInMsg } catch { return } // 脏包丢掉,不影响流
       if (m.op === 'auth') {
-        if (!m.ok) { ws.close(); return }
+        if (!m.ok) { this.rejectAuth(); return }
         this.authenticated = true; this.wsState = 'open'; this.retry = 0
         const groups = [...this.groupRefs.keys()]
         if (groups.length) this.send({op:'sub',groups})
@@ -240,20 +246,30 @@ export class QuoteCore {
     }
     ws.onclose = (ev) => {
       if (this.ws !== ws) return
+      if (ev.code === AUTH_REJECTED_CLOSE) { this.rejectAuth(); return }
       this.ws = null
       this.authenticated = false
       this.wsState = 'closed'
       this.stopHeartbeat()
-      const retryInMs = this.closed || this.ports.size === 0 ? 0 : this.scheduleReconnect()
+      const stop = this.closed || this.ports.size === 0 || ev.code === ORIGIN_REJECTED_CLOSE
+      const retryInMs = stop ? 0 : this.scheduleReconnect()
       this.broadcast({ type: 'CLOSE', at: Date.now(), code: ev.code, reason: ev.reason, retryInMs })
       this.broadcastStat()
     }
   }
 
+  private rejectAuth() {
+    this.teardownSocket()
+    this.rejected = true
+    this.wsState = 'closed'
+    this.broadcast({ type: 'AUTH_FAILED', at: Date.now() })
+    this.broadcastStat()
+  }
+
   /** 返回下一次重连的等待毫秒数 */
   private scheduleReconnect(): number {
-    if (this.closed || this.reconnectTimer) return 0
-    const wait = BACKOFF_MS[Math.min(this.retry, BACKOFF_MS.length - 1)]
+    if (this.closed || this.rejected || this.reconnectTimer) return 0
+    const wait = jittered(this.retry)
     this.retry++
     this.reconnects++
     // 退避而不是固定 3s 狂连:后端没起(另一个 agent 并行开发中)时,这里每 15s 才试一次,控制台不会被刷屏
@@ -338,7 +354,7 @@ export class QuoteCore {
       }
       // 首轮失败也要放行等待者:让主线程拿到空 Map 先渲染,别把页面卡死在"等静态表"
       this.flushStaticWaiters()
-      const wait = STATIC_RETRY_MS[Math.min(this.staticRetry++, STATIC_RETRY_MS.length - 1)]
+      const wait = jittered(this.staticRetry++)
       this.staticTimer = setTimeout(() => { this.staticTimer = null; if (!this.closed) void this.loadStaticAll() }, wait)
     }
   }
@@ -368,7 +384,7 @@ export class QuoteCore {
     else void respond()
   }
 
-  private authHeaders() { return { Authorization:`Bearer ${this.authToken}`, 'X-Auth-Token':this.authToken } }
+  private authHeaders() { return { Authorization:`Bearer ${this.authToken}` } }
 
   private async respondCache(st: PortState, reqId: number, codes?: string[]) {
     const request = this.staticGeneration

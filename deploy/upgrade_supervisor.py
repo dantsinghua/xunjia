@@ -1,12 +1,51 @@
 """Bounded exact-unit installer lifecycle, separate from the recovery worker."""
+import ast
 from pathlib import Path
 import re
 import subprocess
 import time
 
+if __package__:
+    from .sysutil import parse_properties
+else:
+    from sysutil import parse_properties
+
+# Sum of the bounded child steps inside one apply unit (manager.run defaults:
+# five 240s release-preparation steps, two 240s preflight checks, 120s stop and
+# start, 45s health, 180s nginx mount) plus one equally bounded restore path.
+RELEASE_APPLY_SECONDS = 3300
+# Control venv: 900s offline pip install plus venv, pip check, smoke and activation.
+CONTROL_APPLY_SECONDS = 1900
+# Each automatic migration may run DDL up to database_upgrade.DDL_READ_TIMEOUT
+# per statement; allow two such statements plus verification.
+MIGRATION_APPLY_SECONDS = 3900
+MIGRATION_FLAGS = ('automatic_reply_migration', 'automatic_qa_history_migration',
+                   'automatic_physical_index_migration', 'automatic_review_schema_migration',
+                   'automatic_quote_index_migration')
+# 007 builds four indexes on potentially large business tables.
+MIGRATION_WEIGHTS = {'automatic_review_schema_migration': 2}
+
 
 class InstallerNotStopped(RuntimeError):
     pass
+
+
+def apply_budget(capsule_path):
+    """Outer apply-unit timeout derived from the capsule's literal CAPSULE flags."""
+    try:
+        tree = ast.parse(Path(capsule_path).read_bytes())
+        nodes = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == 'CAPSULE' for t in node.targets)]
+        meta = ast.literal_eval(nodes[0]) if len(nodes) == 1 else {}
+    except (OSError, ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    budget = RELEASE_APPLY_SECONDS
+    if meta.get('independent_upgrade_control'):
+        budget += CONTROL_APPLY_SECONDS
+    budget += MIGRATION_APPLY_SECONDS * sum(MIGRATION_WEIGHTS.get(flag, 1) for flag in MIGRATION_FLAGS if meta.get(flag))
+    return budget
 
 
 def validate_unit(unit, status, prefix=None):
@@ -71,7 +110,7 @@ def unit_quiescent(unit, status):
 def unit_status(unit):
     result = subprocess.run(['/usr/bin/systemctl', 'show', unit],
                             capture_output=True, text=True, timeout=10)
-    fields = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    fields = parse_properties(result.stdout)
     if result.returncode and fields.get('LoadState') != 'not-found':
         raise InstallerNotStopped('INSTALLER_STATUS_UNAVAILABLE')
     return fields

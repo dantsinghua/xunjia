@@ -231,16 +231,29 @@ def test_repeated_real_authentication_rejection_has_finite_budget(tmp_path, imme
 
 
 def test_persistent_relogin_network_failure_exhausts_budget_as_network_not_auth(tmp_path, immediate_backoff):
+    # A network-only relogin failure moves to the slow retry cadence instead of stopping the feed.
     save_quote(VALUES,tmp_path)
     calls=[]
     def login(*args): calls.append(True); raise httpx.ReadTimeout('synthetic credential-shaped diagnostic')
     async def session(*args): raise explicit_auth_rejection()
     control=QuoteControl(directory=tmp_path,reader=object(),login=login,session=session)
-    asyncio.run(asyncio.wait_for(control._supervise(snapshot(tmp_path)),2))
+    seen=[]
+    async def run():
+        task=asyncio.create_task(control._supervise(snapshot(tmp_path)))
+        try:
+            deadline=time.monotonic()+4
+            while len(calls)<5 and time.monotonic()<deadline:
+                status=control.status('manager');seen.append((status['collector_state'],status['code'],status['note']))
+                await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+    asyncio.run(asyncio.wait_for(run(),5))
+    assert len(calls)>=5
+    assert not {state for state,_,_ in seen}&{'error','auth_failed'}
+    assert any(state=='retrying' and code=='QUOTE_LOGIN_NETWORK_FAILED' and '每5分钟' in note for state,code,note in seen)
     status=control.status('manager')
-    assert 1 < len(calls) <= 3
-    assert status['collector_state']=='error'
-    assert status['code']=='QUOTE_LOGIN_NETWORK_FAILED'
     assert 'synthetic credential-shaped' not in str(status)
     assert snapshot(tmp_path)['password']==VALUES['password']
 

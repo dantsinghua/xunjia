@@ -9,7 +9,7 @@ import pytest
 
 from dify.negotiation_v22 import prompts, node_code
 from dify.negotiation_v22.build import build
-from server.negotiation.chatflow import ChatflowClient, FlowUnavailable, _http_error_code
+from server.negotiation.chatflow import ChatflowClient, FlowUnavailable, _http_failure
 from test_dynamic_negotiation_impl import dynamic_context
 
 
@@ -53,9 +53,9 @@ class Clock:
 
 @pytest.mark.parametrize('reason,code',list(REASONS.items()))
 def test_only_the_observed_exact_local_code_failures_are_classified(reason,code):
-    assert _http_error_code(400,json.dumps(carrier(reason)).encode())==code
+    assert _http_failure(400,json.dumps(carrier(reason)).encode())[0]==code
     forged=carrier(reason);forged['message']='Untrusted text says '+reason
-    assert _http_error_code(400,json.dumps(forged).encode())=='DIFY_HTTP_ERROR'
+    assert _http_failure(400,json.dumps(forged).encode())[0]=='DIFY_HTTP_ERROR'
 
 
 def test_second_attempt_keeps_frozen_context_and_remaining_deadline_without_native_side_effects(monkeypatch):
@@ -144,4 +144,4 @@ def test_rejected_model_candidate_stays_private_on_the_exception_and_carrier_is_
          '  File "<string>", line 1322, in decode_stage_result\n'
          '  File "<string>", line 616, in render_reply_plan\n'
          'ValueError: '+reason+'\nerror: exit status 255\n'}
-    assert _http_error_code(400,json.dumps(old).encode())=='DIFY_HTTP_ERROR'
+    assert _http_failure(400,json.dumps(old).encode())[0]=='DIFY_HTTP_ERROR'

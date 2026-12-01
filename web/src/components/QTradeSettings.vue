@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, type QtSourceState, type QtSourceInput } from '../api'
+import { pageHidden, pollDelay, useVisiblePoll } from '../lib/polling'
+const props=withDefaults(defineProps<{active?:boolean}>(),{active:true})
 const state=ref<QtSourceState|null>(null)
 const form=reactive({host:'',port:0,username:'',password:'',sender_comp_id:'',target_comp_id:'',
   transport:'tls' as 'tls'|'tcp',plaintext_confirmed:false,server_name:'',ca_file:'',client_cert_file:'',client_key_file:'',
   heartbeat_seconds:60,connect_timeout_seconds:10,encoding:'utf-8',sending_timezone:'Asia/Shanghai',timezone:'Asia/Shanghai',accounts:''})
 const busy=ref(false),error=ref(''),notice=ref(''),dirty=ref(false),loadedRevision=ref('')
-let timer:number|undefined,disposed=false,reader:symbol|undefined
+let disposed=false,reader:symbol|undefined
+// 旧后端不返回 can_manage 时按可维护处理。
+const canManage=computed(()=>state.value?.can_manage!==false)
 const labels:Record<string,string>={stopped:'已停止',connecting:'正在连接',authenticating:'FIX登录中',
   streaming:'持续接收中',recovering:'序号恢复中',retrying:'断线重连中',auth_failed:'认证失效',
   protocol_error:'协议校验失败',configuration_error:'配置不可用',journal:'旧日志供数'}
@@ -32,11 +36,11 @@ async function refresh(reload=false){
     state.value=r.data
     if(reload||!loadedRevision.value)fill(r.data)
     else if(!dirty.value&&loadedRevision.value!==r.data.revision)fill(r.data)
-  }catch(e){if(!disposed&&reader===request)error.value=failure(e instanceof Error?e.message:'QT状态读取失败')}
+  }catch(e){if(!disposed&&reader===request)error.value=failure(e instanceof Error?e.message:'QT状态读取失败'); return false }
   finally{if(reader===request)reader=undefined}
 }
 async function act(kind:'save'|'start'|'stop'|'test'){
-  if(busy.value||!state.value)return
+  if(busy.value||!state.value||!canManage.value)return
   // 操作开始前发出的读取只能代表旧状态，成功或失败都不能再更新表单。
   reader=undefined
   busy.value=true;error.value='';notice.value=''
@@ -70,8 +74,11 @@ async function act(kind:'save'|'start'|'stop'|'test'){
   }catch(e){if(!disposed)error.value=failure(e instanceof Error?e.message:'QT操作失败')}
   finally{busy.value=false}
 }
-onMounted(()=>{void refresh();timer=window.setInterval(()=>void refresh(),3000)})
-onBeforeUnmount(()=>{disposed=true;if(timer)clearInterval(timer);form.password=''})
+// 设置页各面板常驻挂载以保留未保存输入;只有当前面板且标签可见时轮询。
+const poll=useVisiblePoll(()=>refresh(),()=>pollDelay({visibleMs:3000},{hidden:pageHidden(),active:props.active}))
+watch(()=>props.active,active=>{if(active)void poll.now();else poll.reschedule()})
+onMounted(()=>{void refresh();poll.start()})
+onBeforeUnmount(()=>{disposed=true;poll.stop();form.password=''})
 </script>
 <template>
   <section class="qt-source" data-testid="qt-config" aria-labelledby="qt-title">
@@ -86,9 +93,10 @@ onBeforeUnmount(()=>{disposed=true;if(timer)clearInterval(timer);form.password='
         <span>FIX会话：{{ state.fix_session_connected ? '已连接' : '未连接' }}</span>
       </div>
       <p>{{ state.note }}</p>
+      <p v-if="!canManage" role="status" data-testid="qt-readonly">仅配置维护者可修改</p>
       <p v-if="dirty && loadedRevision!==state.revision" class="warning" data-testid="qt-config-conflict">共享配置已更新。你的未保存输入已保留，请重新读取后再提交。</p>
       <form @submit.prevent="act('save')" @input="dirty=true" @change="dirty=true" autocomplete="off">
-        <fieldset :disabled="busy || state.collector_active">
+        <fieldset :disabled="busy || state.collector_active || !canManage">
           <label>供数服务器<input v-model="form.host" name="qt-host" autocomplete="off" placeholder="供应商提供的域名或IP" /></label>
           <label>端口<input v-model.number="form.port" name="qt-port" type="number" min="1" max="65535" /></label>
           <label>FIX登录账号ID（Username）<input v-model="form.username" name="qt-username" autocomplete="off" /></label>
@@ -113,10 +121,10 @@ onBeforeUnmount(()=>{disposed=true;if(timer)clearInterval(timer);form.password='
         <p class="hint">FIX登录账号不等于本方QT号，必须分别填写供应商分配的实际值。新增QT账号由服务端绑定当前登录用户；不能认领他人已绑定的账号，删除文本也不会转移或删除历史绑定。密码不回显、不存入浏览器。</p>
         <p class="hint">手册约定重连后下行序号重置，业务去重独立持久化。只收报价，向FIX仅发送登录、心跳、恢复和注销消息，不发送交易指令。编码、时区与传输方式需与供应商配置一致。</p>
         <div class="controls settings-actions">
-          <button type="submit" class="btn-primary" data-testid="qt-save" :disabled="busy||state.collector_active">保存共享配置</button>
-          <button type="button" class="btn-ghost" data-testid="qt-test" :disabled="busy||!state.configured" @click="act('test')">测试FIX连接</button>
-          <button type="button" class="btn-primary" data-testid="qt-start" :disabled="busy||!state.configured||state.collector_active" @click="act('start')">开启后台供数</button>
-          <button type="button" class="btn-ghost" data-testid="qt-stop" :disabled="busy||!state.collector_active" @click="act('stop')">停止QT供数</button>
+          <button type="submit" class="btn-primary" data-testid="qt-save" :disabled="busy||state.collector_active||!canManage">保存共享配置</button>
+          <button type="button" class="btn-ghost" data-testid="qt-test" :disabled="busy||!state.configured||!canManage" @click="act('test')">测试FIX连接</button>
+          <button type="button" class="btn-primary" data-testid="qt-start" :disabled="busy||!state.configured||state.collector_active||!canManage" @click="act('start')">开启后台供数</button>
+          <button type="button" class="btn-ghost" data-testid="qt-stop" :disabled="busy||!state.collector_active||!canManage" @click="act('stop')">停止QT供数</button>
           <button type="button" class="btn-ghost" data-testid="qt-reload" :disabled="busy" @click="refresh(true)">重新读取共享配置</button>
         </div>
       </form>

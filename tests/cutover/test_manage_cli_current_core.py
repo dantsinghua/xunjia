@@ -60,7 +60,7 @@ def test_cli_cold_migration_and_repeated_migration_create_only_current_tables(tm
 def test_cli_binding_is_read_by_real_me_api_and_repeat_preserves_control_and_preferences(tmp_path, enabled):
     database = migrated(tmp_path)
     arguments = ('bind', '--owner', OWNER, '--account', 'synthetic-cli-account',
-                 '--workbench', 'synthetic-cli-workbench', '--transport', 'mail')
+                 '--workbench', 'synthetic-cli-workbench', '--transport', 'oss')
     assert cli(database, *arguments).returncode == 0
     native = FakeNative()
     app = create_app(submission_guard=lambda _owner:None, database_url='sqlite:///'+str(database),
@@ -72,7 +72,7 @@ def test_cli_binding_is_read_by_real_me_api_and_repeat_preserves_control_and_pre
         assert response.status_code == 200, response.text
         before = response.json()['data']['binding']
         assert before['account_uid'] == 'synthetic-cli-account'
-        assert before['workbench_id'] == 'synthetic-cli-workbench' and before['transport'] == 'mail'
+        assert before['workbench_id'] == 'synthetic-cli-workbench' and before['transport'] == 'oss'
         assert before['bot_enabled'] == 0
         if enabled:
             assert client.post('/api/bot/toggle', json={'status': '正常'}).status_code == 200

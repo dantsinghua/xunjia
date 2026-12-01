@@ -10,6 +10,7 @@ from server.negotiation.prices import InvalidFact
 from server.negotiation.reply_render import render_reply_plan
 from server.negotiation.slots import collect_candidates
 from test_reference_window_policy import OWNER, Desk
+from tests.negotiation_support import store_group
 
 
 def test_current_source_verified_question_lot_can_bind_our_offer_without_confirming_peer_volume(tmp_path):
@@ -44,7 +45,7 @@ def test_current_source_verified_question_lot_can_bind_our_offer_without_confirm
     assert context['group_summary']['reported_volume_wan']=='0'
     assert context['group_summary']['final_confirmed_volume_wan']=='0'
     assert snapshot == original_snapshot
-    assert case.store.group(OWNER,case.group)['target_volume']=='10000', 'Private target is not the source lot'
+    assert store_group(case.store, OWNER,case.group)['target_volume']=='10000', 'Private target is not the source lot'
     for slot in ['peer_quote','peer_volume']:
         with pytest.raises((ValueError,InvalidFact)):
             render_reply_plan(context,{'kind':'REPLY','quote_value':'3.15','question':'NONE',
@@ -178,7 +179,7 @@ def test_requested_lot_is_not_replaced_by_opposite_firm_lot_or_smaller_private_t
     before=deepcopy(context)
     _rendered,body=accept_offer(context)
     assert '500万' in body['text'] and '1000万' not in body['text']
-    assert context==before and case.store.group(OWNER,case.group)['target_volume']=='100'
+    assert context==before and store_group(case.store, OWNER,case.group)['target_volume']=='100'
 
 
 def test_requested_lot_requires_current_unchanged_inbound_source_and_exact_evidence(tmp_path):
@@ -205,7 +206,7 @@ def test_complete_third_party_hypothetical_and_cropped_prefix_never_authorize_ou
         # A may already reject the contradictory ownership. It must never leave a usable request offer.
         assert saved['facts_committed']
         deny_offer(context)
-        assert case.store.group(OWNER,case.group)['summary']['final_confirmed_volume_wan']=='0'
+        assert store_group(case.store, OWNER,case.group)['summary']['final_confirmed_volume_wan']=='0'
 
 
 def test_requested_macro_does_not_authorize_peer_confirmation_execution_or_other_economic_changes(tmp_path):
@@ -235,7 +236,7 @@ def test_clear_addressee_and_quantity_only_questions_mislabeled_quote_are_reject
         assert saved['rejected'] and not saved['accepted']
         assert observations[0].get('validation_error'), 'Contradictory QUOTE must be rejected, never silently rewritten QUESTION'
         assert context['quotes']['bid']['assertion']!='QUESTION'
-        assert case.store.group(OWNER,case.group)['summary']['reported_volume_wan']=='0'
+        assert store_group(case.store, OWNER,case.group)['summary']['reported_volume_wan']=='0'
 
 
 def test_firm_whole_lot_and_a_declaration_followed_by_a_settlement_question_keep_the_original_quote_route(tmp_path):
@@ -248,7 +249,7 @@ def test_firm_whole_lot_and_a_declaration_followed_by_a_settlement_question_keep
         assert '1000万' in body['text'] and '500万' not in body['text']
         assert all(part['role']!='OWN_REQUESTED_QUANTITY_OFFER' for part in rendered['parts'])
         deny_offer(context)
-        assert context==before and case.store.group(OWNER,case.group)['summary']['reported_volume_wan']=='1000'
+        assert context==before and store_group(case.store, OWNER,case.group)['summary']['reported_volume_wan']=='1000'
 
 
 def test_request_role_does_not_revoke_independently_verified_price_when_quantity_is_unknown(tmp_path):

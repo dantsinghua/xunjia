@@ -5,6 +5,7 @@ import pytest
 from server.negotiation.commands import Commands
 from server.negotiation.prices import LimitPolicy, Price
 from server.negotiation.store import Store
+from tests.negotiation_support import command_basis
 class Clock:
     value=1800000000.0
     def __call__(self):return self.value
@@ -14,7 +15,7 @@ class World:
     def __init__(self,path):
         self.clock=Clock()
         self.url='sqlite:///'+str(path)
-        self.store=Store(self.url,clock=self.clock,initialize=True)
+        self.store=Store(self.url,clock=self.clock,initialize=True,allow_unbound_threads=True)
         self.commands=Commands(self.store)
         self.seq=defaultdict(int)
         self.request=0
@@ -50,7 +51,7 @@ class World:
     def queue(self,member,kind='REPLY',basis=None,validator=None,expires=None,request=None):
         self.request+=1
         return self.commands.propose(self.owner,member,
-            basis=basis or self.commands.basis(self.owner,member),
+            basis=basis or command_basis(self.commands, self.owner,member),
             request_id=request or 'request-'+str(self.request),
             proposal={'kind':kind,'text':'synthetic test, never actually sent',
                       'our_price':Price('YIELD','3.14').dump()},

@@ -161,7 +161,7 @@ def test_config_replacement_retains_unbound_history_and_advances_future_binding_
     old = s['repository'].binding_for(OWNER)
     status = s['api'].get('/api/im/mq-config').json()['data']
     response = s['api'].put('/api/im/mq-config', json={'base_url': 'https://replacement.invalid',
-        'config_yaml': '', 'expected_revision': status['revision']})
+        'config_yaml': json.dumps({'key':s['auth'].key,'sm4_key':s['auth'].sm4_key.decode('utf8')}), 'expected_revision': status['revision']})
     assert response.status_code == 200, response.text
     assert s['repository'].binding_for(OWNER) is None
     assert s['repository'].snapshot(OWNER)['groups'] == []

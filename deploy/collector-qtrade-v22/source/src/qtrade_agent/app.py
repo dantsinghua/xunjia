@@ -55,6 +55,7 @@ from .scheduler import Scheduler
 from .settings_secrets import migrate_plaintext as migrate_settings_secrets
 from .store import Store
 from .netprobe import SocketLevelProbe
+from .ossbox.xunjia_sources import ADB_PORT_BASE, XunjiaCollectorSources, adb_serial
 from .sysenv import DockerProxyApplier, WslEnvReader
 from .timesync import Aligner, TimeSync
 from .vault_client import Vault, WinAgentVault, vault_name
@@ -105,7 +106,7 @@ async def _sender_not_wired(acct: Account, native_id: str, text: str) -> bool:
     return False
 
 
-class AgentApp:
+class AgentApp(XunjiaCollectorSources):
     def __init__(self, cfg: AgentConfig, *, db_path: Optional[str] = None, clock: Callable[[], int] = lambda: int(time.time() * 1000),
                  sender: Optional[SendFn] = None, maindb_factory: Optional[Callable[[str, Account], MainDb]] = None,
                  wsl_gateway: Optional[str] = None, containers: Optional[ContainerBackend] = None, adb: Optional[AdbBackend] = None,
@@ -511,10 +512,9 @@ class AgentApp:
                 continue
             if row["state"] == "degraded" and not row.get("self_uid"):
                 continue
-            seq = int(row["seq"])
             out.append(Account(id=row["id"], channel="qidian", state=row["state"], self_uid=row.get("self_uid"), self_nick=row.get("self_nick"),
                                state_code=row.get("state_code"), app_version=row.get("runtime_app_version"),
-                               extra={"adb_serial": row.get("adb_serial") or f"127.0.0.1:{16000 + seq}"}))
+                               extra={"adb_serial": adb_serial(row)}))
         return out
 
     # ------------------------------------------------------------------ 周期任务
@@ -677,7 +677,7 @@ class AgentApp:
 
     async def reconnect_adb(self, row: dict[str, Any]) -> dict[str, Any]:
         """#100 / 04 H06 自愈同一实现:``adb disconnect`` + ``connect``;回真实的 ``adb_state``。"""
-        serial = row.get("adb_serial") or f"127.0.0.1:{16000 + int(row['seq'])}"
+        serial = adb_serial(row)
         await self.runtime._adb.disconnect(serial)
         ok = await self.runtime._adb.connect(serial)
         if ok:
@@ -692,7 +692,7 @@ class AgentApp:
         ``{type:'restart'}``;没人在看只重建 forward、``stream_restarted:false``。
         没装配 ⇒ 只重建 ``adb forward``,如实回 ``stream_restarted:false``(rulings R6-58 (cw))。
         """
-        serial = row.get("adb_serial") or f"127.0.0.1:{16000 + int(row['seq'])}"
+        serial = adb_serial(row)
         port = row.get("stream_port") or (16500 + int(row["seq"]))
         restart = getattr(getattr(self, "stream_backend", None), "restart", None)
         if restart is not None:
@@ -869,8 +869,8 @@ class AgentApp:
         log.info("主机唤醒(last_resume_ms=%d):企点账号 adb 重连 + ensure_root", resume_ms)
         for row in self.store.list_accounts(channel="qidian", state="running"):
             try:
-                await self.runtime._adb.disconnect(f"127.0.0.1:{16000 + int(row['seq'])}")
-                await self.runtime._adb.connect(f"127.0.0.1:{16000 + int(row['seq'])}")
+                await self.runtime._adb.disconnect(f"127.0.0.1:{ADB_PORT_BASE + int(row['seq'])}")
+                await self.runtime._adb.connect(f"127.0.0.1:{ADB_PORT_BASE + int(row['seq'])}")
                 await self.runtime.ensure_root(row)
             except Exception as e:
                 log.warning("唤醒后 %s 重连/提权失败: %s", row["id"], e)
@@ -905,152 +905,6 @@ class AgentApp:
                 log.exception("Dependency-ready account recovery failed; retry after readiness probe")
         self._recovery_task = asyncio.create_task(run(), name="recover")
 
-    def _xunjia_org_config(self, uid):
-        from pathlib import Path
-        return str(Path(self.data_dir) / "organization" / (uid + ".json"))
-
-    def _xunjia_v22_contacts(self, row):
-        if row.get("channel") == "wechat":
-            return {"contacts": self._xunjia_institution_friends(row), "org_state": "unreported"}
-        from .adapters.qidian.contacts import list_private_contacts
-        if row.get("state") != "running" or not row.get("self_uid"):
-            raise RuntimeError("collector_contacts_account_not_running")
-        account = Account(id=row["id"], channel="qidian", state=row["state"], self_uid=row["self_uid"],
-            extra={"adb_serial": row.get("adb_serial") or f"127.0.0.1:{16000 + int(row['seq'])}"})
-        source = self._maindb_for_uid(str(row["self_uid"]), account)
-        if not source.exists():
-            raise RuntimeError("collector_contacts_source_unavailable")
-        contacts = list_private_contacts(source.list_contact_source_rows())
-        from .adapters.qidian.org import OrgReadError, read_account_org
-        if not hasattr(self, "_xunjia_org_cache"):
-            self._xunjia_org_cache = {}
-        try:
-            organization = read_account_org(source, str(row["self_uid"]),
-                self._xunjia_org_config(str(row["self_uid"])), cache=self._xunjia_org_cache)
-        except OrgReadError as exc:
-            organization = {"org_state": exc.state, "org_error": exc.code}
-        return {"contacts": contacts, **organization}
-
-    async def _xunjia_institution_presence(self, row):
-        if row.get("channel") == "wechat":
-            if self.accounts.busy(row["id"]):
-                return {"state": "unknown", "code": "NATIVE_ACCOUNT_OPERATION_IN_PROGRESS"}
-            report = await self.wechat_client.status()
-            native = report.get("wechat", {})
-            chatlog = report.get("chatlog", {})
-            uid = native.get("wxid")
-            if uid and uid != str(row["self_uid"]):
-                return {"state": "offline", "code": "NATIVE_ACCOUNT_CHANGED", "self_uid": uid}
-            if native.get("running") is False or native.get("logged_in") is False:
-                return {"state": "offline", "code": "NATIVE_ACCOUNT_OFFLINE"}
-            ready = (report.get("enabled") is True and native.get("running") is True
-                     and native.get("logged_in") is True and uid == str(row["self_uid"])
-                     and chatlog.get("running") is True and chatlog.get("key_ok") is True)
-            return {"state": "online" if ready else "unknown", "self_uid": uid,
-                    "code": "NATIVE_PRESENCE_CONFIRMED" if ready else "NATIVE_PRESENCE_UNVERIFIED"}
-        from .adapters.qidian.presence import NativePresenceProbe
-        if self.accounts.busy(row["id"]):return {"state":"unknown","code":"NATIVE_ACCOUNT_OPERATION_IN_PROGRESS"}
-        return await NativePresenceProbe(self.qidian_ui,clock=lambda:self.clock()/1000)(row)
-
-    def _xunjia_institution_history_source(self, row):
-        if row.get("state") not in ("running","degraded") or not row.get("self_uid"):
-            raise RuntimeError("collector_history_account_not_running")
-        account=Account(id=row["id"],channel="qidian",state=row["state"],self_uid=row["self_uid"],
-            extra={"adb_serial":row.get("adb_serial") or f"127.0.0.1:{16000+int(row['seq'])}"})
-        return self._maindb_for_uid(str(row["self_uid"]),account)
-
-    async def _xunjia_wechat_directory(self, row):
-        # The session endpoint belongs to the native login, so fence both reads.
-        session_limit = 5000
-        for before in (True, False):
-            presence = await self._xunjia_institution_presence(row)
-            current = self.store.get_account(row["id"])
-            if (presence.get("state") != "online" or not current
-                    or current.get("self_uid") != row.get("self_uid")):
-                raise RuntimeError("collector_directory_native_identity_unverified")
-            if before:
-                sessions = await self.wechat_client.sessions(limit=session_limit)
-        if len(sessions) >= session_limit:
-            error = RuntimeError("WECHAT_DIRECTORY_TRUNCATED")
-            error.code = "WECHAT_DIRECTORY_TRUNCATED"
-            raise error
-        return sessions
-
-    def _xunjia_institution_friends(self, row):
-        if row.get("channel") == "wechat":
-            # Existing WinAgent read endpoint; never starts or logs in an account.
-            future = asyncio.run_coroutine_threadsafe(self._xunjia_wechat_directory(row), self.xunjia_v22_host.loop)
-            sessions = future.result(timeout=30)
-            contacts = []
-            for item in sessions:
-                native = item.get("userName") or item.get("talker") or item.get("native_id") or item.get("id")
-                if not isinstance(native, str) or not native:
-                    continue
-                import base64
-                peer = "wxpeer-" + base64.urlsafe_b64encode(native.encode()).decode("ascii").rstrip("=")
-                contacts.append({"peer_id": peer, "native_id": native,
-                                 "name": str(item.get("nickName") or item.get("remark") or item.get("name") or ("文件传输助手" if native == "filehelper" else native)),
-                                 "kind": "group" if native.endswith("@chatroom") else "private"})
-            return contacts
-        from .adapters.qidian.contacts import list_private_contacts
-        if row.get("state") not in ("running","degraded") or not row.get("self_uid"):
-            raise RuntimeError("collector_contacts_account_not_running")
-        account=Account(id=row["id"],channel="qidian",state=row["state"],self_uid=row["self_uid"],
-            extra={"adb_serial":row.get("adb_serial") or f"127.0.0.1:{16000+int(row['seq'])}"})
-        source=self._maindb_for_uid(str(row["self_uid"]),account)
-        if not source.exists():raise RuntimeError("collector_contacts_source_unavailable")
-        return list_private_contacts(source.list_contact_source_rows())
-
-
-    def _xunjia_institution_media(self, event):
-        import base64
-        import hashlib
-        row = self.store.get_message(event.get("native_message_id"))
-        items = json.loads(row["media_json"]) if row else event.get("media", [])
-        from relay.gateway_paths import MAX_FILE_BYTES
-        attachments, media, blobs = [], [], {}
-        for item in items:
-            descriptor = dict(item)
-            mid = descriptor.get("media_id")
-            stored = self.media.get(mid) if type(mid) is int else None
-            raw = self.media.read_file(mid) if stored and type(stored.get("size")) is int and 0 < stored["size"] <= MAX_FILE_BYTES else None
-            if raw:
-                sha = hashlib.sha256(raw).hexdigest()
-                import mimetypes
-                extension = mimetypes.guess_extension(stored.get("mime") or "") or ".bin"
-                attachment = {"name": descriptor.get("name") or sha + extension, "sha256": sha, "size": len(raw)}
-                if len(raw) <= 2 * 1024 * 1024:
-                    attachment["content_base64"] = base64.b64encode(raw).decode("ascii")
-                else:
-                    blobs[sha] = raw
-                attachments.append(attachment)
-                descriptor.update(state="ready", sha256=sha, size=len(raw))
-            else:
-                descriptor["state"] = stored.get("status", "pending") if stored else "pending"
-            media.append(descriptor)
-        state = "pending" if len(attachments) != len(media) else ("chunked" if blobs else "ready")
-        return {"attachments": attachments, "media": media, "media_state": state, "_media_blobs": blobs}
-
-    async def _configure_xunjia_v22(self) -> None:
-        from .ossbox.institution import InstitutionCollectorHost
-        try:
-            if self.xunjia_v22_host is not None and not isinstance(self.xunjia_v22_host,InstitutionCollectorHost):
-                raise ValueError("legacy_host_requires_explicit_migration")
-            if self.xunjia_v22_host is None:
-                self.xunjia_v22_host=await InstitutionCollectorHost.from_settings(
-                    self.collector_reporting_settings,store=self.store,bus=self.bus,loop=asyncio.get_running_loop(),
-                    data_dir=self.data_dir,legacy_inbox_disabled=lambda:True,
-                    friends_provider=self._xunjia_institution_friends,organization_provider=self._xunjia_v22_contacts,
-                    history_provider=self._xunjia_institution_history_source,presence_provider=self._xunjia_institution_presence,
-                    media_provider=self._xunjia_institution_media,
-                    clock=lambda:self.clock()/1000)
-            await self.xunjia_v22_host.start()
-            self.oss_start_error=""
-        except Exception as exc:
-            self.oss_start_error=getattr(exc,"reason","institution_collector_configuration_unavailable")
-            self.collector_reporting_settings.state="error"
-            log.error("Institution collector unavailable")
-
     async def stop(self) -> None:
         """与 ``open``/``start`` 对称地收:先停计时(不再起新轮)→ 停投递器/工作流 → 断适配器连接 → 关总线 → 关库。"""
         self._recovery_enabled = False
@@ -1064,7 +918,7 @@ class AgentApp:
             self._started = False
         host = getattr(self, "xunjia_v22_host", None)
         if host is not None:
-            await host.stop()
+            await self._stop_quietly(host.stop(), "机构采集宿主")
         await self._stop_quietly(self.webhooks.stop(), "webhook 投递器")
         for run_id, t in list(getattr(self.workflows, "tasks", {}).items()):
             t.cancel()

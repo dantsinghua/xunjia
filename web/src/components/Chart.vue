@@ -2,8 +2,10 @@
 /** 轻量 SVG 图表:柱状 / 折线 / 散点。供智能问答出图,无三方依赖。 */
 import { computed } from 'vue'
 import type { ChartSpec } from '../lib/types'
+import { finiteValues, sanitizeChart } from '../lib/chartSpec'
 
 const props = defineProps<{ spec: ChartSpec }>()
+const safe = computed(() => sanitizeChart(props.spec))
 
 const W = 560, H = 260, PAD_L = 46, PAD_R = 16, PAD_T = 28, PAD_B = 40
 const plotW = W - PAD_L - PAD_R
@@ -30,16 +32,16 @@ function yAxis(bounds: Bounds) {
 
 /* ---- bar ---- */
 const bar = computed(() => {
-  const s = props.spec
-  if (s.type !== 'bar' || !s.categories || !s.series) return null
-  const all = s.series.flatMap(se => se.data)
+  const s = safe.value?.spec, series = safe.value?.series
+  if (s?.type !== 'bar' || !s.categories || !series) return null
+  const all = finiteValues(series.flatMap(se => se.data))
   const lo = Math.min(...all), hi = Math.max(...all)
   // 数值都为正且彼此接近(如各渠道 YTM 都在 2.2 附近)时不强制 0 基线,否则差异不可见
   const zoom = lo > 0 && (hi - lo) < hi * 0.35
   const min = zoom ? lo - (hi - lo || hi * 0.1) * 0.6 : Math.min(0, lo)
   const max = hi
   const { yOf, ticks } = yAxis({ min, max })
-  const n = s.categories.length, groups = s.series.length
+  const n = s.categories.length, groups = series.length
   const groupW = plotW / n
   const barW = Math.min(46, groupW / (groups + 0.6))
   const baseline = (min <= 0 && max >= 0) ? 0 : min
@@ -48,11 +50,12 @@ const bar = computed(() => {
     const gx = PAD_L + i * groupW + (groupW - barW * groups) / 2
     return {
       cat, x: PAD_L + i * groupW + groupW / 2,
-      rects: s.series!.map((se, j) => {
+      rects: series.flatMap((se, j) => {
         const v = se.data[i]
+        if (v == null) return []
         const yv = yOf(v)
         const y = Math.min(yv, yBase), h = Math.max(2, Math.abs(yBase - yv))
-        return { x: gx + j * barW, y, w: barW - 3, h, color: se.color || COLORS[j % COLORS.length], v }
+        return [{ x: gx + j * barW, y, w: barW - 3, h, color: se.color || COLORS[j % COLORS.length], v }]
       }),
     }
   })
@@ -61,14 +64,14 @@ const bar = computed(() => {
 
 /* ---- line ---- */
 const line = computed(() => {
-  const s = props.spec
-  if (s.type !== 'line' || !s.categories || !s.series) return null
-  const all = s.series.flatMap(se => se.data)
+  const s = safe.value?.spec, series = safe.value?.series
+  if (s?.type !== 'line' || !s.categories || !series) return null
+  const all = finiteValues(series.flatMap(se => se.data))
   const { yOf, ticks } = yAxis(niceBounds(all))
   const n = s.categories.length
   const xOf = (i: number) => PAD_L + (n === 1 ? plotW / 2 : i * plotW / (n - 1))
-  const lines = s.series.map((se, j) => {
-    const dots = se.data.map((v, i) => ({ x: xOf(i), y: yOf(v) }))
+  const lines = series.map((se, j) => {
+    const dots = se.data.flatMap((v, i) => v == null ? [] : [{ x: xOf(i), y: yOf(v) }])
     const points = dots.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')
     return { name: se.name, color: se.color || COLORS[j % COLORS.length], points, dots }
   })
@@ -79,8 +82,8 @@ const line = computed(() => {
 
 /* ---- scatter ---- */
 const scatter = computed(() => {
-  const s = props.spec
-  if (s.type !== 'scatter' || !s.points) return null
+  const s = safe.value?.spec
+  if (s?.type !== 'scatter' || !s.points) return null
   const xs = s.points.map(p => p.x), ys = s.points.map(p => p.y)
   const bx = niceBounds(xs), { yOf, ticks: yticks } = yAxis(niceBounds(ys))
   const xr = (bx.max - bx.min) || 1
@@ -102,7 +105,8 @@ function fmt(v: number): string {
 <template>
   <div class="chart">
     <div v-if="spec.title" class="chart-title">{{ spec.title }}</div>
-    <svg :viewBox="`0 0 ${W} ${H}`" class="svg" preserveAspectRatio="xMidYMid meet">
+    <p v-if="!safe" class="chart-empty" role="status">图表数据为空或格式无法识别，未绘制。</p>
+    <svg v-else :viewBox="`0 0 ${W} ${H}`" class="svg" preserveAspectRatio="xMidYMid meet">
       <g v-for="(t, i) in verticalTicks" :key="spec.type + i">
         <line :x1="PAD_L" :y1="t.y" :x2="W - PAD_R" :y2="t.y" stroke="rgba(176, 28, 36,.1)" />
         <text :x="PAD_L - 8" :y="t.y + 3" text-anchor="end" class="axis">{{ t.val }}</text>
@@ -136,8 +140,8 @@ function fmt(v: number): string {
       </template>
     </svg>
 
-    <div v-if="spec.series && spec.series.length > 1" class="legend">
-      <span v-for="(se, i) in spec.series" :key="i" class="lg">
+    <div v-if="safe && safe.series.length > 1" class="legend">
+      <span v-for="(se, i) in safe.series" :key="i" class="lg">
         <span class="sw" :style="{ background: se.color || COLORS[i % COLORS.length] }" />{{ se.name }}
       </span>
     </div>
@@ -157,5 +161,6 @@ function fmt(v: number): string {
 .pt-label { font-family: var(--font-ui); font-size: 10px; fill: #5C5148; }
 .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 6px; font-size: 11.5px; color: #6E6258; }
 .legend .sw { display: inline-block; width: 12px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+.chart-empty { margin: 8px 0; font-size: 12px; color: #A89C90; }
 .axis-labels { display: flex; gap: 16px; margin-top: 4px; font-size: 10.5px; color: #A89C90; }
 </style>

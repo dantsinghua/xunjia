@@ -2,7 +2,7 @@
 
 生产入口：`server.app:create_app`；业务核心：`server/negotiation/`；传输：`its-relay-path-v1`。
 不保留旧业务后台、双通道邮件回退、本地队列协调器或旧 Dify Agent 流程。
-当前模型源码为 `dify/negotiation_v22/`，导出到 `chatflow_0153/v22-*.yml` 和 `chatflow_1171/v22-*.yml`。
+当前模型源码为 `dify/negotiation_v22/`，导出到 `chatflow_0153/v22-*.yml`、`chatflow_1171/v22-*.yml` 和现场 `site_workflows/*.yml`；六份文件统一由 `python -m dify.negotiation_v22.build` 重新生成（现场模型用 `dify/site_workflows/build.py --provider/--model` 参数）。
 
 更换工作台、企点号或实质改变机构连接配置时，清空该工作区旧询价、暂停、发送及未知结果状态，建立全新账号上下文。
 不会迁移或重发旧任务；原生企点聊天记录不被删除，新号历史按新号读取。
@@ -13,3 +13,7 @@
 BP边界由服务端估值折算，初始收益率不与谈价边界作提交比较。
 
 运行验收必须分别核对完整回归、当前绑定与后台、真实企点发送与回执；不能用目录在线代替消息链路验收。
+
+BP边界按方向取整到0.01：我方BUY为最低可接受收益率向上取整，SELL为最高可接受收益率向下取整。对手收益率按原精度保存（最多4位小数）比较，只有我方对外报价按0.01 tick；初始收益率超过tick精度直接拒绝。
+分析连续失败达到上限（默认5次）转 `FAILED_REVIEW`，由本人在线程上「跳过/标记已读」；回复任务失败按指数退避（最长60秒），达到上限转人工。超时未回执的 PENDING 命令转 UNKNOWN 进入人工裁决；被拒入站保留完整信封可重放。
+

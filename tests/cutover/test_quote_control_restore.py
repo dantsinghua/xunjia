@@ -12,7 +12,8 @@ CREDS={'account':'synthetic-market','cookie':'sid=synthetic-cookie','sid':'synth
 def revision_body(control, body=None):
     return {**(body or {}),'expected_revision':control.status('manager')['revision']}
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path,monkeypatch):
+    monkeypatch.setenv('XUNJIA_DIFY_MAINTAINERS','manager')
     seen={'probe':0,'session':0,'closed':0}
     async def probe(values):
         seen['probe']+=1
@@ -31,10 +32,15 @@ def test_auth_required(setup,method,path,body):
     c,_,_,_=setup
     assert c.request(method,path,json=body).status_code==401
 @pytest.mark.parametrize('method,path',[('PUT','/api/im/quote'),('POST','/api/im/quote/test'),('POST','/api/im/quote/start'),('POST','/api/im/quote/stop')])
-def test_any_signed_in_user_can_change_shared_source(setup,method,path):
+def test_only_maintainer_can_change_shared_source(setup,method,path):
     c,control,headers,_=setup
     save_quote(CREDS,control.directory)
+    before=snapshot(control.directory)
     result=c.request(method,path,json=revision_body(control,CREDS if method=='PUT' else {}),headers=headers['viewer'])
+    assert result.status_code==403, result.text
+    assert result.json()=={'ok':False,'hint':'仅配置维护者可以修改共享连接配置'}
+    assert snapshot(control.directory)==before
+    result=c.request(method,path,json=revision_body(control,CREDS if method=='PUT' else {}),headers=headers['manager'])
     assert result.status_code==200, result.text
 def test_save_public_flags_blank_retains_no_autostart(setup):
     c,control,headers,seen=setup
@@ -86,7 +92,8 @@ def test_every_user_sees_account_but_not_secrets(setup):
     c,control,headers,_=setup;save_quote(CREDS,control.directory)
     r=c.get('/api/im/quote',headers=headers['viewer'])
     assert r.status_code==200 and r.json()['data']['account']==CREDS['account']
-    assert 'can_manage' not in r.json()['data']
+    assert r.json()['data']['can_manage'] is False
+    assert c.get('/api/im/quote',headers=headers['manager']).json()['data']['can_manage'] is True
     for key in ('cookie','sid','device_id'):assert CREDS[key] not in r.text
 def test_configured_credentials_survive_new_controller(tmp_path):
     save_quote(CREDS,tmp_path)

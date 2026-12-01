@@ -7,7 +7,7 @@ import pytest
 
 from server.negotiation.reply_render import render_reply_plan
 from server.negotiation.engine import Engine
-from server.negotiation.chatflow import _http_error_code
+from server.negotiation.chatflow import _http_failure
 from dify.negotiation_v22.prompts import select_system_prompt
 from dify.negotiation_v22.build import build
 from test_literal_fact_binding_impl import current
@@ -86,5 +86,5 @@ def test_nonquote_own_value_rejection_can_carry_the_actual_invalid_draft_without
     try:scope['main'](json.dumps(candidate),json.dumps(ctx))
     except ValueError:
         body={'code':'invalid_param','status':400,'message':'Run failed: '+traceback.format_exc()+'error: exit status 255\n'}
-        assert _http_error_code(400,json.dumps(body).encode())=='DIFY_MODEL_CONTRACT_OWN_QUOTE'
+        assert _http_failure(400,json.dumps(body).encode())[0]=='DIFY_MODEL_CONTRACT_OWN_QUOTE'
     else:pytest.fail('Nonquote cannot become an actual quote through a private error envelope')

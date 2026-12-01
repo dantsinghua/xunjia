@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 
 from .file_gateway import FileGatewayClient, FileGatewayError, GatewayAuth, NoRedirect
+from .site_egress import redirect_tcp
 
 
 TLS_FIELDS = ("client_cert_file", "client_key_file", "ca_file")
@@ -82,13 +83,8 @@ def pinned_opener(config, *, context=None):
 
     def factory(connection_class):
         def connection(target, **kwargs):
-            result = connection_class(target, **kwargs)
-            original = result._create_connection
-
-            def connect(destination, *args, **kw):
-                return original((address if destination[0] == host else destination[0], destination[1]), *args, **kw)
-            result._create_connection = connect
-            return result
+            return redirect_tcp(connection_class(target, **kwargs),
+                                lambda destination: (address if destination[0] == host else destination[0], destination[1]))
         return connection
 
     class HTTP(urllib.request.HTTPHandler):

@@ -69,17 +69,26 @@ def test_multiple_pending_packages_are_rejected_before_consumption(installation,
 
 @pytest.mark.parametrize('enabled',[None,False,True])
 def test_reconstructed_controller_preserves_explicit_schedule_and_legacy_midnight_default(installation,monkeypatch,enabled):
+    if enabled is None:
+        # The default job has its own identity and still requires channel admission.
+        channel = installation.prefix / 'config/upgrade-channel.json'
+        settings = json.loads(channel.read_text())
+        settings['operators'] = list(dict.fromkeys([*settings['operators'], 'system']))
+        channel.write_text(json.dumps(settings))
     if enabled is not None:installation.store.set('schedule',{'enabled':enabled,'owner':'operator'})
     now=datetime(2026,11,3,0,1,tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
     calls=[]
     monkeypatch.setattr('server.upgrade_control.subprocess.run',lambda argv,**kwargs:(calls.append(argv) or SimpleNamespace(returncode=0)))
     restarted=UpgradeControl(installation.prefix)
-    assert schedule(restarted.store())['enabled'] is (enabled is not False)
+    # Only an operator's explicit opt-in enables the midnight run; no choice means disabled.
+    assert schedule(restarted.store())['enabled'] is ((enabled is not False))
+    # The scheduler rechecks the wall clock after acquiring the upgrade lock.
+    monkeypatch.setattr("server.upgrade_schedule.time", SimpleNamespace(time=lambda: now))
     tick(restarted,now);tick(UpgradeControl(installation.prefix),now)
-    assert len(calls)==int(enabled is True)
+    assert len(calls)==int((enabled is not False))
     with restarted.store().db() as db:
-        assert db.execute('SELECT COUNT(*) FROM job').fetchone()[0]==int(enabled is True)
-    if enabled:
+        assert db.execute('SELECT COUNT(*) FROM job').fetchone()[0]==int((enabled is not False))
+    if enabled is not False:
         assert restarted.store().get('scheduled_day')=='2026-11-03'
     else:assert restarted.store().get('scheduled_day') is None
 
@@ -94,8 +103,17 @@ def test_boot_recovery_of_consumed_job_never_downloads_again(installation,monkey
     monkeypatch.setattr(supervisor,'unit_quiescent',lambda *args:True)
     calls=[];monkeypatch.setattr(worker,'stop_installer',lambda unit,prefix:calls.append((unit,prefix)))
     gateway=DownloadGateway(b'never-redownload');worker_gateway(monkeypatch,gateway)
-    UpgradeControl(installation.prefix).resume();UpgradeControl(installation.prefix).resume()
+    UpgradeControl(installation.prefix).resume()
     assert gateway.downloads==0 and installation.store.latest()['state']==expected
+    UpgradeControl(installation.prefix).resume()
+    if phase == 'downloading':
+        closed = installation.store.latest()
+        detail = json.loads(closed["result"])
+        assert (closed["state"], closed["code"]) == ("failed", "UPGRADE_DOWNLOAD_INTERRUPTED_NO_INSTALL")
+        assert (detail["phase"], detail["rollback"], detail["reconciled"], detail["code"]) == (
+            "downloading", "not_needed", "download_only_no_install", "UPGRADE_INTERRUPTED_BEFORE_SWITCH")
+    else:
+        assert gateway.downloads==0 and installation.store.latest()['state']==expected
     # DPR02 permits bounded retries of the same known install recovery.
     assert len(calls)==2*int(phase=='installing')
     assert installation.store.latest()['id']==identity

@@ -6,7 +6,6 @@ apply. No grants, database creation, deletion or cross-schema writes occur.
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
-import fcntl
 import hashlib
 import json
 import math
@@ -21,10 +20,11 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import atomic_json, fsync_dir, read_env
-from database_upgrade import connection_options, verify_server, migration_connection, query, execute, safe_failure
+from database_upgrade import (connection_options, verify_server, migration_connection, query, execute, safe_failure,
+                              landed_after_failure, DDL_READ_TIMEOUT)
+from sysutil import DATABASE, exclusive_lock
 
 
-DATABASE = 'xunjia_business'
 SOURCE_TABLES = {'qa_session': 'xj2_qa_session', 'qa_turn': 'xj2_qa_turn',
                  'qa_history_meta': 'xj2_qa_meta', 'qa_history_import': 'xj2_qa_import'}
 SCHEMA = {
@@ -56,6 +56,7 @@ PUBLIC_ERROR_CODES = frozenset({
     'QA_HISTORY_DDL_OUTCOME_UNKNOWN',
     'QA_HISTORY_DDL_PERMISSION_DENIED',
     'QA_HISTORY_DDL_REQUIRES_DBA_RECONCILIATION',
+    'QA_HISTORY_DDL_VERIFIED_AFTER_TIMEOUT_RETRY',
     'QA_HISTORY_IMPORT_COUNT_MISMATCH',
     'QA_HISTORY_INDEX_INCOMPATIBLE',
     'QA_HISTORY_JOURNAL_IDENTITY_MISMATCH',
@@ -96,7 +97,7 @@ def encoded(value):
 def table(name):
     if name not in SCHEMA:
         raise MigrationError('QA_HISTORY_TABLE_OUTSIDE_MIGRATION')
-    return '`xunjia_business`.`'+name+'`'
+    return '`'+DATABASE+'`.`'+name+'`'
 
 
 def statements():
@@ -105,11 +106,15 @@ def statements():
     result = [part.strip() for part in text.split(';') if part.strip()]
     if len(result) != len(SCHEMA):
         raise MigrationError('QA_HISTORY_SCHEMA_SOURCE_INVALID')
+    qualified = {}
     for name, sql in zip(SCHEMA, result):
-        if (not sql.startswith('CREATE TABLE IF NOT EXISTS '+table(name)+' (')
-                or re.search(r'\b(DROP|TRUNCATE|ALTER|GRANT|INSERT|DELETE|UPDATE|REPLACE|SELECT|REFERENCES)\b',sql,re.I)):
+        head = 'CREATE TABLE IF NOT EXISTS `'+name+'` ('
+        if (not sql.startswith(head) or '.' in sql.split('(',1)[0] or DATABASE.lower() in sql.lower()
+                or re.search(r'\b(DROP|TRUNCATE|ALTER|GRANT|INSERT|DELETE|UPDATE|REPLACE|SELECT|REFERENCES|USE)\b',sql,re.I)):
             raise MigrationError('QA_HISTORY_SCHEMA_SOURCE_INVALID')
-    return dict(zip(SCHEMA,result))
+        # The source names no database; execution stays qualified to the verified one.
+        qualified[name] = 'CREATE TABLE IF NOT EXISTS '+table(name)+' ('+sql[len(head):]
+    return qualified
 
 
 def inspect(connection):
@@ -151,6 +156,11 @@ def inspect(connection):
 def write(connection, sql, args=()):
     with closing(connection.cursor()) as cursor:
         cursor.execute(sql, args)
+
+
+def write_many(connection, sql, rows):
+    with closing(connection.cursor()) as cursor:
+        cursor.executemany(sql, rows)
 
 
 def verify_writes(connection):
@@ -231,6 +241,123 @@ def source_summary(source):
     return {'sha256':digest.hexdigest(),'counts':counts}
 
 
+MUTABLE = {'xj2_qa_session': {'title','updated_at'}, 'xj2_qa_turn': {'id','state','result','updated_at'},
+           'xj2_qa_meta': {'value'}, 'xj2_qa_import': set()}
+
+
+def _hashes(name, value, identity_keys):
+    fields={k:value[k] for k in MUTABLE[name]}
+    if name=='xj2_qa_turn':fields={'fact':[value[k] for k in ('id','state','result')], 'updated_at':value['updated_at']}
+    fields['identity']={k:value[k] for k in identity_keys}
+    return {k:hashlib.sha256(encoded(v).encode()).hexdigest() for k,v in fields.items()}
+
+
+def _marker_prefix(source):
+    """`sqlite2:<source>:<table>:<identity>:` of a reserved per-row baseline marker."""
+    parts=source.split(':',4)
+    return ':'.join(parts[:4])+':' if len(parts)==5 and parts[0]=='sqlite2' else None
+
+
+class TargetSnapshot:
+    """One bulk read per table; lookups and buffered writes then stay in memory.
+
+    The in-memory state is updated exactly as the per-row statements would have
+    changed the target, so later rows observe the same values as before.
+    """
+    def __init__(self, connection, present, *, apply):
+        self.rows={};self.requests={};self.prefixes={}
+        self.imports='xj2_qa_import' in present
+        for name in SCHEMA:
+            if name not in present:continue
+            key=next(iter(SCHEMA[name]))
+            rows=query(connection,'SELECT * FROM '+table(name)+(' FOR UPDATE' if apply else ''))
+            self.rows[name]={row[key]:row for row in rows}
+        for row in self.rows.get('xj2_qa_turn',{}).values():
+            self.requests[(row['owner'],row['request_id'])]=row
+        for source in self.rows.get('xj2_qa_import',{}):
+            prefix=_marker_prefix(source)
+            if prefix:self.prefixes.setdefault(prefix,set()).add(source)
+        self.updates={name:[] for name in SCHEMA};self.inserts={name:[] for name in SCHEMA}
+        self.deleted=[]
+
+    def present(self, name):
+        return name in self.rows
+
+    def marker(self, source):
+        return self.rows.get('xj2_qa_import',{}).get(source)
+
+    def existing(self, name, row):
+        if name not in self.rows:return None
+        found=self.rows[name].get(row[next(iter(SCHEMA[name]))])
+        if found is None and name=='xj2_qa_turn':
+            # Explicit retry changes the attempt ID, not owner/request identity.
+            found=self.requests.get((row['owner'],row['request_id']))
+        return found
+
+    def baseline(self, prefix):
+        result={}
+        for source in self.prefixes.get(prefix,()):
+            field,value=source[len(prefix):].split(':',1)
+            result[field]=value
+        return result
+
+    def _index(self, name, row):
+        self.rows[name][row[next(iter(SCHEMA[name]))]]=row
+        if name=='xj2_qa_turn':self.requests[(row['owner'],row['request_id'])]=row
+        if name=='xj2_qa_import':
+            prefix=_marker_prefix(row['source'])
+            if prefix:self.prefixes.setdefault(prefix,set()).add(row['source'])
+
+    def update(self, name, existing, merged):
+        key=next(iter(SCHEMA[name]))
+        self.updates[name].append(tuple(merged[k] for k in SCHEMA[name])+(existing[key],))
+        self.rows[name].pop(existing[key],None)
+        if name=='xj2_qa_turn':self.requests.pop((existing['owner'],existing['request_id']),None)
+        self._index(name,dict(merged))
+
+    def insert(self, name, row):
+        self.inserts[name].append(tuple(row[k] for k in SCHEMA[name]))
+        self._index(name,dict(row))
+
+    def replace_markers(self, prefix, markers):
+        for source in self.prefixes.pop(prefix,set()):
+            self.rows['xj2_qa_import'].pop(source,None)
+            self.deleted.append((source,))
+        for source,session_id in markers:
+            self.insert('xj2_qa_import',{'source':source,'session_id':session_id,'imported_at':time.time()})
+
+    def flush(self, connection):
+        for name,columns in SCHEMA.items():
+            key=next(iter(columns))
+            if self.updates[name]:
+                write_many(connection,'UPDATE '+table(name)+' SET '+','.join('`'+k+'`=%s' for k in columns)+
+                           ' WHERE `'+key+'`=%s',self.updates[name])
+            if name=='xj2_qa_import' and self.deleted:
+                write_many(connection,'DELETE FROM '+table(name)+' WHERE source=%s',self.deleted)
+            if self.inserts[name]:
+                write_many(connection,'INSERT INTO '+table(name)+' ('+','.join('`'+k+'`' for k in columns)+') VALUES ('+
+                           ','.join('%s' for _ in columns)+')',self.inserts[name])
+
+
+def _merge(name, row, existing, baseline, current_hashes, identity_keys):
+    """Three-way merge of a previously imported row; conflicts fail closed."""
+    if (existing is None or any(existing[k]!=row[k] for k in identity_keys)
+            or baseline.get('identity', current_hashes['identity']) != current_hashes['identity']):
+        raise MigrationError('QA_HISTORY_PREVIOUS_IMPORT_IDENTITY_CHANGED')
+    merged=dict(row)
+    target_hashes=_hashes(name,existing,identity_keys)
+    for field in current_hashes:
+        if field=='identity':continue
+        keys=('id','state','result') if field=='fact' else (field,)
+        if current_hashes[field]==target_hashes[field] or target_hashes[field]==baseline.get(field):continue
+        if current_hashes[field]==baseline.get(field):
+            for part in keys:merged[part]=existing[part]
+        elif field=='updated_at' and name=='xj2_qa_session':merged[field]=max(row[field],existing[field])
+        elif field=='value' and name=='xj2_qa_meta':merged[field]=min(row[field],existing[field])
+        else:raise MigrationError('QA_HISTORY_SQLITE_TARGET_CONFLICT')
+    return merged
+
+
 def transfer(connection, source, present, source_identity, *, apply=False, legacy_baseline=None):
     """Exact comparisons precede inserts; markers allow legitimate later edits.
 
@@ -238,88 +365,47 @@ def transfer(connection, source, present, source_identity, *, apply=False, legac
     owner and immutable identity must still match. Unmarked conflicts fail closed.
     """
     counts={name:0 for name in SCHEMA};missing=0;unmarked=0
-    source_prefix = None
+    target=TargetSnapshot(connection,present,apply=apply)
+    source_prefix='sqlite2:'+hashlib.sha256(source_identity.encode()).hexdigest()[:16]+':'
     for name,row in source_rows(source):
-        key=next(iter(SCHEMA[name]));columns=list(row)
-        digest=hashlib.sha256(encoded([name,row]).encode()).hexdigest()
-        marker='sqlite:'+source_identity+':'+name+':'+digest
-        imported=None
+        key=next(iter(SCHEMA[name]))
+        identity_keys=set(row)-MUTABLE[name]
+        marker='sqlite:'+source_identity+':'+name+':'+hashlib.sha256(encoded([name,row]).encode()).hexdigest()
         stable = [row.get('owner'), row['request_id']] if name=='xj2_qa_turn' else row[key]
-        if source_prefix is None:
-            source_prefix = 'sqlite2:' + hashlib.sha256(source_identity.encode()).hexdigest()[:16] + ':'
         prefix=source_prefix+name.removeprefix('xj2_qa_')+':'+hashlib.sha256(encoded(stable).encode()).hexdigest()[:32]+':'
-        baseline={}
-        if 'xj2_qa_import' in present:
-            imported=query(connection,'SELECT source FROM '+table('xj2_qa_import')+' WHERE source=%s',(marker,),one=True)
-            if not imported:
-                for saved in query(connection,'SELECT source FROM '+table('xj2_qa_import')+' WHERE source LIKE %s',(prefix+'%',)):
-                    field, value=saved['source'][len(prefix):].split(':',1)
-                    baseline[field]=value
-        existing=query(connection,'SELECT * FROM '+table(name)+' WHERE `'+key+'`=%s'+(' FOR UPDATE' if apply else ''),
-                       (row[key],),one=True) if name in present else None
-        if name=='xj2_qa_turn' and existing is None and name in present:
-            # Explicit retry changes the attempt ID, not owner/request identity.
-            existing=query(connection,'SELECT * FROM '+table(name)+' WHERE owner=%s AND request_id=%s'+
-                           (' FOR UPDATE' if apply else ''),(row['owner'],row['request_id']),one=True)
-        mutable=({'title','updated_at'} if name=='xj2_qa_session' else
-                 {'id','state','result','updated_at'} if name=='xj2_qa_turn' else {'value'} if name=='xj2_qa_meta' else set())
-        def hashes(value):
-            fields={k:value[k] for k in mutable}
-            if name=='xj2_qa_turn':fields={'fact':[value[k] for k in ('id','state','result')], 'updated_at':value['updated_at']}
-            fields['identity']={k:value[k] for k in set(row)-mutable}
-            return {k:hashlib.sha256(encoded(v).encode()).hexdigest() for k,v in fields.items()}
-        current_hashes = None
-        if not baseline and existing is not None and 'xj2_qa_import' in present:
+        imported=target.imports and target.marker(marker) is not None
+        baseline=target.baseline(prefix) if target.imports and not imported else {}
+        existing=target.existing(name,row)
+        current_hashes=_hashes(name,row,identity_keys)
+        if not baseline and existing is not None and target.imports:
             previous_marker='sqlite:'+source_identity+':'+name+':'+hashlib.sha256(encoded([name,existing]).encode()).hexdigest()
             if imported:
-                current_hashes = hashes(row)
-                baseline = current_hashes
-            elif query(connection,'SELECT source FROM '+table('xj2_qa_import')+' WHERE source=%s',(previous_marker,),one=True):baseline=hashes(existing)
+                baseline=current_hashes
+            elif target.marker(previous_marker) is not None:
+                baseline=_hashes(name,existing,identity_keys)
             elif legacy_baseline:
-                saved=legacy_baseline(name,row)
-                if saved is not None:baseline=hashes(saved)
-        if current_hashes is None:
-            current_hashes = hashes(row)
+                saved=legacy_baseline(name,row,target.marker)
+                if saved is not None:baseline=_hashes(name,saved,identity_keys)
         if not imported or baseline!=current_hashes:unmarked+=1
-        merged=dict(row)
         if baseline or imported:
-            if (existing is None or any(existing[k]!=row[k] for k in set(row)-mutable)
-                    or baseline.get('identity', current_hashes['identity']) != current_hashes['identity']):
-                raise MigrationError('QA_HISTORY_PREVIOUS_IMPORT_IDENTITY_CHANGED')
-            target_hashes=hashes(existing)
-            for field in current_hashes:
-                if field=='identity':continue
-                keys=('id','state','result') if field=='fact' else (field,)
-                if current_hashes[field]==target_hashes[field] or target_hashes[field]==baseline.get(field):continue
-                if current_hashes[field]==baseline.get(field):
-                    for part in keys:merged[part]=existing[part]
-                elif field=='updated_at' and name=='xj2_qa_session':merged[field]=max(row[field],existing[field])
-                elif field=='value' and name=='xj2_qa_meta':merged[field]=min(row[field],existing[field])
-                else:raise MigrationError('QA_HISTORY_SQLITE_TARGET_CONFLICT')
-            if apply and merged!=existing:
-                write(connection,'UPDATE '+table(name)+' SET '+','.join('`'+k+'`=%s' for k in columns)+' WHERE `'+key+'`=%s',
-                      tuple(merged[k] for k in columns)+(existing[key],))
+            merged=_merge(name,row,existing,baseline,current_hashes,identity_keys)
+            if apply and merged!=existing:target.update(name,existing,merged)
         elif existing is not None and name=='xj2_qa_meta':
-            if apply and row['value']<existing['value']:
-                write(connection,'UPDATE '+table(name)+' SET value=%s WHERE `key`=%s',(row['value'],row['key']))
+            if apply and row['value']<existing['value']:target.update(name,existing,{**existing,'value':row['value']})
         elif existing is not None and any(existing[k]!=row[k] for k in row):
             raise MigrationError('QA_HISTORY_SQLITE_TARGET_CONFLICT')
         elif existing is None:
             missing+=1
-            if apply:
-                write(connection,'INSERT INTO '+table(name)+' ('+','.join('`'+k+'`' for k in columns)+') VALUES ('+
-                      ','.join('%s' for _ in columns)+')',tuple(row[k] for k in columns))
+            if apply:target.insert(name,row)
         if apply:
             sid = row.get('session_id', row.get('id', '')) if name != 'xj2_qa_meta' else ''
-            insert_marker = 'INSERT INTO '+table('xj2_qa_import')+' (source,session_id,imported_at) VALUES(%s,%s,%s)'
-            if not imported:
-                write(connection, insert_marker, (marker, sid, time.time()))
             # Reserved, bounded per-row hash markers retain a three-way baseline
             # without storing answers in metadata or changing the production DDL.
-            write(connection,'DELETE FROM '+table('xj2_qa_import')+' WHERE source LIKE %s',(prefix+'%',))
-            for field,value in current_hashes.items():
-                write(connection, insert_marker, (prefix+field+':'+value, sid, time.time()))
+            markers=[] if imported else [(marker,sid)]
+            target.replace_markers(prefix,markers+[(prefix+field+':'+value,sid) for field,value in current_hashes.items()])
         counts[name]+=1
+    if apply:
+        target.flush(connection)
     return {'verified_rows':counts,'missing_rows':missing,'unmarked_rows':unmarked}
 
 
@@ -334,51 +420,50 @@ def retain_backup(source, folder, summary):
     lock_path=folder/'.backup.lock'
     if lock_path.is_symlink() or backup.is_symlink():
         raise MigrationError('QA_HISTORY_BACKUP_PATH_INVALID')
-    lock=os.open(lock_path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
-    temporary=None;fd=None
-    try:
+    def private(lock):
         lock_stat=os.fstat(lock)
         if (not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid!=os.geteuid()
                 or lock_stat.st_mode & 0o077 or lock_stat.st_nlink!=1):
             raise MigrationError('QA_HISTORY_BACKUP_PATH_INVALID')
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        if backup.is_symlink():raise MigrationError('QA_HISTORY_BACKUP_PATH_INVALID')
-        if backup.exists():
-            # A legacy zero-byte final file is ambiguous, even without a journal.
-            # It must pass the same integrity gate; never infer it is disposable.
-            with sqlite_source(backup) as saved:
+    with exclusive_lock(lock_path,verify=private):
+        temporary=None;fd=None
+        try:
+            if backup.is_symlink():raise MigrationError('QA_HISTORY_BACKUP_PATH_INVALID')
+            if backup.exists():
+                # A legacy zero-byte final file is ambiguous, even without a journal.
+                # It must pass the same integrity gate; never infer it is disposable.
+                with sqlite_source(backup) as saved:
+                    if source_summary(saved)!=summary:
+                        raise MigrationError('QA_HISTORY_BACKUP_VERIFICATION_FAILED')
+                fd=os.open(backup,os.O_RDONLY|os.O_NOFOLLOW)
+                os.fsync(fd);fsync_dir(folder)
+                return
+            fd,name=tempfile.mkstemp(prefix='source-'+summary['sha256']+'-',suffix='.pending',dir=folder)
+            temporary=Path(name)
+            owned=os.fstat(fd)
+            with closing(sqlite3.connect(temporary)) as destination:
+                source.backup(destination)
+            with sqlite_source(temporary) as saved:
                 if source_summary(saved)!=summary:
                     raise MigrationError('QA_HISTORY_BACKUP_VERIFICATION_FAILED')
-            fd=os.open(backup,os.O_RDONLY|os.O_NOFOLLOW)
-            os.fsync(fd);fsync_dir(folder)
-            return
-        fd,name=tempfile.mkstemp(prefix='source-'+summary['sha256']+'-',suffix='.pending',dir=folder)
-        temporary=Path(name)
-        owned=os.fstat(fd)
-        with closing(sqlite3.connect(temporary)) as destination:
-            source.backup(destination)
-        with sqlite_source(temporary) as saved:
-            if source_summary(saved)!=summary:
-                raise MigrationError('QA_HISTORY_BACKUP_VERIFICATION_FAILED')
-        current=temporary.lstat()
-        if (current.st_dev,current.st_ino)!=(owned.st_dev,owned.st_ino):
-            raise MigrationError('QA_HISTORY_BACKUP_PATH_INVALID')
-        os.fsync(fd)
-        # link() atomically publishes without ever overwriting an existing file.
-        # Both names are on the same filesystem. A crash here leaves a valid final.
-        os.link(temporary,backup,follow_symlinks=False)
-        fsync_dir(folder)
-    finally:
-        try:
-            if temporary is not None:
-                try:current=temporary.lstat()
-                except FileNotFoundError:current=None
-                if current is not None and (current.st_dev,current.st_ino)==(owned.st_dev,owned.st_ino):
-                    temporary.unlink()
-                    fsync_dir(folder)
+            current=temporary.lstat()
+            if (current.st_dev,current.st_ino)!=(owned.st_dev,owned.st_ino):
+                raise MigrationError('QA_HISTORY_BACKUP_PATH_INVALID')
+            os.fsync(fd)
+            # link() atomically publishes without ever overwriting an existing file.
+            # Both names are on the same filesystem. A crash here leaves a valid final.
+            os.link(temporary,backup,follow_symlinks=False)
+            fsync_dir(folder)
         finally:
-            if fd is not None:os.close(fd)
-            os.close(lock)
+            try:
+                if temporary is not None:
+                    try:current=temporary.lstat()
+                    except FileNotFoundError:current=None
+                    if current is not None and (current.st_dev,current.st_ino)==(owned.st_dev,owned.st_ino):
+                        temporary.unlink()
+                        fsync_dir(folder)
+            finally:
+                if fd is not None:os.close(fd)
 
 
 def run(prefix, *, apply=False, connect=None):
@@ -406,27 +491,39 @@ def run(prefix, *, apply=False, connect=None):
     with migration_connection(options, connect, verify_server, MigrationError,
                               'QA_HISTORY_MIGRATION_FAILED_VERIFY_CONNECT_CREATE_AND_WRITE_PRIVILEGES') as connection:
         present=inspect(connection)
-        verified_backups=set()
-        def legacy_baseline(name,row):
-            old=next(key for key,value in SOURCE_TABLES.items() if value==name)
-            candidates=[]
-            for backup in sorted(folder.glob('source-*.sqlite3'),reverse=True):
-                if not re.fullmatch(r'source-[0-9a-f]{64}\.sqlite3',backup.name):continue
+        backups={}
+        def load_backups(names):
+            """Open and verify each retained backup once; keep only its rows for lookup."""
+            loaded=[]
+            for backup in names:
                 with sqlite_source(backup) as saved:
-                    if backup not in verified_backups:
-                        if source_summary(saved)['sha256'] != backup.stem.removeprefix('source-'):
-                            raise MigrationError('QA_HISTORY_BACKUP_VERIFICATION_FAILED')
-                        verified_backups.add(backup)
-                    if not saved.execute("SELECT 1 FROM sqlite_master WHERE name=?",(old,)).fetchone():continue
-                    key=next(iter(SCHEMA[name]))
-                    prior=saved.execute('SELECT * FROM '+old+' WHERE `'+key+'`=?',(row[key],)).fetchone()
-                    if prior is None and name=='xj2_qa_turn':
-                        prior=saved.execute('SELECT * FROM '+old+' WHERE owner=? AND request_id=?',(row['owner'],row['request_id'])).fetchone()
-                    if prior is None:continue
-                    prior=dict(prior)
-                    marker='sqlite:'+source_identity+':'+name+':'+hashlib.sha256(encoded([name,prior]).encode()).hexdigest()
-                    proof=query(connection,'SELECT imported_at FROM '+table('xj2_qa_import')+' WHERE source=%s',(marker,),one=True)
-                    if proof:candidates.append((proof['imported_at'],prior))
+                    if source_summary(saved)['sha256'] != backup.stem.removeprefix('source-'):
+                        raise MigrationError('QA_HISTORY_BACKUP_VERIFICATION_FAILED')
+                    tables={}
+                    for old,name in SOURCE_TABLES.items():
+                        if not saved.execute("SELECT 1 FROM sqlite_master WHERE name=?",(old,)).fetchone():continue
+                        key=next(iter(SCHEMA[name]));by_key={};by_request={}
+                        for prior in saved.execute('SELECT * FROM '+old):
+                            prior=dict(prior)
+                            by_key[prior[key]]=prior
+                            if name=='xj2_qa_turn':by_request.setdefault((prior['owner'],prior['request_id']),prior)
+                        tables[name]=(by_key,by_request)
+                    loaded.append(tables)
+            return loaded
+        def legacy_baseline(name,row,marker):
+            names=tuple(backup for backup in sorted(folder.glob('source-*.sqlite3'),reverse=True)
+                        if re.fullmatch(r'source-[0-9a-f]{64}\.sqlite3',backup.name))
+            if names not in backups:backups.clear();backups[names]=load_backups(names)
+            candidates=[]
+            for tables in backups[names]:
+                if name not in tables:continue
+                by_key,by_request=tables[name]
+                prior=by_key.get(row[next(iter(SCHEMA[name]))])
+                if prior is None and name=='xj2_qa_turn':
+                    prior=by_request.get((row['owner'],row['request_id']))
+                if prior is None:continue
+                proof=marker('sqlite:'+source_identity+':'+name+':'+hashlib.sha256(encoded([name,prior]).encode()).hexdigest())
+                if proof:candidates.append((proof['imported_at'],prior))
             if not candidates:return None
             newest=max(stamp for stamp,_ in candidates)
             latest=[prior for stamp,prior in candidates if stamp==newest]
@@ -465,6 +562,14 @@ def run(prefix, *, apply=False, connect=None):
                 except Exception as exc:
                     failure=safe_failure(exc)
                     status='REJECTED' if failure['database_error_code'] in (1044,1045,1142,1143,1227) else 'UNKNOWN'
+                    if status=='UNKNOWN' and landed_after_failure(
+                            {**options,'read_timeout':DDL_READ_TIMEOUT},connect,verify_server,
+                            lambda fresh,table_name=name:table_name in inspect(fresh)):
+                        # The server completed the CREATE; only this session was lost.
+                        record['steps'][name]={'status':'VERIFIED','verified_after':failure['error_type']}
+                        record['status']='INTERRUPTED_RETRY'
+                        atomic_json(state,record)
+                        raise MigrationError('QA_HISTORY_DDL_VERIFIED_AFTER_TIMEOUT_RETRY') from None
                     record['steps'][name]={'status':status,**failure};record['status']=status
                     atomic_json(state,record)
                     raise MigrationError('QA_HISTORY_DDL_PERMISSION_DENIED' if status=='REJECTED' else 'QA_HISTORY_DDL_OUTCOME_UNKNOWN') from None

@@ -112,7 +112,8 @@ def test_short_token_rotation_keeps_healthy_quote_stream_but_bounds_empty_expiry
     if healthy:
         assert len(sessions) == 7, 'Six normal 60-second token rotations must not exhaust the failure budget'
     else:
-        assert len(sessions) <= 4 and sleeps and all(delay > 0 for delay in sleeps)
+        # Empty expiries stay paced: three fast retries, then the five-minute cadence.
+        assert sleeps == [5, 10, 30, 300, 300, 300]
 
 
 def test_revision_lock_wait_does_not_consume_password_attempt_budget(tmp_path, monkeypatch):

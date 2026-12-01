@@ -1,6 +1,6 @@
-"""QB(羿珩 DM)经纪商行情 apollo 接口响应解码:zlib → protobuf → 行字典。
+"""QB(羿珩 DM)经纪商行情 apollo 报价/成交 protobuf → 行字典。
 
-数据来源:浏览器旁路(tools/qb_tap.user.js)转发页面自己拉到的响应,本模块不发任何网络请求。
+数据来源:托管会话的 WebSocket 帧(qb_ws)与日内快照(market_snapshot 负责有界解压);本模块不发任何网络请求。
 接口(均 POST,rest.innodealing.com/onshore-broker-quotation-apollo):
   /api/best/quotes/list        body {"validQuoteStatus":1,"isSnapshot":0}  → 经纪商最优报价
   /api/today/trades/stat/list  body {"isSnapshot":0}                       → 今日成交(+ 该券当日统计)
@@ -9,16 +9,11 @@
 from __future__ import annotations
 
 import datetime as dt
-import zlib
 
 from collector.pb_raw import as_double, as_sint, as_str, dump, fields
 
 BEST_QUOTES = "/api/best/quotes/list"
 TRADES = "/api/today/trades/stat/list"
-
-
-def inflate(raw: bytes) -> bytes:
-    return zlib.decompress(raw)
 
 
 def _ms(v) -> dt.datetime | None:

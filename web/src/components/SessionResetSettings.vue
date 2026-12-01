@@ -3,6 +3,8 @@ import { newRequestId } from '../lib/requestId'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api, type SessionResetStatus } from '../api'
 import { imBoundAccount } from '../lib/imLink'
+import { shanghaiStamp } from '../lib/format'
+import { SESSION_RESET_LABELS as labels, sessionResetPending, sessionResetSettled } from '../lib/manualReview'
 
 const props = withDefaults(defineProps<{ offline?: boolean }>(), { offline: false })
 const status = ref<SessionResetStatus | null>(null)
@@ -15,14 +17,7 @@ const pairKey = computed(() => {
   const b = imBoundAccount.value
   return b ? JSON.stringify([b.workbench_id, b.account_uid, b.version]) : ''
 })
-const pending = computed(() => !!status.value && !['complete', 'blocked'].includes(status.value.state))
-const labels: Record<SessionResetStatus['state'], string> = {
-  requested: '已提交，等待采集端建立新会话版本',
-  waiting_native: '等待采集端结束在途操作并返回实际进度',
-  local_applied: '工作台已应用，等待采集端最终确认',
-  complete: '双端会话已清空并完成同步',
-  blocked: '同步未完成，请查看原因后重试',
-}
+const pending = computed(() => sessionResetPending(status.value?.state))
 const peers = computed(() => Object.entries(status.value?.snapshot?.peers || {})
   .filter(([id]) => id.includes(peerFilter.value.trim())))
 function clearTimer() {
@@ -31,7 +26,7 @@ function clearTimer() {
 }
 function schedule() {
   clearTimer()
-  if (!props.offline && !disposed && (stale.value || (status.value && status.value.state !== 'complete'))) timer = setTimeout(refresh, 1500)
+  if (!props.offline && !disposed && (stale.value || (status.value && !sessionResetSettled(status.value.state)))) timer = setTimeout(refresh, 1500)
 }
 function validateScope(value: SessionResetStatus | null) {
   const b = imBoundAccount.value
@@ -133,13 +128,14 @@ onBeforeUnmount(() => { disposed = true; generation++; readRequest++; clearTimer
       <b>{{ stale ? '最新同步状态暂不可读，请等待刷新核对' : labels[status.state] || '同步状态待核对' }}</b>
       <span>会话版本：{{ status.account_epoch }}</span>
       <p v-if="status.code">{{ status.code }}</p>
+      <p v-if="status.state === 'superseded' && !stale">本次清空已作废，未影响新绑定下的会话；如仍需清空，请按当前采集端和账号重新发起。</p>
       <p v-if="status.state === 'complete' && !stale">工作台和采集端已确认同一会话版本。可重新选择债券并确认新询价；旧询价不会自动重发。</p>
       <p v-if="status.snapshot?.unresolved_history?.length">
         保留 {{ status.snapshot.unresolved_history.length }} 条历史未决执行记录；不将未知结果改写为发送成功。
       </p>
       <details v-if="status.snapshot" data-testid="session-reset-progress">
         <summary>查看双端对齐进度（{{ Object.keys(status.snapshot.peers).length }} 个联系人）</summary>
-        <p>采集端消息进度：{{ status.snapshot.published_source_highwater }} · 快照时间：{{ new Date(status.snapshot.snapshot_at * 1000).toLocaleString() }}</p>
+        <p>采集端消息进度：{{ status.snapshot.published_source_highwater }} · 快照时间：{{ shanghaiStamp(status.snapshot.snapshot_at, '未记录') }}</p>
         <input v-model="peerFilter" class="ny-input" aria-label="筛选同步联系人" placeholder="按联系人号码筛选" />
         <table>
           <thead><tr><th>联系人</th><th>已同步入站进度</th><th>会话屏障版本</th></tr></thead>

@@ -1,4 +1,6 @@
 import type { BondRow } from './types'
+// 带扩展名:tests/rfqLimit.test.ts 用 node 原生 strip-types 直接加载本文件。
+import { shanghaiDateTime } from './format.ts'
 /** 开始询价的两行正文。与 imlink/rfq_assign.py 同一套空字段和换行规则。 */
 
 export const RFQ_MERGED_LIMIT = 1500
@@ -51,7 +53,7 @@ export function quoteFields(bond: BondRow) {
     balance: '',
     maturity: '',
     broker: quoteBroker(side === 'bid' ? bond.obs : bond.oos),
-    quoted_at: bond.quotedAt ? new Date(bond.quotedAt).toLocaleString() : '',
+    quoted_at: bond.quotedAt ? shanghaiDateTime(new Date(bond.quotedAt)) : '',
   }
 }
 
@@ -130,8 +132,8 @@ export function mergedOverLimit(items: { code: string; text: string; uins: strin
   }
   return null
 }
-/** Match the core's decimal add-BP-then-ROUND_HALF_UP contract without binary float rounding. */
-export function yieldAfterBp(valuation:string,bp:string):string {
+/** Bounds round inward on the 0.01 tick; suggested openings round to the nearest tick. */
+export function yieldAfterBp(valuation:string,bp:string,side?:'BUY'|'SELL'):string {
   const parse=(text:string)=>{
     if(!/^-?\d+(?:\.\d+)?$/.test(text))throw new Error('估值和BP须是十进制数字')
     const negative=text.startsWith('-'),[integer,fraction='']=text.replace(/^-/,'').split('.')
@@ -140,6 +142,8 @@ export function yieldAfterBp(valuation:string,bp:string):string {
   const a=parse(valuation),b=parse(bp),scale=Math.max(a.scale,b.scale+2,2)
   const value=a.value*10n**BigInt(scale-a.scale)+b.value*10n**BigInt(scale-b.scale-2)
   const divisor=10n**BigInt(scale-2),absolute=value<0n?-value:value
-  const cents=absolute/divisor+(absolute%divisor*2n>=divisor?1n:0n)
+  const remainder=absolute%divisor
+  const roundAway = side ? remainder!==0n && (side==='BUY')===(value>0n) : remainder*2n>=divisor
+  const cents=absolute/divisor+(roundAway?1n:0n)
   return `${value<0n&&cents>0n?'-':''}${cents/100n}.${String(cents%100n).padStart(2,'0')}`
 }

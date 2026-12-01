@@ -9,6 +9,7 @@ import pytest
 from tests.acceptance.test_remediation_backend_20261102 import setup, submit, receipt
 from server.institution_selection import InstitutionSelection
 from server.negotiation.prices import InvalidFact
+from tests.negotiation_support import command_basis
 
 
 def handoff(store, service, clock, initial='SENT', *, include_selection=False):
@@ -18,7 +19,10 @@ def handoff(store, service, clock, initial='SENT', *, include_selection=False):
     class Runtime:
         configured=True
         _lock=RLock()
-        keys=SimpleNamespace(institution_id='isolated-institution')
+        from server.institution_runtime import InstitutionRuntime
+        _credential_tags = staticmethod(InstitutionRuntime._credential_tags)
+        config = {'base_url': 'https://workspace-fixture.invalid'}
+        keys=SimpleNamespace(institution_id='isolated-institution', sign_key=b'test-only-wire-key'.ljust(32, b'0'))
         directory=SimpleNamespace(
             account=lambda wb,uid:{'channel':'qidian','account_id':'slot-'+uid,'capabilities':['negotiation-v22-watermark']},
             contacts=lambda wb,uid,owner:{'updated_at':clock(),'contacts':[]})
@@ -77,7 +81,7 @@ def test_late_old_scope_resolution_never_restores_new_owner_permission(tmp_path,
                          status='CANCELLED',evidence='Current owner verified this synthetic command never executed')
     assert not commands.execution_permission('new-owner',new)
     store.set_sending('new-owner',True,member_id=member['member_id'])
-    fresh=commands.propose('new-owner',member['member_id'],basis=commands.basis('new-owner',member['member_id']),
+    fresh=commands.propose('new-owner',member['member_id'],basis=command_basis(commands, 'new-owner',member['member_id']),
         request_id='explicit-new-authorization',proposal=json.loads(row['body_json']),validator=lambda body:body,expires_at=clock()+120)
     assert fresh['state']=='QUEUED',fresh
     assert commands.claim('new-owner',fresh['command_id'])

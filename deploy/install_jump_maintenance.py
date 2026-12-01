@@ -137,11 +137,7 @@ def await_ready(root, runner, started):
     raise InstallError('MAINTENANCE_STATUS_NOT_READY')
 
 
-def change(bundle, *, apply=False, uninstall=False, root=Path('/'), runner=command,
-           python=None, readiness=await_ready):
-    root = Path(root).absolute()
-    bundle = Path(bundle).absolute()
-    python = python or str(Path(sys.executable).resolve())
+def _checked_runtime(bundle, runner, python, uninstall):
     source = bundle / 'jump_maintenance.py'
     if source.is_symlink() or not source.is_file():
         raise InstallError('BUNDLE_RUNTIME_REQUIRED')
@@ -153,6 +149,67 @@ def change(bundle, *, apply=False, uninstall=False, root=Path('/'), runner=comma
     # Runtime owns unit, effective nginx configuration and dependency checks.
     if not uninstall:
         required(runner, [python, '-I', '-B', str(source), '--check'])
+    return source
+
+
+def _backup(root, old, previous_active, previous_enabled):
+    backup_root = safe_path(root, STATE + '/install-backups')
+    backup_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    backup = Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-'), dir=str(backup_root)))
+    atomic(backup/'before.json', json.dumps({'active': previous_active, 'enabled': previous_enabled,
+           'files': {n: digest(v) if v is not None else None for n, v in old.items()}}).encode())
+    for n, data in old.items():
+        if data is not None:
+            atomic(backup / Path(n).name, data)
+    return backup
+
+
+def _activate(root, runner, readiness, paths, payload, metadata, uninstall, previous_active):
+    if previous_active:
+        required(runner, ['systemctl', 'stop', SERVICE])
+    if uninstall:
+        required(runner, ['systemctl', 'disable', SERVICE])
+        for n in (PROGRAM, UNIT, OWNER):
+            paths[n].unlink()
+    else:
+        for n, data in payload.items():
+            atomic(paths[n], data, 0o700 if n == PROGRAM else 0o644)
+        atomic(paths[OWNER], json.dumps(metadata, sort_keys=True).encode())
+    required(runner, ['systemctl', 'daemon-reload'])
+    if not uninstall:
+        required(runner, ['systemctl', 'enable', SERVICE])
+        started = time.time()
+        required(runner, ['systemctl', 'start', SERVICE])
+        if service_state(runner) != (True, True):
+            raise InstallError('MAINTENANCE_SERVICE_NOT_RUNNING')
+        readiness(root, runner, started)
+
+
+def _restore(runner, paths, old, previous_active, previous_enabled):
+    # Only this service's exact files and activation state are restored.
+    recovery_ok = runner(['systemctl', 'stop', SERVICE])[0] == 0
+    for n, data in old.items():
+        if data is None:
+            if paths[n].exists():
+                paths[n].unlink()
+        else:
+            atomic(paths[n], data, 0o700 if n == PROGRAM else 0o644 if n == UNIT else 0o600)
+    recovery_ok = runner(['systemctl', 'daemon-reload'])[0] == 0 and recovery_ok
+    activation = 'enable' if previous_enabled else 'disable'
+    recovery_ok = runner(['systemctl', activation, SERVICE])[0] == 0 and recovery_ok
+    if previous_active:
+        recovery_ok = runner(['systemctl', 'start', SERVICE])[0] == 0 and recovery_ok
+    if not recovery_ok:
+        raise InstallError('INSTALL_FAILED_RECOVERY_REQUIRES_OPERATOR') from None
+    raise InstallError('INSTALL_FAILED_PREVIOUS_FILES_RESTORED') from None
+
+
+def change(bundle, *, apply=False, uninstall=False, root=Path('/'), runner=command,
+           python=None, readiness=await_ready):
+    root = Path(root).absolute()
+    bundle = Path(bundle).absolute()
+    python = python or str(Path(sys.executable).resolve())
+    source = _checked_runtime(bundle, runner, python, uninstall)
     paths, owner = ownership(root)
     previous_active, previous_enabled = service_state(runner)
     if owner is None and (previous_active or previous_enabled):
@@ -180,50 +237,11 @@ def change(bundle, *, apply=False, uninstall=False, root=Path('/'), runner=comma
             return dict(report, status='ALREADY_UNINSTALLED')
         if not uninstall and owner == metadata and previous_active and previous_enabled:
             return dict(report, status='ALREADY_INSTALLED_AND_RUNNING')
-        backup_root = safe_path(root, STATE + '/install-backups')
-        backup_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        backup = Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-'), dir=str(backup_root)))
-        atomic(backup/'before.json', json.dumps({'active': previous_active, 'enabled': previous_enabled,
-               'files': {n: digest(v) if v is not None else None for n, v in old.items()}}).encode())
-        for n, data in old.items():
-            if data is not None:
-                atomic(backup / Path(n).name, data)
+        backup = _backup(root, old, previous_active, previous_enabled)
         try:
-            if previous_active:
-                required(runner, ['systemctl', 'stop', SERVICE])
-            if uninstall:
-                required(runner, ['systemctl', 'disable', SERVICE])
-                for n in (PROGRAM, UNIT, OWNER):
-                    paths[n].unlink()
-            else:
-                for n, data in payload.items():
-                    atomic(paths[n], data, 0o700 if n == PROGRAM else 0o644)
-                atomic(paths[OWNER], json.dumps(metadata, sort_keys=True).encode())
-            required(runner, ['systemctl', 'daemon-reload'])
-            if not uninstall:
-                required(runner, ['systemctl', 'enable', SERVICE])
-                started = time.time()
-                required(runner, ['systemctl', 'start', SERVICE])
-                if service_state(runner) != (True, True):
-                    raise InstallError('MAINTENANCE_SERVICE_NOT_RUNNING')
-                readiness(root, runner, started)
+            _activate(root, runner, readiness, paths, payload, metadata, uninstall, previous_active)
         except Exception:
-            # Only this service's exact files and activation state are restored.
-            recovery_ok = runner(['systemctl', 'stop', SERVICE])[0] == 0
-            for n, data in old.items():
-                if data is None:
-                    if paths[n].exists():
-                        paths[n].unlink()
-                else:
-                    atomic(paths[n], data, 0o700 if n == PROGRAM else 0o644 if n == UNIT else 0o600)
-            recovery_ok = runner(['systemctl', 'daemon-reload'])[0] == 0 and recovery_ok
-            activation = 'enable' if previous_enabled else 'disable'
-            recovery_ok = runner(['systemctl', activation, SERVICE])[0] == 0 and recovery_ok
-            if previous_active:
-                recovery_ok = runner(['systemctl', 'start', SERVICE])[0] == 0 and recovery_ok
-            if not recovery_ok:
-                raise InstallError('INSTALL_FAILED_RECOVERY_REQUIRES_OPERATOR') from None
-            raise InstallError('INSTALL_FAILED_PREVIOUS_FILES_RESTORED') from None
+            _restore(runner, paths, old, previous_active, previous_enabled)
         return dict(report, status='UNINSTALLED_STATE_RETAINED' if uninstall else 'INSTALLED_AND_RUNNING',
                     backup=str(backup))
     finally:

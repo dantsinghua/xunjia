@@ -22,7 +22,7 @@ def test_bilateral_bp_offsets_cannot_cross_sides(tmp_path,offset,accepted):
     observation['side']='bid'
     result=case.analyze([observation])
     assert bool(result['accepted']) is accepted,result
-    if accepted:assert case.store.quote(OWNER,case.member,'bid').price.value=='2.53'
+    if accepted:assert case.store.quote(OWNER,case.member,'bid').price.value=='2.5318'
     else:assert case.store.quote(OWNER,case.member,'bid').price is None
 def test_inno_same_revision_conflict_does_not_pick_the_more_favorable_value():
     market=source_market('2.60')

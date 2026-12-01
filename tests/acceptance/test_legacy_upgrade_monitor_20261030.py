@@ -175,7 +175,12 @@ def test_legacy_capsule_failure_publishes_failed_marker_for_monitor(installed, m
         raise RuntimeError('synthetic installer failure')
     monkeypatch.setattr(module, 'deploy', deploy)
     monkeypatch.setattr(sys, 'argv', ['upgrade.py', '--prefix', str(installed.prefix), '--apply'])
-    with pytest.raises(RuntimeError, match='synthetic installer failure'):module.main()
+    prior_umask = os.umask(0)
+    os.umask(prior_umask)
+    try:
+        with pytest.raises(RuntimeError, match='synthetic installer failure'):module.main()
+    finally:
+        os.umask(prior_umask)
     assert json.loads((stage / 'capsule-result.json').read_text()) == {'success': False}
 
 
@@ -205,7 +210,12 @@ def test_capsule_only_arms_monitor_for_old_page_apply_stage(installed, monkeypat
     monkeypatch.setattr(module, 'deploy', deploy)
     option = '--check' if mode == 'check' else '--prepare-only' if mode == 'prepare' else '--apply'
     monkeypatch.setattr(sys, 'argv', [str(location), '--prefix', str(prefix), option])
-    module.main()
+    prior_umask = os.umask(0)
+    os.umask(prior_umask)
+    try:
+        module.main()
+    finally:
+        os.umask(prior_umask)
     assert arms == ([(prefix, target, JOB)] if mode == 'legacy' else [])
     marker = stage / 'capsule-result.json'
     assert marker.exists() is (mode == 'legacy')

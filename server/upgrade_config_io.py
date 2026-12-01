@@ -4,6 +4,18 @@ import json
 import os
 import stat
 import tempfile
+from pathlib import Path
+
+
+def institution_config_path(explicit, state_dir):
+    """Service, worker and log delivery use the same institution connection."""
+    explicit, state_dir = explicit.strip(), state_dir.strip()
+    if not explicit and not state_dir:
+        raise ValueError('INSTITUTION_CONFIG_PATH_MISSING')
+    path = Path(explicit) if explicit else Path(state_dir) / 'institution-connection.json'
+    if not path.is_absolute():
+        raise ValueError('INSTITUTION_CONFIG_PATH_NOT_ABSOLUTE')
+    return path
 
 
 def read_private_json(path, *, limit, unsafe, flags=0):

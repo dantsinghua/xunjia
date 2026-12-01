@@ -20,6 +20,11 @@ def stage(root):
         (deploy / name).write_bytes((SOURCE / "deploy" / name).read_bytes())
     (deploy / "njcb.conf").write_text("PRIVATE_SITE_CANARY_NEVER_PACKAGE\n")
     (deploy / "operator-private.conf").write_text("PRIVATE_SITE_CANARY_NEVER_PACKAGE\n")
+    for required in ('tests/negotiation_support.py', 'tests/acceptance/test_qtrade_native_port_20261014.py',
+                     'tests/cutover/fixtures/bp_three_bonds_recorded.json'):
+        target = root / required
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('[]' if target.suffix == '.json' else '# synthetic package input\n')
     return deploy
 
 

@@ -138,7 +138,7 @@ def test_send_needs_structured_quote_and_wait_cannot_smuggle_public_text():
 
 
 def test_known_dify_provider_reasoning_wrapper_is_not_parsed_as_business_json():
-    parse=module('node_code').parse_object
+    parse=module('result_validation').parse_object
     wrapper='<details style="color:gray;background-color: #f8f8f8;padding: 8px;border-radius: 4px;" open> <summary> Thinking... </summary>internal reasoning</details>'
     assert parse(wrapper+json.dumps(analysis()))==analysis()
     with pytest.raises(ValueError):parse('explanation '+json.dumps(analysis()))

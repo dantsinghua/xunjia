@@ -50,7 +50,7 @@ def save_with_fault(root,stage):
          patch('server.institution_runtime.atomic_write',crash_write), \
          patch.object(ConfigTransition,'recover',crash_recover):
         runtime.settings_save('owner',{'base_url':'https://new.invalid',
-            'expected_revision':hashlib.sha256(config.read_bytes()).hexdigest()})
+            'expected_revision':hashlib.sha256(config.read_bytes()).hexdigest(), 'config_yaml':json.dumps({'key':runtime.auth.key,'sm4_key':runtime.auth.sm4_key.decode('utf8')})})
 
 
 @pytest.mark.parametrize('stage',['file-replaced','db-committed'])
@@ -125,7 +125,7 @@ def test_commit_exception_uses_durable_marker_or_blocks_without_claiming_rollbac
     monkeypatch.setattr(ConfigTransition,'mark_committed',arm)
     monkeypatch.setattr(store.db,'transaction',transaction)
     with pytest.raises(ValueError) as caught:
-        runtime.settings_save('owner',{'base_url':'https://new.invalid','expected_revision':hashlib.sha256(before).hexdigest()})
+        runtime.settings_save('owner',{'base_url':'https://new.invalid','expected_revision':hashlib.sha256(before).hexdigest(), 'config_yaml':json.dumps({'key':runtime.auth.key,'sm4_key':runtime.auth.sm4_key.decode('utf8')})})
     assert failed[0]
     if commit_outcome=='unreadable':
         assert str(caught.value)=='INSTITUTION_CONFIG_RECOVERY_REQUIRED'
@@ -154,7 +154,7 @@ def test_concurrent_same_revision_writers_preserve_one_commit_and_reject_loser(t
     def attempt(runtime,url):
         barrier.wait(timeout=10)
         try:
-            runtime.settings_save('owner',{'base_url':url,'expected_revision':revision})
+            runtime.settings_save('owner',{'base_url':url,'expected_revision':revision, 'config_yaml':json.dumps({'key':runtime.auth.key,'sm4_key':runtime.auth.sm4_key.decode('utf8')})})
             return 'saved',url
         except ValueError as exc:return 'rejected',str(exc)
     with ThreadPoolExecutor(max_workers=2) as pool:

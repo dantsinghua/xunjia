@@ -5,6 +5,7 @@ not execution evidence for this protocol. Secrets never appear in repr/errors.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -26,6 +27,11 @@ KINDS = frozenset({"command", "cancel", "query", "receipt", "event", "catalog", 
 RESET_FIELDS = ("reset_id", "owner_user_id", "workbench_id", "account_uid", "binding_version",
                 "expected_account_epoch", "account_epoch", "transport")
 RESULTS = frozenset({"accepted", "pending", "sent", "failed", "cancelled", "unknown"})
+# The only reply/uplink route; the mail channel is retired.
+TRANSPORTS = ("oss",)
+# Longest lifetime any producer assigns (7-day snapshot/receipt TTL); one second absorbs float rounding.
+MAX_LIFETIME_SECONDS = 7 * 86400 + 1
+WECHAT_PEER_PREFIX = "wxpeer-"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z")
 
 
@@ -83,6 +89,10 @@ def token(value: Any) -> str:
     return value
 
 
+def wechat_peer(native_id: str) -> str:
+    return WECHAT_PEER_PREFIX + base64.urlsafe_b64encode(native_id.encode("utf8")).decode("ascii").rstrip("=")
+
+
 def canonical(value: Any) -> bytes:
     try:
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -112,7 +122,7 @@ def validate_session_reset(payload: dict, binding: Binding, *, ack=False) -> Non
             raise EnvelopeRejected('SESSION_RESET_EPOCH_INVALID')
     if payload['account_epoch'] != payload['expected_account_epoch'] + 1:
         raise EnvelopeRejected('SESSION_RESET_EPOCH_INVALID')
-    if payload.get('transport') not in ('oss', 'mail'):
+    if payload.get('transport') not in TRANSPORTS:
         raise EnvelopeRejected('SESSION_RESET_TRANSPORT_INVALID')
     if payload.get('request_hash') != session_reset_hash(payload):
         raise EnvelopeRejected('SESSION_RESET_HASH_MISMATCH')
@@ -196,7 +206,7 @@ def validate_command(command: dict, binding: Binding) -> None:
         raise EnvelopeRejected("命令正文为空或超过1500字")
     if isinstance(command.get("expires_at"), bool) or not isinstance(command.get("expires_at"), (int, float)) or not math.isfinite(command["expires_at"]):
         raise EnvelopeRejected("命令有效期无效")
-    if command.get("transport") not in ("oss", "mail"):
+    if command.get("transport") not in TRANSPORTS:
         raise EnvelopeRejected("命令主通道无效")
     if type(command.get('account_epoch', 0)) is not int or command.get('account_epoch', 0) < 0:
         raise EnvelopeRejected('COMMAND_ACCOUNT_EPOCH_INVALID')
@@ -226,6 +236,27 @@ class Codec:
         self.binding, self.clock, self.max_bytes, self.clock_skew = binding, clock, max_bytes, clock_skew
 
     def _validate(self, data, *, allow_expired=False):
+        self._validate_identity(data)
+        created, expires = self._validate_times(data)
+        kind = data['kind']
+        if kind in ("command", "cancel", "query", "receipt"):
+            self._validate_command_header(data)
+        if kind in ("command", "cancel", "query"):
+            self._validate_command_payload(data)
+        if kind in ('session_reset', 'session_reset_ack'):
+            validate_session_reset(data['payload'], self.binding, ack=kind == 'session_reset_ack')
+        if kind == 'receipt':
+            self._validate_receipt(data)
+        self._validate_annotations(data)
+        if kind == 'event':
+            self._validate_event(data['payload'], data)
+        # Classify clock skew only after all fixed identity and payload checks.
+        if created > self.clock() + self.clock_skew:
+            raise EnvelopeNotReady('ENVELOPE_TIME_AHEAD')
+        if not allow_expired and expires <= self.clock():
+            raise EnvelopeExpired('ENVELOPE_EXPIRED')
+
+    def _validate_identity(self, data):
         if not isinstance(self.binding, Binding):
             raise ProtocolError('目录认证范围尚未选择具体采集端账号')
         if not isinstance(data, dict) or data.get("version") != VERSION or data.get("namespace") != NAMESPACE or data.get("kind") not in KINDS:
@@ -244,32 +275,44 @@ class Codec:
             raise EnvelopeRejected('业务内容摘要无效')
         if data['kind'] in ('event', 'catalog', 'contacts', 'manifest', 'session_reset', 'session_reset_ack') and data['content_hash'] != digest(data['payload']):
             raise EnvelopeRejected('事件或目录摘要不符')
+
+    @staticmethod
+    def _validate_times(data):
         created, expires = data.get("created_at"), data.get("expires_at")
         if any(type(v) not in (int, float) or not math.isfinite(v) for v in (created, expires)):
             raise EnvelopeRejected("信封时间无效")
         if expires <= created:
             raise EnvelopeRejected("信封过期或时间无效")
-        if data["kind"] in ("command", "cancel", "query", "receipt"):
-            token(data.get("command_id")); token(data.get("peer_id"))
-            if type(data.get('control_version')) is not int or data['control_version']<1:raise EnvelopeRejected('控制版本无效')
-            if not re.fullmatch(r"[a-f0-9]{64}", str(data.get("content_hash", ""))):
-                raise EnvelopeRejected("信封正文摘要无效")
-        if data["kind"] in ("command", "cancel", "query"):
-            validate_command(data["payload"], self.binding)
-            for key in ("command_id", "peer_id", "content_hash", "control_version"):
-                if data[key] != data["payload"][key]:
-                    raise EnvelopeRejected("命令与信封身份不符")
-            if data['kind']=='command' and data['expires_at']!=data['payload']['expires_at']:
-                raise EnvelopeRejected('命令有效期与信封不符')
-        if data['kind'] in ('session_reset', 'session_reset_ack'):
-            validate_session_reset(data['payload'], self.binding, ack=data['kind'] == 'session_reset_ack')
-        if data['kind']=='receipt':
-            if 'text' in data['payload']:raise EnvelopeRejected('回执不得携带业务正文')
-            native_id=data['payload'].get('native_id')
-            if native_id is not None and (not isinstance(native_id,str) or not native_id or len(native_id)>512 or '\x00' in native_id):raise EnvelopeRejected('回执原生ID无效')
-            for key in ('command_id','account_uid','peer_id','content_hash'):
-                if data['payload'].get(key)!=data.get(key):raise EnvelopeRejected('回执内部身份不一致')
-            result(data['payload'],data['payload'].get('status'),data['payload'].get('evidence'))
+        if expires - created > MAX_LIFETIME_SECONDS:
+            raise EnvelopeRejected("ENVELOPE_LIFETIME_TOO_LONG")
+        return created, expires
+
+    @staticmethod
+    def _validate_command_header(data):
+        token(data.get("command_id")); token(data.get("peer_id"))
+        if type(data.get('control_version')) is not int or data['control_version']<1:raise EnvelopeRejected('控制版本无效')
+        if not re.fullmatch(r"[a-f0-9]{64}", str(data.get("content_hash", ""))):
+            raise EnvelopeRejected("信封正文摘要无效")
+
+    def _validate_command_payload(self, data):
+        validate_command(data["payload"], self.binding)
+        for key in ("command_id", "peer_id", "content_hash", "control_version"):
+            if data[key] != data["payload"][key]:
+                raise EnvelopeRejected("命令与信封身份不符")
+        if data['kind']=='command' and data['expires_at']!=data['payload']['expires_at']:
+            raise EnvelopeRejected('命令有效期与信封不符')
+
+    @staticmethod
+    def _validate_receipt(data):
+        if 'text' in data['payload']:raise EnvelopeRejected('回执不得携带业务正文')
+        native_id=data['payload'].get('native_id')
+        if native_id is not None and (not isinstance(native_id,str) or not native_id or len(native_id)>512 or '\x00' in native_id):raise EnvelopeRejected('回执原生ID无效')
+        for key in ('command_id','account_uid','peer_id','content_hash'):
+            if data['payload'].get(key)!=data.get(key):raise EnvelopeRejected('回执内部身份不一致')
+        result(data['payload'],data['payload'].get('status'),data['payload'].get('evidence'))
+
+    @staticmethod
+    def _validate_annotations(data):
         for key in ('owner_user_id','account_uid','workbench_id'):
             if key in data['payload'] and data['payload'][key]!=data[key]:raise EnvelopeRejected('载荷绑定身份不一致')
         if 'transport_replay' in data and (data['kind']!='event' or type(data['transport_replay']) is not bool):raise EnvelopeRejected('重放标记只适用于事件传输')
@@ -279,23 +322,18 @@ class Codec:
             if data['payload'].get('peer_id')!=data.get('peer_id'):raise EnvelopeRejected('人工屏障与事件对手身份不一致')
             if data['payload'].get('direction',data['payload'].get('dir')) not in ('out','outgoing') or data['payload'].get('source_command_id'):
                 raise EnvelopeRejected('人工屏障不得附于入站或已关联机器人事件')
-        if data['kind']=='event':
-            payload=data['payload']
-            if 'manual_fence_id' in payload or 'manual_fence_version' in payload:raise EnvelopeRejected('人工屏障须置于签封顶层')
-            if 'event_id' in payload and payload['event_id']!=data['message_id']:raise EnvelopeRejected('事件稳定身份不一致')
-            if 'source_seq' in payload and (type(payload['source_seq']) is not int or payload['source_seq']<1):raise EnvelopeRejected('源序号无效')
-            if 'historical' in payload and type(payload['historical']) is not bool:raise EnvelopeRejected('历史标记无效')
-            if payload.get('historical') is True:
-                occurred=payload.get('occurred_at')
-                if type(occurred) not in (int,float) or not math.isfinite(occurred) or occurred>self.clock()+self.clock_skew:raise EnvelopeRejected('历史事件缺少真实秒级occurred_at')
-            if payload.get('source_command_id'):
-                token(payload['source_command_id'])
-                if payload.get('dir',payload.get('direction')) not in ('out','outgoing'):raise EnvelopeRejected('原命令关联只适用于原生出站事件')
-        # Classify clock skew only after all fixed identity and payload checks.
-        if created > self.clock() + self.clock_skew:
-            raise EnvelopeNotReady('ENVELOPE_TIME_AHEAD')
-        if not allow_expired and expires <= self.clock():
-            raise EnvelopeExpired('ENVELOPE_EXPIRED')
+
+    def _validate_event(self, payload, data):
+        if 'manual_fence_id' in payload or 'manual_fence_version' in payload:raise EnvelopeRejected('人工屏障须置于签封顶层')
+        if 'event_id' in payload and payload['event_id']!=data['message_id']:raise EnvelopeRejected('事件稳定身份不一致')
+        if 'source_seq' in payload and (type(payload['source_seq']) is not int or payload['source_seq']<1):raise EnvelopeRejected('源序号无效')
+        if 'historical' in payload and type(payload['historical']) is not bool:raise EnvelopeRejected('历史标记无效')
+        if payload.get('historical') is True:
+            occurred=payload.get('occurred_at')
+            if type(occurred) not in (int,float) or not math.isfinite(occurred) or occurred>self.clock()+self.clock_skew:raise EnvelopeRejected('历史事件缺少真实秒级occurred_at')
+        if payload.get('source_command_id'):
+            token(payload['source_command_id'])
+            if payload.get('dir',payload.get('direction')) not in ('out','outgoing'):raise EnvelopeRejected('原命令关联只适用于原生出站事件')
 
     def pack(self, data: dict) -> bytes:
         data = dict(data)

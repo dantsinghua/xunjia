@@ -26,6 +26,8 @@ def market_sql(tmp_path, monkeypatch):
     service = MarketService(repo, rows_provider=source.rows)
     statements = []
     connection.set_trace_callback(statements.append)
+    # Page/select reads run on this thread's read-only snapshot connection.
+    db._reader().set_trace_callback(statements.append)
     try:
         yield service, source, connection, statements
     finally:
@@ -104,7 +106,8 @@ def test_full_filters_match_injected_reference_including_missing_and_unicode(mar
                            (bid, ofr, clearing, firmness, str(i)))
     from server.market import CHIPS
     from server.quote_runtime import public_row
-    raw, _ = db.latest_by_groups(['bond-all'])
+    from tests.market_cache_support import latest_by_groups
+    raw, _ = latest_by_groups(['bond-all'])
     public = [public_row(row['latest'], row['static']) for row in raw]
     reference = MarketService(service.repo, rows_provider=lambda *_: public)
     cases = [{'keyword': 'ä'}, {'keyword': '发行人ä'}, {'keyword': '%'}, {'groups': []},

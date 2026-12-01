@@ -97,7 +97,7 @@ def test_real_cache_filters_and_paginates_selected_settlement_before_limit(cache
     market, reader, connection = cached_market
     for uni in (1, 2, 3):
         grouped = reader.source._best_of([quote(2, '+0', '+1', bid=2, ofr=2 + uni / 10)])
-        reader.db.upsert_quote(dict(bond_uni_code=str(uni), group_name='bond-clearing_T0', **grouped))
+        reader.db.upsert_quotes([dict(bond_uni_code=str(uni), group_name='bond-clearing_T0', **grouped)])[0]
     filters = {'chips': {'清算': 2}, 'prices': {'Ofr': {'lo': '2.2'}}}
     first = market.page('alice', filter_spec=filters, limit=1)
     assert first['total'] == 2 and len(first['data']) == 1
@@ -119,7 +119,7 @@ def test_public_settlement_variants_cannot_override_or_leak_private_four_fields(
         values.update(ib='OTHER_OWNER_SECRET', ibv=777, io='OTHER_OWNER_SECRET', iov=888,
                       owner='private-owner', instructions=[{'secret': 'private-instruction'}])
     grouped['settlement_quotes'] = json.dumps(variants)
-    reader.db.upsert_quote(dict(bond_uni_code='1', group_name='bond-clearing_T0', **grouped))
+    reader.db.upsert_quotes([dict(bond_uni_code='1', group_name='bond-clearing_T0', **grouped)])[0]
     for chip in (1, 2):
         own = market.page('alice', filter_spec={'chips': {'清算': chip}})['data'][0]
         other = market.page('bob', filter_spec={'chips': {'清算': chip}})['data'][0]
@@ -144,8 +144,8 @@ def test_old_cache_additive_column_migration_keeps_history_and_original_flow_ids
             market_cache.init_db(path=str(path))
             rows = connection.execute('SELECT flow_id,best_bid,clearing,settlement_quotes FROM quote_flow ORDER BY flow_id').fetchall()
             assert [tuple(row) for row in rows] == [(7, 2.1, '+0', None), (13, 2.2, '+1', None)]
-        fid = market_cache.upsert_quote(dict(bond_uni_code='1', group_name='bond-clearing_T1',
-                                             issue_time=30, best_bid=2.3, clearing='+1'))
+        fid = market_cache.upsert_quotes([dict(bond_uni_code='1', group_name='bond-clearing_T1',
+                                             issue_time=30, best_bid=2.3, clearing='+1')])[0]
         assert fid > 13
     finally:
         connection.close()

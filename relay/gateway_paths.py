@@ -1,9 +1,11 @@
-﻿"""Fixed institutional file routes; labels never become remote paths."""
+"""Fixed institutional file routes; labels never become remote paths."""
 from __future__ import annotations
 import base64
+from contextlib import contextmanager
 import hashlib
 import hmac
 import re
+import sqlite3
 from dataclasses import dataclass, field
 from .protocol import Binding, canonical, token
 
@@ -16,6 +18,19 @@ HISTORY_SECONDS = 7 * 86400
 MAX_FILE_BYTES = 50 * 1024 * 1024
 CHUNK_BYTES = 512 * 1024
 MAX_DIRECTORY_PENDING = 128
+
+@contextmanager
+def state_db(path, *, timeout, full_sync=True):
+    """One committed transaction per use over a local institution state file."""
+    db = sqlite3.connect(path, timeout=timeout)
+    db.row_factory = sqlite3.Row
+    if full_sync:
+        db.execute("PRAGMA synchronous=FULL")
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
 
 def validate_path(value):
     if not isinstance(value, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,20}", value) is None:

@@ -32,7 +32,7 @@ class Manager:
                 row=cursor.fetchone();return dict(row) if row else None
             return [dict(row) for row in cursor.fetchall()]
         def forbidden(*args,**kwargs):raise AssertionError('Preflight cannot mutate source or target')
-        migration.query=query;migration.write=forbidden
+        migration.query=query;migration.write=forbidden;migration.write_many=forbidden
         try:
             with migration.sqlite_source(self.prefix/'state/qa-history.db') as source:
                 migration.transfer(target,source,set(migration.SCHEMA),'synthetic-source',apply=False)

@@ -286,6 +286,85 @@ def _require_tables(con: sqlite3.Connection, needed: tuple[str, ...]) -> None:
         raise ValueError("组织库缺少表 " + ",".join(missing))
 
 
+# Everyone, Anonymous, Authenticated Users, BUILTIN\Users and BUILTIN\Guests.
+_BROAD_SIDS = frozenset(("S-1-1-0", "S-1-5-7", "S-1-5-11", "S-1-5-32-545", "S-1-5-32-546"))
+# GENERIC_ALL, GENERIC_READ and FILE_READ_DATA all disclose the file bytes.
+_READ_MASK = 0x10000000 | 0x80000000 | 0x1
+
+
+def windows_read_sids(path):
+    """String SIDs granted read on ``path`` by its DACL (``None`` for a NULL DACL).
+
+    Uses advapi32 through ctypes, so SID comparison is locale independent and
+    needs no pywin32. Inherit-only and non-allow entries do not grant access.
+    """
+    import ctypes
+    from ctypes import wintypes
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.GetNamedSecurityInfoW.argtypes = [wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.GetAclInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.c_int]
+    advapi32.GetAclInformation.restype = wintypes.BOOL
+    advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetAce.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    class AclSizeInformation(ctypes.Structure):
+        _fields_ = [("AceCount", wintypes.DWORD), ("AclBytesInUse", wintypes.DWORD), ("AclBytesFree", wintypes.DWORD)]
+
+    class AceHeader(ctypes.Structure):
+        _fields_ = [("AceType", ctypes.c_ubyte), ("AceFlags", ctypes.c_ubyte), ("AceSize", wintypes.WORD)]
+
+    class AccessAllowedAce(ctypes.Structure):
+        _fields_ = [("Header", AceHeader), ("Mask", wintypes.DWORD), ("SidStart", wintypes.DWORD)]
+
+    dacl, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+    # SE_FILE_OBJECT=1, DACL_SECURITY_INFORMATION=4
+    status = advapi32.GetNamedSecurityInfoW(str(path), 1, 4, None, None, ctypes.byref(dacl), None, ctypes.byref(descriptor))
+    if status:
+        raise OSError(status, "GetNamedSecurityInfoW failed")
+    try:
+        if not dacl.value:
+            return None
+        info = AclSizeInformation()
+        if not advapi32.GetAclInformation(dacl, ctypes.byref(info), ctypes.sizeof(info), 2):
+            raise OSError(ctypes.get_last_error(), "GetAclInformation failed")
+        granted = set()
+        for index in range(info.AceCount):
+            ace = ctypes.c_void_p()
+            if not advapi32.GetAce(dacl, index, ctypes.byref(ace)):
+                raise OSError(ctypes.get_last_error(), "GetAce failed")
+            entry = ctypes.cast(ace, ctypes.POINTER(AccessAllowedAce)).contents
+            # ACCESS_ALLOWED_ACE_TYPE=0; INHERIT_ONLY_ACE=0x08 does not apply to the file itself.
+            if entry.Header.AceType != 0 or entry.Header.AceFlags & 0x08 or not entry.Mask & _READ_MASK:
+                continue
+            text = wintypes.LPWSTR()
+            if not advapi32.ConvertSidToStringSidW(ace.value + AccessAllowedAce.SidStart.offset, ctypes.byref(text)):
+                raise OSError(ctypes.get_last_error(), "ConvertSidToStringSidW failed")
+            try:
+                granted.add(text.value)
+            finally:
+                kernel32.LocalFree(ctypes.cast(text, ctypes.c_void_p))
+        return granted
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
+def windows_broadly_readable(path, *, read_sids=windows_read_sids):
+    try:
+        granted = read_sids(path)
+    except OSError:
+        # An unreadable DACL cannot prove the credential is private.
+        return True
+    return granted is None or bool(granted & _BROAD_SIDS)
+
+
 class OrgReadError(RuntimeError):
     def __init__(self, code, *, state='error'):
         self.code, self.state = code, state
@@ -322,6 +401,8 @@ def read_account_org(source, account_uid, config_file, *, cache=None, clock=None
         if not key_path.is_absolute():
             key_path = cfg_path.parent / key_path
         if os.name != 'nt' and key_path.stat().st_mode & 0o077:
+            raise OrgReadError('ORG_CREDENTIALS_PERMISSIONS')
+        if os.name == 'nt' and windows_broadly_readable(key_path):
             raise OrgReadError('ORG_CREDENTIALS_PERMISSIONS')
         if not 0 < key_path.stat().st_size <= 4096:
             raise OrgReadError('ORG_CREDENTIALS_INVALID')

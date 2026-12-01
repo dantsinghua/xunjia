@@ -1,17 +1,15 @@
 """Dify 节点的解码入口，同时保留投影与校验函数的公共导出。"""
 from functools import cache
-import hashlib
 import json
 import re
-from server.negotiation.model_feedback import ANALYSIS_ASSOCIATION_CODE, MODEL_CONTRACT_ERRORS, reply_correction_feedback
-from server.negotiation.reply_render import public_information, render_reply_plan, reply_requirements, requested_volume_signature
-from server.negotiation.slots import collect_candidates, literal_member_hints, window_reference_gaps  # 保留原节点诊断导入入口。
+from server.negotiation.model_feedback import (ANALYSIS_ASSOCIATION_CODE, MODEL_CONTRACT_ERRORS, OUTPUT_CONTRACT_MARKER,
+                                               reply_correction_feedback, validate_analysis_association_feedback)
+from server.negotiation.reply_render import render_reply_plan
 from .slot_wire import decode_slot_observation, slot_candidate_index
-from .analysis_references import (OUTPUT_CONTRACT_MARKER, AnalysisAssociationError, analysis_reference_maps,
-                                  analysis_reference_metadata, validate_analysis_association_feedback)
+from .analysis_references import AnalysisAssociationError, analysis_reference_maps, analysis_reference_metadata
 from .context_projection import compact_context, validate_output_contract_feedback
-from .result_validation import _validate_observation_batch, _validate_result_strict, parse_object, validate_result
-from .output_repair import _decode_evidence_repairs, _decode_text_repair, _repair_original
+from .result_validation import _validate_observation_batch, _validate_result_strict, validate_result
+from .output_repair import _decode_evidence_repairs, _decode_text_repair
 
 
 def _price_expression(value):
@@ -110,91 +108,66 @@ def _complete_known_outbound_scopes(result, context):
     return {**result,'scopes':scopes}
 
 
-def decode_stage_result(result, context, stage):
-    """Decode model representations, then retain the original contract gates."""
-    if not isinstance(result, dict) or result.get('schema_version') != '2.2':
-        raise ValueError('Expected V2.2 result')
-    if not isinstance(context, dict) or context.get('schema_version') != '2.2' or context.get('stage') != stage:
-        raise ValueError('Wrong stage context')
-    feedback=context.get('validation_feedback')
-    output_correction=isinstance(feedback,dict) and feedback.get('mode')=='OUTPUT_CONTRACT'
-    ordinary_analysis_recovery=stage=='analysis' and output_correction
+
+def _decode_confirmation_requests(result, context, stage, *, ordinary_analysis_recovery, feedback, output_correction):
+    confirmations = result.get('confirmation_requests', [])
+    if not confirmations:
+        return None
+    if stage != 'analysis' or ('validation_feedback' in context and not ordinary_analysis_recovery) or result.get('tool_requests') or result.get('history_requests'):
+        raise ValueError('Reference confirmation requires an ordinary final analysis')
+    if not isinstance(confirmations, list) or len(confirmations) > 100:
+        raise ValueError('Unbounded reference confirmations')
+    _validate_result_strict({**result, 'observations': []}, context, stage)
+    members = {m['member_id'] for m in context['members']}
+    messages = {m['message_id']: m for m in context['messages']}
+    pending = []
+    for item in confirmations:
+        if isinstance(item, dict):
+            item = dict(item)
+            if not ordinary_analysis_recovery and 'member_id' not in item and len(members) == 1:
+                item['member_id'] = next(iter(members))
+            inbound = [ref for ref, m in messages.items() if m.get('direction') == 'in' and not m.get('historical')]
+            if not ordinary_analysis_recovery and 'source_ids' not in item and len(inbound) == 1:
+                item['source_ids'] = inbound
+        if (not isinstance(item, dict) or set(item) != {'member_id', 'side', 'source_ids'}
+                or item['member_id'] not in members or item['side'] not in ('bid', 'ofr')
+                or not isinstance(item['source_ids'], list) or not item['source_ids']
+                or any(ref not in messages or messages[ref].get('direction') != 'in'
+                       or item['member_id'] not in result['scopes'].get(ref, []) for ref in item['source_ids'])):
+            raise ValueError('Reference confirmation needs current same-member inbound sources')
+        pending.append({'member_id': item['member_id'], 'side': item['side'],
+                        'validation_error': 'REFERENCE_CONFIRMATION_REQUIRED', 'validation_path': 'confirmation_requests'})
+    remaining = {k: v for k, v in result.items() if k != 'confirmation_requests'}
+    decoded = decode_stage_result(remaining, context, stage)
+    blocked = {row['member_id'] for row in pending}
+    if any(row.get('member_id') in blocked for row in decoded.get('observations', [])):
+        raise ValueError('Unresolved reference cannot also commit price or confirmation for this member')
+    return {**decoded, 'observations': decoded.get('observations', []) + pending}
+
+
+def _decode_reply_plan(result, context, stage, *, ordinary_reply, output_correction, feedback):
+    if (not ordinary_reply or result.get('action') not in (None, 'SEND')
+            or set(result) - {'schema_version', 'action', 'reply_plan', 'trader_view'}):
+        raise ValueError('Reply plan requires an ordinary SEND response without mixed fields')
     if output_correction:
-        if ordinary_analysis_recovery:validate_analysis_association_feedback(feedback)
-        elif stage=='reply':validate_output_contract_feedback(feedback)
-        else:raise ValueError('Invalid output-contract correction stage')
-    ordinary_reply=stage=='reply' and ('validation_feedback' not in context or output_correction)
-    if ordinary_analysis_recovery and not result.get('tool_requests') and not result.get('history_requests'):
-        _validate_result_strict({**result,'observations':[]},context,stage)
-        # Complete coverage is already required. Validate known native scopes
-        # without adopting the helper's filled/reordered copy as a repair.
-        _complete_known_outbound_scopes(result,context)
-    if (stage=='analysis' and 'validation_feedback' not in context
-            and not result.get('tool_requests') and not result.get('history_requests')):
-        result=_complete_known_outbound_scopes(result,context)
-    confirmations=result.get('confirmation_requests',[])
-    if confirmations:
-        if stage!='analysis' or ('validation_feedback' in context and not ordinary_analysis_recovery) or result.get('tool_requests') or result.get('history_requests'):
-            raise ValueError('Reference confirmation requires an ordinary final analysis')
-        if not isinstance(confirmations,list) or len(confirmations)>100:raise ValueError('Unbounded reference confirmations')
-        _validate_result_strict({**result,'observations':[]},context,stage)
-        members={m['member_id'] for m in context['members']}
-        messages={m['message_id']:m for m in context['messages']}
-        pending=[]
-        for item in confirmations:
-            if isinstance(item,dict):
-                item=dict(item)
-                if not ordinary_analysis_recovery and 'member_id' not in item and len(members)==1:item['member_id']=next(iter(members))
-                inbound=[ref for ref,m in messages.items() if m.get('direction')=='in' and not m.get('historical')]
-                if not ordinary_analysis_recovery and 'source_ids' not in item and len(inbound)==1:item['source_ids']=inbound
-            if (not isinstance(item,dict) or set(item)!={'member_id','side','source_ids'}
-                    or item['member_id'] not in members or item['side'] not in ('bid','ofr')
-                    or not isinstance(item['source_ids'],list) or not item['source_ids']
-                    or any(ref not in messages or messages[ref].get('direction')!='in'
-                           or item['member_id'] not in result['scopes'].get(ref,[]) for ref in item['source_ids'])):
-                raise ValueError('Reference confirmation needs current same-member inbound sources')
-            pending.append({'member_id':item['member_id'],'side':item['side'],
-                            'validation_error':'REFERENCE_CONFIRMATION_REQUIRED','validation_path':'confirmation_requests'})
-        remaining={k:v for k,v in result.items() if k!='confirmation_requests'}
-        decoded=decode_stage_result(remaining,context,stage)
-        blocked={row['member_id'] for row in pending}
-        if any(row.get('member_id') in blocked for row in decoded.get('observations',[])):
-            raise ValueError('Unresolved reference cannot also commit price or confirmation for this member')
-        return {**decoded,'observations':decoded.get('observations',[])+pending}
-    if 'evidence_repairs' in result:
-        return _decode_evidence_repairs(result, context, stage)
-    if 'text_repair' in result:
-        return _decode_text_repair(result, context, stage)
-    if 'reply_plan' in result:
-        if (not ordinary_reply or result.get('action') not in (None,'SEND')
-                or set(result)-{'schema_version','action','reply_plan','trader_view'}):
-            raise ValueError('Reply plan requires an ordinary SEND response without mixed fields')
-        if output_correction:
-            previous=feedback['previous_output']['reply_plan']
-            current=result['reply_plan']
-            if (isinstance(current,dict) and (current.get('kind')=='HANDOFF_NOTICE' or previous.get('kind')=='HANDOFF_NOTICE')
-                    and {key:value for key,value in current.items() if key!='text'}!={key:value for key,value in previous.items() if key!='text'}):
-                raise ValueError('Output-contract correction changed frozen reply fields')
-            if (not isinstance(current,dict)
-                    or ('context_ref' in current)!=('context_ref' in previous)
-                    or current.get('context_ref')!=previous.get('context_ref')
-                    or current.get('kind')=='REPLY' and (previous['kind']!='REPLY'
-                       or current.get('question','NONE')!=previous.get('question','NONE')
-                       or feedback['reason_code']!='DIFY_MODEL_CONTRACT_BOUNDARY'
-                          and current.get('quote_value')!=previous['quote_value'])):
-                raise ValueError('Output-contract correction changed frozen reply fields')
-        proposal=render_reply_plan(context,result['reply_plan'])['proposal']
-        return validate_result({**{k:v for k,v in result.items() if k!='reply_plan'},'action':'SEND','proposal':proposal},context,stage)
-    if ordinary_reply and result.get('action')=='SEND':
-        raise ValueError('Current reply flow requires a source-bound reply_plan')
-    if _has_price_expression(result) and (stage != 'analysis' or ('validation_feedback' in context and not ordinary_analysis_recovery)
-            or result.get('tool_requests') or result.get('history_requests')):
-        raise ValueError('Price expressions require an ordinary final analysis response')
-    # Full repair responses retain their old path, including backend frozen-
-    # field rejection. Never extract a benign patch from an overreaching reply.
-    if (context.get('validation_feedback') and not ordinary_analysis_recovery or stage != 'analysis' or result.get('tool_requests')
-            or result.get('history_requests') or not isinstance(result.get('observations'), list)):
-        return validate_result(result, context, stage)
+        previous = feedback['previous_output']['reply_plan']
+        current = result['reply_plan']
+        if (isinstance(current, dict) and (current.get('kind') == 'HANDOFF_NOTICE' or previous.get('kind') == 'HANDOFF_NOTICE')
+                and {key: value for key, value in current.items() if key != 'text'} != {key: value for key, value in previous.items() if key != 'text'}):
+            raise ValueError('Output-contract correction changed frozen reply fields')
+        if (not isinstance(current, dict)
+                or ('context_ref' in current) != ('context_ref' in previous)
+                or current.get('context_ref') != previous.get('context_ref')
+                or current.get('kind') == 'REPLY' and (previous['kind'] != 'REPLY'
+                   or current.get('question', 'NONE') != previous.get('question', 'NONE')
+                   or feedback['reason_code'] != 'DIFY_MODEL_CONTRACT_BOUNDARY'
+                      and current.get('quote_value') != previous['quote_value'])):
+            raise ValueError('Output-contract correction changed frozen reply fields')
+    proposal = render_reply_plan(context, result['reply_plan'])['proposal']
+    return validate_result({**{k: v for k, v in result.items() if k != 'reply_plan'}, 'action': 'SEND', 'proposal': proposal}, context, stage)
+
+
+def _decode_observation_batch(result, context, stage, *, ordinary_analysis_recovery):
     @cache
     def candidates():
         # Every slot in this result refers to the same fixed stage context.
@@ -203,7 +176,7 @@ def decode_stage_result(result, context, stage):
     def decode(observation):
         if not isinstance(observation, dict) or 'slots' not in observation:
             return _paired_observation(observation)
-        if ordinary_analysis_recovery and not {'member_id','source_ids'} <= set(observation):
+        if ordinary_analysis_recovery and not {'member_id', 'source_ids'} <= set(observation):
             raise ValueError('Association correction needs explicit member and source IDs')
         return decode_slot_observation(observation, context, candidate_index=candidates)
 
@@ -217,6 +190,59 @@ def decode_stage_result(result, context, stage):
         return {'member_id': mid, 'side': observation.get('side'), 'validation_path': f'observations[{index}].{path}'}
 
     return _validate_observation_batch(result, context, stage, decode=decode, error_details=error_details)
+
+
+def decode_stage_result(result, context, stage):
+    """Decode model representations, then retain the original contract gates."""
+    if not isinstance(result, dict) or result.get('schema_version') != '2.2':
+        raise ValueError('Expected V2.2 result')
+    if not isinstance(context, dict) or context.get('schema_version') != '2.2' or context.get('stage') != stage:
+        raise ValueError('Wrong stage context')
+    feedback = context.get('validation_feedback')
+    output_correction = isinstance(feedback, dict) and feedback.get('mode') == 'OUTPUT_CONTRACT'
+    ordinary_analysis_recovery = stage == 'analysis' and output_correction
+    if output_correction:
+        if ordinary_analysis_recovery:
+            validate_analysis_association_feedback(feedback)
+        elif stage == 'reply':
+            validate_output_contract_feedback(feedback)
+        else:
+            raise ValueError('Invalid output-contract correction stage')
+    ordinary_reply = stage == 'reply' and ('validation_feedback' not in context or output_correction)
+    if ordinary_analysis_recovery and not result.get('tool_requests') and not result.get('history_requests'):
+        _validate_result_strict({**result, 'observations': []}, context, stage)
+        # Complete coverage is already required. Validate known native scopes
+        # without adopting the helper's filled/reordered copy as a repair.
+        _complete_known_outbound_scopes(result, context)
+    if (stage == 'analysis' and 'validation_feedback' not in context
+            and not result.get('tool_requests') and not result.get('history_requests')):
+        result = _complete_known_outbound_scopes(result, context)
+    confirmed = _decode_confirmation_requests(
+        result, context, stage, ordinary_analysis_recovery=ordinary_analysis_recovery,
+        feedback=feedback, output_correction=output_correction)
+    if confirmed is not None:
+        return confirmed
+    if 'evidence_repairs' in result:
+        return _decode_evidence_repairs(result, context, stage)
+    if 'text_repair' in result:
+        return _decode_text_repair(result, context, stage)
+    if 'reply_plan' in result:
+        return _decode_reply_plan(
+            result, context, stage, ordinary_reply=ordinary_reply,
+            output_correction=output_correction, feedback=feedback)
+    if ordinary_reply and result.get('action') == 'SEND':
+        raise ValueError('Current reply flow requires a source-bound reply_plan')
+    if _has_price_expression(result) and (stage != 'analysis' or ('validation_feedback' in context and not ordinary_analysis_recovery)
+            or result.get('tool_requests') or result.get('history_requests')):
+        raise ValueError('Price expressions require an ordinary final analysis response')
+    # Full repair responses retain their old path, including backend frozen-
+    # field rejection. Never extract a benign patch from an overreaching reply.
+    if (context.get('validation_feedback') and not ordinary_analysis_recovery or stage != 'analysis' or result.get('tool_requests')
+            or result.get('history_requests') or not isinstance(result.get('observations'), list)):
+        return validate_result(result, context, stage)
+    return _decode_observation_batch(
+        result, context, stage, ordinary_analysis_recovery=ordinary_analysis_recovery)
+
 
 
 def decode_model_output(result,context,stage):

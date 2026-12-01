@@ -7,6 +7,7 @@ from dify.negotiation_v22.node_code import decode_stage_result
 from server.negotiation.slots import collect_candidates
 from test_reference_window_policy import OWNER
 from test_slot_confirmation_race import TODAY, rolled, question, receipt, current_member
+from tests.negotiation_support import store_group
 
 
 def decoded_sides(case, snapshot, specifications, *, explicit_pre_question=False):
@@ -52,7 +53,7 @@ def test_both_sides_of_the_same_new_reply_are_confirmed_regardless_of_observatio
         assert quote.evidence['confirmed_day'] == [incoming]
     assert current_member(case)['reconfirm_day'] is None
     assert case.service.commands_core.get(OWNER, command_id)['state'] == 'SENT'
-    assert case.store.group(OWNER, case.group)['summary']['final_confirmed_volume_wan'] == '500'
+    assert store_group(case.store, OWNER, case.group)['summary']['final_confirmed_volume_wan'] == '500'
 
 
 @pytest.mark.parametrize('order', [('ofr', 'bid'), ('bid', 'ofr')])
@@ -87,4 +88,4 @@ def test_valid_post_question_sibling_cannot_authorize_explicit_pre_question_conf
     assert valid.price.value == '3.15' and valid.volume_wan == '500'
     assert valid.confirmed_day == TODAY and valid.finality == 'FINAL'
     assert current_member(case)['reconfirm_day'] is None
-    assert case.store.group(OWNER, case.group)['summary']['final_confirmed_volume_wan'] == '500'
+    assert store_group(case.store, OWNER, case.group)['summary']['final_confirmed_volume_wan'] == '500'

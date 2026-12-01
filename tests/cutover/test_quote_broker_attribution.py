@@ -98,8 +98,6 @@ def test_net_price_without_yield_does_not_create_a_public_yield_or_broker_side()
 @pytest.fixture
 def old_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(cache, '_conn', None)
-    monkeypatch.setattr(qb_source, 'DIRTY', set())
-    monkeypatch.setattr(qb_source, 'INTENT', {})
     monkeypatch.setattr(qb_source, 'REPLAY', 0)
     path = str(tmp_path / 'existing-market.db')
     db = cache.init_db(path=path)

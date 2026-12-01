@@ -37,23 +37,33 @@ def _pending(prefix):
 
 
 @contextmanager
-def deployment_guard(directory):
-    prefix = managed_prefix(directory)
-    if prefix is None:
-        yield
-        return
+def local_guard(prefix):
     descriptors = []
     try:
         for path in (prefix/'state/upgrade/operation.lock', prefix/'.xunjia-incremental.lock', prefix/'.xunjia-deploy.lock'):
             safe_path(path)
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            fd = os.open(path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
             descriptors.append(fd)
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077: raise QuoteDeploymentBusy()
             try: fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError: raise QuoteDeploymentBusy() from None
         _pending(prefix)
-        yield
+        yield descriptors
     finally:
         for fd in reversed(descriptors): os.close(fd)
+
+@contextmanager
+def deployment_guard(directory):
+    prefix=managed_prefix(directory)
+    if prefix is None:
+        yield
+        return
+    if os.environ.get('XUNJIA_BUSINESS_SERVICE')=='1':
+        from deploy.business_guard import borrow_locks
+        with borrow_locks(prefix):
+            yield
+    else:
+        with local_guard(prefix):
+            yield

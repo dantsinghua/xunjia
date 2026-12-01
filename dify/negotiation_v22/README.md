@@ -33,7 +33,9 @@ for version, folder in (('0.15.3', 'chatflow_0153'), ('1.17.1', 'chatflow_1171')
 PY
 ```
 
-产物为 `dify/chatflow_0153/v22-analysis.yml`、`v22-reply.yml` 与 `dify/chatflow_1171/` 同名两件。导入时选择工作区**已经配置**的 provider 和 model；无需改其他应用或新增供应商。1.17.1 需选该工作区现有模型插件的 provider 标识；本包不安装或升级插件。
+产物为 `dify/chatflow_0153/v22-analysis.yml`、`v22-reply.yml` 与 `dify/chatflow_1171/` 同名两件。`.venv/bin/python -m dify.negotiation_v22.build` 一次生成这四件及现场 `dify/site_workflows/{analysis,reply}.yml`（DSL 0.6.0，现场模型默认为 `dify/site_workflows/build.py` 的 `SITE_PROVIDER/SITE_MODEL`，其他现场用 `python -m dify.site_workflows.build --provider … --model …`）。导入时选择工作区**已经配置**的 provider 和 model；无需改其他应用或新增供应商。1.17.1 需选该工作区现有模型插件的 provider 标识；本包不安装或升级插件。
+
+两个 Code 节点共用一个命名空间：合同节点整文件内联 `SERVER_SOURCES/NODE_SOURCES`，投影节点只带 `select_system_prompt` 在 `prompts.py` 中传递引用的模块级函数与常量（`_SYSTEMS` 按阶段另给）。新增辅助函数无需登记；同名顶层定义会让生成直接失败。
 
 客户重新导入（含企点引用版本）：
 

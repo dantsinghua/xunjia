@@ -13,7 +13,11 @@ def contract():
 def bundle(path):
     (path / 'deploy').mkdir(parents=True)
     for name in ('control_bootstrap.py', 'common.py', 'mount_xunjia.py'):
-        (path / 'deploy' / name).write_text('frozen-' + name)
+        if name == "mount_xunjia.py":
+            frozen = Path(__file__).resolve().parents[2] / "deploy/mount_bootstrap.py"
+            (path / 'deploy' / name).write_bytes(frozen.read_bytes())
+        else:
+            (path / 'deploy' / name).write_text('frozen-' + name)
     (path / 'requirements.lock').write_text('dependency==1\n')
     (path / 'deploy/install_upgrade_control.py').write_text('present')
     return path

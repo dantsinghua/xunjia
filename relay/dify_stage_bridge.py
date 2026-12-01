@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import sys
 from time import monotonic, time
@@ -24,6 +25,9 @@ CONTRACT = 'xunjia-stage-bridge-v1'
 MIN_TIMEOUT_SECONDS = 1
 MAX_TIMEOUT_SECONDS = 150
 MAX_UPSTREAM_BYTES = 2 * 1024 * 1024
+# The QA deployment this bridge was reviewed against; XUNJIA_STAGE_BRIDGE_UPSTREAM selects another.
+DEFAULT_UPSTREAM = 'https://dify-test.frontnode.net'
+UPSTREAM_ENV = 'XUNJIA_STAGE_BRIDGE_UPSTREAM'
 _TIMING = logging.getLogger('xunjia.dify_stage_bridge')
 _ADAPTER_SOURCE = {'path': str(Path(__file__).resolve()),
                    'sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
@@ -139,7 +143,7 @@ def build_workflow_inputs(system_prompt, user_prompt, image_id=None, route='qwen
     return result
 
 
-def create_app(shim_module, *, open_request=None):
+def create_app(shim_module, *, open_request=None, expected_upstream=None):
     """Adapt only this private module instance; never change shared source files."""
     source = getattr(shim_module, '_xunjia_source', None)
     if not isinstance(source, ShimSource):
@@ -148,7 +152,8 @@ def create_app(shim_module, *, open_request=None):
     if (Path(shim_module.__file__).resolve(strict=True) != path or
             hashlib.sha256(path.read_bytes()).hexdigest() != source.sha256):
         raise ValueError('SHIM_RUNTIME_SOURCE_DRIFT')
-    if shim_module.BASE != 'https://dify-test.frontnode.net':
+    expected = expected_upstream or os.environ.get(UPSTREAM_ENV) or DEFAULT_UPSTREAM
+    if not isinstance(expected, str) or not expected.startswith('https://') or shim_module.BASE != expected:
         raise ValueError('UNEXPECTED_INQUIRY_UPSTREAM')
     timeout = shim_module.TIMEOUT
     if (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or

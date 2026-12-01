@@ -122,7 +122,7 @@ def test_control_mount_distinguishes_stopped_full_install_from_running_upgrade(t
 
 @pytest.mark.parametrize('trusted', [False, True])
 def test_fresh_active_control_is_admitted_and_quiesced_before_prefix_or_database_mutation(tmp_path, monkeypatch, trusted):
-    from tests.developer.test_fresh_install_impl import fixture
+    from tests.developer.test_fresh_install_impl import fixture, apply as fresh_apply
     fresh, manager, _ = fixture(tmp_path, monkeypatch)
     import install_upgrade_control as installer
     import upgrade_supervisor
@@ -165,7 +165,7 @@ def test_fresh_active_control_is_admitted_and_quiesced_before_prefix_or_database
         return ''
     monkeypatch.setattr(installer, 'run', systemctl)
     monkeypatch.setattr(installer, 'probe', lambda *args: None)
-    def database_step(current, evidence, apply):
+    def database_step(current, evidence, apply, consent=None):
         database_steps.append(apply)
         assert not active[0] and 'stop' in control_actions, 'The old controller must be proven stopped before DB access'
         isolated = list(tmp_path.glob('.xunjia-old-*'))
@@ -181,11 +181,11 @@ def test_fresh_active_control_is_admitted_and_quiesced_before_prefix_or_database
     monkeypatch.setattr(installer, 'install', install_control)
     if not trusted:
         with pytest.raises((ValueError, fresh.DeployError)):
-            fresh.run_fresh_install(manager, apply=True, control_unit_dir=units)
+            fresh_apply(fresh, manager, control_unit_dir=units)
         assert database_steps == [], 'Unproven active control must fail before either database preflight or DDL'
         assert (old / 'daemon-marker').read_text() == 'retained original controller'
     else:
-        result = fresh.run_fresh_install(manager, apply=True, control_unit_dir=units)
+        result = fresh_apply(fresh, manager, control_unit_dir=units)
         assert result['status'] == 'fresh_running_verified'
         assert database_steps == [False, True]
         assert active[0] and manager.service.active()

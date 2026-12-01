@@ -31,7 +31,7 @@ class ConfigTransition:
                      self.path.with_name('.' + self.path.name + '.transition.lock'))
 
     @contextmanager
-    def locked(self):
+    def locked(self, *, blocking=True):
         if (self.path.parent.resolve() != self.path.parent.absolute() or self.path.is_symlink()
                 or self.lock.parent.resolve() != self.lock.parent.absolute()):
             raise ValueError('INSTITUTION_CONFIG_RECOVERY_UNSAFE')
@@ -43,7 +43,7 @@ class ConfigTransition:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
                 raise ValueError('INSTITUTION_CONFIG_RECOVERY_UNSAFE')
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             yield
         finally:
             os.close(fd)

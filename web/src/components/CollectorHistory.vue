@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api, type NativeHistoryPage, type NativeHistoryMedia } from '../api'
 import { authFetch } from '../lib/http'
 import { imBoundAccount } from '../lib/imLink'
+import { saveBlob } from '../lib/scope'
+import { shanghaiStamp } from '../lib/format'
 const props = defineProps<{ online: boolean }>()
 const page = ref<NativeHistoryPage | null>(null), error = ref(''), busy = ref(false), peer = ref('')
 const mediaBusy = ref(''), previews = ref<Record<string, string>>({})
@@ -13,7 +15,7 @@ function cleanMedia() { for (const u of Object.values(previews.value)) URL.revok
 function clearHistory() {
   generation++; cleanMedia(); page.value = null; error.value = ''; busy.value = false
 }
-function when(v: number) { return new Date(v * 1000).toLocaleString() }
+function when(v: number) { return shanghaiStamp(v) }
 async function load(more = false) {
   if (busy.value || !imBoundAccount.value || (more && !page.value?.next_cursor)) return
   const b = { ...imBoundAccount.value }, current = ++generation, scope = pair.value
@@ -41,13 +43,14 @@ async function media(item: NativeHistoryMedia, preview: boolean) {
     if (hash !== item.sha256) throw Error('附件内容校验失败')
     if (disposed || scope !== pair.value || current !== generation) return
     const safeImage = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp'].includes(item.mime)
-    const url = URL.createObjectURL(new Blob([data], { type: safeImage ? item.mime : 'application/octet-stream' }))
+    const blob = new Blob([data], { type: safeImage ? item.mime : 'application/octet-stream' })
     if (preview && safeImage) {
+      const url = URL.createObjectURL(blob)
       if (previews.value[item.sha256]) URL.revokeObjectURL(previews.value[item.sha256])
       if (Object.keys(previews.value).length >= 5) { const key = Object.keys(previews.value)[0]!; URL.revokeObjectURL(previews.value[key]!); delete previews.value[key] }
       previews.value = { ...previews.value, [item.sha256]: url }
     } else {
-      const a = document.createElement('a'); a.href = url; a.download = item.name || item.sha256; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1500)
+      saveBlob(blob, item.name || item.sha256, 1500)
     }
   } catch (e) { if (!disposed && scope === pair.value && current === generation && !controller.signal.aborted) error.value = e instanceof Error ? e.message : '附件读取失败' }
   finally { if (requests.delete(controller)) mediaBusy.value = '' }

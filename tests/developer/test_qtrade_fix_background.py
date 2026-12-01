@@ -249,6 +249,9 @@ def test_actual_authenticated_api_configures_shared_fix_with_private_rows_and_in
     inno=QuoteControl(directory=tmp_path/'inno',reader=object(),session=inno_session,db_check=lambda:{'ok':True})
     save_quote({'account':'inno-synthetic','sid':'synthetic-sid','cookie':'','device_id':'synthetic-device'},inno.directory)
     monkeypatch.setenv('XUNJIA_QT_CONFIG',str(tmp_path/'qt.json'))
+    # QT connection changes are maintainer-only; the loopback mock QTrade is an explicitly allowed target.
+    monkeypatch.setenv('XUNJIA_DIFY_MAINTAINERS','alice,bob')
+    monkeypatch.setenv('XUNJIA_QT_ALLOWED_HOSTS','127.0.0.1')
     market=MarketService(None,rows_provider=lambda *_:[{'code':'000001.IB','name':'合成债券','bondUniCode':'1',
            'flowId':10,'ob':'2.05','obv':'500','obs':'国际','oo':'2.15','oov':'600','oos':'国利','clearing':'+1'}])
     with MockQTrade(seed=[quote(),quote('bob',**{'18004':'qt-bob','132':'1.90','134':'30000000'})]) as server:

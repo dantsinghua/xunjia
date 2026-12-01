@@ -94,6 +94,8 @@ def build_harness(tmp_path, monkeypatch, *, configured=True, selected=True):
     monkeypatch.setenv('XUNJIA_STATE_DIR', str(root / 'state'))
     monkeypatch.setenv('XUNJIA_INSTITUTION_CONFIG', str(config))
     monkeypatch.setenv('XUNJIA_MQ_ALLOW_HTTP', '0')
+    # Shared connection writes are maintainer-only; the fixture owner maintains them.
+    monkeypatch.setenv('XUNJIA_DIFY_MAINTAINERS', OWNER)
 
     def only_synthetic(opener, request, *args, **kwargs):
         url = urlsplit(request.full_url)

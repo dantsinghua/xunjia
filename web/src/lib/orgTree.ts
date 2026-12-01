@@ -1,3 +1,4 @@
+import { shanghaiStamp } from './format'
 export interface OrgDepartment { id: string; parent_id: string; name: string; order: number }
 export interface OrgMember {
   uin: string
@@ -129,7 +130,7 @@ export function orgReadNotice(org: ImOrg | null | undefined, status?: OrgStatus)
   if ((status?.org_state === 'error' || status?.org_state === 'unreported') && (org?.departments?.length || org?.members?.length)) {
     const stamp = status.org_updated_at
     return (status.org_state === 'error' ? '组织架构本次读取失败' : '工作台本次未收到组织架构') +
-      '，显示上次成功缓存' + (stamp ? ' · ' + new Date(stamp * 1000).toLocaleString() : '')
+      '，显示上次成功缓存' + (stamp ? ' · ' + shanghaiStamp(stamp) : '')
   }
   return orgEmptyLabel(org, status) || (org?.departments?.length ? `已读取组织架构，${org.departments.length} 个部门` : '已读取组织架构')
 }

@@ -1,16 +1,23 @@
-﻿"""Durable institutional directory. One consumer, many authenticated workspaces."""
+"""Durable institutional directory. One consumer, many authenticated workspaces."""
 from __future__ import annotations
-from contextlib import contextmanager
 import json
 import math
 import re
-import os
 from pathlib import Path
-import sqlite3
 import threading
 import time
-from .gateway_paths import CONTRACT, DIRECTORY_PATH, ORGANIZATION_PATH, HISTORY_SECONDS, OFFLINE_SECONDS, account_paths
+from .gateway_paths import CONTRACT, DIRECTORY_PATH, ORGANIZATION_PATH, OFFLINE_SECONDS, account_paths, state_db
 from .protocol import Codec, OwnerKeys, ProtocolError, canonical, digest, token
+
+def collector_status(value):
+    """Optional collector diagnostics; malformed or newer shapes degrade to unknown instead of rejecting the directory."""
+    if not isinstance(value,dict):value={}
+    errors=value.get("errors")
+    errors=[code for code in errors[:20] if isinstance(code,str) and re.fullmatch(r"[A-Za-z0-9_:.-]{1,80}",code)] if isinstance(errors,list) else []
+    checked=value.get("checked_at")
+    state=value.get("state")
+    return {"state":state if state in ("ready","degraded","blocked","recovering") else "unknown","errors":errors,
+            "checked_at":checked if type(checked) in (int,float) and math.isfinite(checked) else None}
 
 class InstitutionDirectory:
     def __init__(self, path, keys, *, clock=time.time):
@@ -24,13 +31,8 @@ class InstitutionDirectory:
             db.execute("INSERT OR IGNORE INTO ip_directory_identity VALUES(1,?)",(keys.institution_id,))
         self.path.chmod(0o600)
 
-    @contextmanager
     def db(self):
-        db=sqlite3.connect(self.path,timeout=15);db.row_factory=sqlite3.Row
-        db.execute("PRAGMA synchronous=FULL")
-        try:
-            with db:yield db
-        finally:db.close()
+        return state_db(self.path,timeout=15)
 
     def _decode(self, blob):
         value=self.codec._authenticated(blob)
@@ -39,55 +41,49 @@ class InstitutionDirectory:
         Codec(binding,clock=self.clock)._validate(value,allow_expired=True)
         return value
 
-    def put(self, data):
-        if data.get("owner_user_id")!=self.keys.owner_id:raise ProtocolError("INSTITUTION_DIRECTORY_OWNER_MISMATCH")
-        p=data["payload"]
-        if p.get("contract")!=CONTRACT:raise ProtocolError("DIRECTORY_CONTRACT_UNSUPPORTED")
-        kind=p.get("op");wb=token(data["workbench_id"]);uid=token(data["account_uid"])
-        channel=data.get("channel", "qidian")
-        if channel not in ("qidian", "wechat"):raise ProtocolError("DIRECTORY_CHANNEL_INVALID")
-        stamp=p.get("updated_at");revision=p.get("revision")
-        if type(stamp) not in (int,float) or not math.isfinite(stamp) or stamp>self.clock()+60 or type(revision) is not int or revision<1:raise ProtocolError("DIRECTORY_REVISION_INVALID")
-        if kind=="directory":
-            if data["kind"]!="manifest" or uid!="directory":raise ProtocolError("DIRECTORY_IDENTITY_INVALID")
-            accounts=p.get("accounts")
-            if not isinstance(accounts,list) or len(accounts)>100:raise ProtocolError("DIRECTORY_ACCOUNTS_INVALID")
-            seen=set()
-            for item in accounts:
-                if not isinstance(item,dict) or item.get("channel") not in ("qidian", "wechat") or type(item.get("online")) is not bool:raise ProtocolError("DIRECTORY_ACCOUNT_INVALID")
-                token(item.get("account_uid"));token(item.get("account_id"))
-                identity=(item["channel"],item["account_uid"])
-                if identity in seen:raise ProtocolError("DIRECTORY_DUPLICATE_ACCOUNT")
-                seen.add(identity)
-                capabilities=item.get("capabilities",[])
-                if not isinstance(capabilities,list) or any(not isinstance(v,str) or len(v)>80 for v in capabilities):raise ProtocolError("DIRECTORY_CAPABILITIES_INVALID")
-                if item.get("paths")!=account_paths(wb,item["account_uid"],channel=item["channel"]):raise ProtocolError("DIRECTORY_PATH_MISMATCH")
-        elif kind=="friends":
-            if data["kind"]!="contacts" or not isinstance(p.get("contacts"),list):raise ProtocolError("FRIENDS_INVALID")
-            if channel == "wechat":
-                groups=p.get("groups",[])
-                if not isinstance(groups,list) or len(groups)>10000:raise ProtocolError("FRIENDS_GROUPS_INVALID")
-                for group in groups:
-                    if not isinstance(group,dict) or not isinstance(group.get("native_id"),str) or not group["native_id"] or len(group["native_id"])>512:raise ProtocolError("FRIENDS_GROUP_INVALID")
-                    token(group.get("peer_id"))
-                sessions=p.get("sessions",[])
-                if not isinstance(sessions,list) or len(sessions)>10000:raise ProtocolError("FRIENDS_SESSIONS_INVALID")
-                for session in sessions:
-                    if not isinstance(session,dict) or session.get("kind") not in ("private","group") or not isinstance(session.get("native_id"),str) or not session["native_id"] or len(session["native_id"])>512:raise ProtocolError("FRIENDS_SESSION_INVALID")
-                    token(session.get("peer_id"))
-        elif kind=="organization":
-            if data["kind"]!="manifest" or uid!="organization":raise ProtocolError("ORGANIZATION_IDENTITY_INVALID")
-            state=p.get("state")
-            if state not in ("ready","empty"):
-                code=p.get("error_code")
-                if not isinstance(code,str) or re.fullmatch(r"ORG_[A-Z0-9_]{1,75}",code) is None:code="ORGANIZATION_REFRESH_FAILED"
-                with self.db() as db:db.execute("INSERT INTO ip_directory_error VALUES(?,?,?) ON CONFLICT(kind) DO UPDATE SET code=excluded.code,at=excluded.at",(kind,code,self.clock()))
-                return False
-            org=p.get("org")
-            if not isinstance(org,dict) or not isinstance(org.get("departments"),list) or not isinstance(org.get("members"),list):raise ProtocolError("ORGANIZATION_INVALID")
-            wb="institution"
-        else:raise ProtocolError("DIRECTORY_OPERATION_UNSUPPORTED")
-        if kind == "friends" and channel != "qidian":kind="friends:"+channel
+    def _validate_directory_accounts(self, accounts, wb):
+        if not isinstance(accounts,list) or len(accounts)>100:raise ProtocolError("DIRECTORY_ACCOUNTS_INVALID")
+        seen=set()
+        for item in accounts:
+            if not isinstance(item,dict) or item.get("channel") not in ("qidian", "wechat") or type(item.get("online")) is not bool:raise ProtocolError("DIRECTORY_ACCOUNT_INVALID")
+            token(item.get("account_uid"));token(item.get("account_id"))
+            identity=(item["channel"],item["account_uid"])
+            if identity in seen:raise ProtocolError("DIRECTORY_DUPLICATE_ACCOUNT")
+            seen.add(identity)
+            capabilities=item.get("capabilities",[])
+            if not isinstance(capabilities,list) or any(not isinstance(v,str) or len(v)>80 for v in capabilities):raise ProtocolError("DIRECTORY_CAPABILITIES_INVALID")
+            if item.get("paths")!=account_paths(wb,item["account_uid"],channel=item["channel"]):raise ProtocolError("DIRECTORY_PATH_MISMATCH")
+
+    def _validate_friends_payload(self, p, channel):
+        if not isinstance(p.get("contacts"),list):raise ProtocolError("FRIENDS_INVALID")
+        if channel != "wechat":
+            return
+        groups=p.get("groups",[])
+        if not isinstance(groups,list) or len(groups)>10000:raise ProtocolError("FRIENDS_GROUPS_INVALID")
+        for group in groups:
+            if not isinstance(group,dict) or not isinstance(group.get("native_id"),str) or not group["native_id"] or len(group["native_id"])>512:raise ProtocolError("FRIENDS_GROUP_INVALID")
+            token(group.get("peer_id"))
+        sessions=p.get("sessions",[])
+        if not isinstance(sessions,list) or len(sessions)>10000:raise ProtocolError("FRIENDS_SESSIONS_INVALID")
+        for session in sessions:
+            if not isinstance(session,dict) or session.get("kind") not in ("private","group") or not isinstance(session.get("native_id"),str) or not session["native_id"] or len(session["native_id"])>512:raise ProtocolError("FRIENDS_SESSION_INVALID")
+            token(session.get("peer_id"))
+
+    def _record_organization_error(self, kind, code):
+        with self.db() as db:db.execute("INSERT INTO ip_directory_error VALUES(?,?,?) ON CONFLICT(kind) DO UPDATE SET code=excluded.code,at=excluded.at",(kind,code,self.clock()))
+
+    def _validate_organization_payload(self, p, kind):
+        state=p.get("state")
+        if state not in ("ready","empty"):
+            code=p.get("error_code")
+            if not isinstance(code,str) or re.fullmatch(r"ORG_[A-Z0-9_]{1,75}",code) is None:code="ORGANIZATION_REFRESH_FAILED"
+            self._record_organization_error(kind, code)
+            return None
+        org=p.get("org")
+        if not isinstance(org,dict) or not isinstance(org.get("departments"),list) or not isinstance(org.get("members"),list):raise ProtocolError("ORGANIZATION_INVALID")
+        return "institution"
+
+    def _store_snapshot(self, kind, wb, uid, revision, stamp, p):
         fp=digest(p)
         with self.lock,self.db() as db:
             old=db.execute("SELECT * FROM ip_snapshot WHERE kind=? AND workbench=? AND account=?",(kind,wb,uid)).fetchone()
@@ -100,6 +96,29 @@ class InstitutionDirectory:
             db.execute("INSERT INTO ip_snapshot VALUES(?,?,?,?,?,?,?) ON CONFLICT(kind,workbench,account) DO UPDATE SET revision=excluded.revision,stamp=excluded.stamp,body=excluded.body,fingerprint=excluded.fingerprint",(kind,wb,uid,revision,stamp,canonical(p).decode(),fp))
             db.execute("DELETE FROM ip_directory_error WHERE kind=?",(kind,))
         return True
+
+    def put(self, data):
+        if data.get("owner_user_id")!=self.keys.owner_id:raise ProtocolError("INSTITUTION_DIRECTORY_OWNER_MISMATCH")
+        p=data["payload"]
+        if p.get("contract")!=CONTRACT:raise ProtocolError("DIRECTORY_CONTRACT_UNSUPPORTED")
+        kind=p.get("op");wb=token(data["workbench_id"]);uid=token(data["account_uid"])
+        channel=data.get("channel", "qidian")
+        if channel not in ("qidian", "wechat"):raise ProtocolError("DIRECTORY_CHANNEL_INVALID")
+        stamp=p.get("updated_at");revision=p.get("revision")
+        if type(stamp) not in (int,float) or not math.isfinite(stamp) or stamp>self.clock()+60 or type(revision) is not int or revision<1:raise ProtocolError("DIRECTORY_REVISION_INVALID")
+        if kind=="directory":
+            if data["kind"]!="manifest" or uid!="directory":raise ProtocolError("DIRECTORY_IDENTITY_INVALID")
+            self._validate_directory_accounts(p.get("accounts"), wb)
+        elif kind=="friends":
+            if data["kind"]!="contacts":raise ProtocolError("FRIENDS_INVALID")
+            self._validate_friends_payload(p, channel)
+        elif kind=="organization":
+            if data["kind"]!="manifest" or uid!="organization":raise ProtocolError("ORGANIZATION_IDENTITY_INVALID")
+            wb=self._validate_organization_payload(p, kind)
+            if wb is None:return False
+        else:raise ProtocolError("DIRECTORY_OPERATION_UNSUPPORTED")
+        if kind == "friends" and channel != "qidian":kind="friends:"+channel
+        return self._store_snapshot(kind, wb, uid, revision, stamp, p)
 
     def _input(self, seq, path, blob):
         self._apply_input(seq, path, self._decode(blob))
@@ -146,6 +165,7 @@ class InstitutionDirectory:
             for item in p["accounts"]:
                 online=not stale and item["online"]
                 value={**item,"available":online,"stale":not online,"updated_at":row["stamp"],"state":"online" if online else "offline","capabilities":item.get("capabilities",[]) if online else []}
+                if "collector_status" in item:value["collector_status"]=collector_status(item["collector_status"])
                 accounts.append(value)
                 if online:online_pairs.setdefault((item["channel"],item["account_uid"]),[]).append(value)
             workbenches.append({"workbench_id":row["workbench"],"name":p.get("workbench_name") or row["workbench"],"updated_at":row["stamp"],"stale":stale,"accounts":accounts})

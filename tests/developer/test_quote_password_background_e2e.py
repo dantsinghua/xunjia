@@ -24,7 +24,9 @@ def _app(tmp_path, *, session, login, clock):
     return app, control
 
 
-def test_password_collector_keeps_running_after_portal_logout_and_process_restart(tmp_path):
+def test_password_collector_keeps_running_after_portal_logout_and_process_restart(tmp_path, monkeypatch):
+    # Shared quote connection changes are maintainer-only.
+    monkeypatch.setenv('XUNJIA_DIFY_MAINTAINERS', 'alice')
     now = [1_800_000_000]
     ticks = []
     logins = []
@@ -99,6 +101,8 @@ def test_innodealing_cookie_rejection_relogs_without_portal_user(tmp_path, monke
     import server.quote_control as control_module
     monotonic = [1000.0]
     monkeypatch.setattr(control_module, 'time', SimpleNamespace(time=time.time, monotonic=lambda: monotonic[0]))
+    # Shared quote connection changes are maintainer-only.
+    monkeypatch.setenv('XUNJIA_DIFY_MAINTAINERS', 'alice')
     streaming = Event()
     rounds = {'n': 0}
     logins = []

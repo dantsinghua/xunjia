@@ -8,12 +8,13 @@ from server.negotiation.prices import (
     comparison, resolve_yield_suffix, valuation_quote, volume_wan,
 )
 from server.negotiation.settings import Aggregation, Settings
-@pytest.mark.parametrize('valuation,bp,expected', [
-    ('2.5818','-5','2.53'), ('2.9872','5','3.04'),
-    ('2.9949','1','3.00'), ('3.0021','-1','2.99'), ('2.5250','0','2.53'),
+@pytest.mark.parametrize('valuation,bp,side,expected', [
+    ('2.5818','-5','SELL','2.53'), ('2.9872','5','BUY','3.04'),
+    ('2.9949','1','BUY','3.01'), ('3.0021','-1','SELL','2.99'),
+    ('2.5250','0','BUY','2.53'), ('2.5250','0','SELL','2.52'),
 ])
-def test_full_precision_before_two_decimal_rounding(valuation,bp,expected):
-    assert str(valuation_quote(valuation,bp))==expected
+def test_full_precision_before_two_decimal_rounding(valuation,bp,side,expected):
+    assert str(valuation_quote(valuation,bp,our_side=side))==expected
 @pytest.mark.parametrize('suffix,anchor,expected', [('53','2.5818','2.53'),('04','2.9872','3.04'),('20','2.2','2.20')])
 def test_suffix_uses_explicit_context_not_internal_goal(suffix,anchor,expected):
     assert str(resolve_yield_suffix(suffix,contextual_anchor=anchor))==expected
@@ -78,9 +79,9 @@ def test_cross_day_absolute_stable_bp_recalculates_from_new_chinabond_snapshot()
     policy=LimitPolicy('CHINABOND_BP','5')
     assert policy.resolve(bond_code='SYN-A') is None
     value=Valuation('SYN-A','2026-10-16','2.9872','source-v1')
-    assert policy.resolve(bond_code='SYN-A',expected_valuation_date='2026-10-16',valuation=value)['value']=='3.04'
+    assert policy.resolve(bond_code='SYN-A',expected_valuation_date='2026-10-16',valuation=value,our_side='BUY')['value']=='3.04'
     with pytest.raises(InvalidFact):
-        policy.resolve(bond_code='SYN-B',expected_valuation_date='2026-10-16',valuation=value)
+        policy.resolve(bond_code='SYN-B',expected_valuation_date='2026-10-16',valuation=value,our_side='BUY')
 def test_global_context_settings_and_measured_latency_gate():
     assert Settings.from_env({}).context_messages==20
     assert Settings.from_env({'XUNJIA_BOND_CONTEXT_MESSAGES':'30'}).context_messages==30

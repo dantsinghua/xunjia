@@ -4,11 +4,12 @@ import pytest
 from server.negotiation.prices import InvalidFact, StaleDecision
 from server.negotiation.store import encoded
 from test_v22_reply_text_repair import OWNER, desk, response
+from tests.negotiation_support import command_basis
 
 
 def candidate(tmp_path):
     store, engine, _, member = desk(tmp_path)
-    basis = engine.commands.basis(OWNER, member, depends_on_group_volume=True)
+    basis = command_basis(engine.commands, OWNER, member, depends_on_group_volume=True)
     with store.write(OWNER) as tx:
         context = engine._reply_context(tx, OWNER, member, basis)
         tx.execute("INSERT INTO xj2_reply_job(job_id,member_id,request_id,basis_json,state,lease_token,lease_until,attempts,result_json,created_at) VALUES(?,?,?,?,'RUNNING',?,?,1,'{}',?)",

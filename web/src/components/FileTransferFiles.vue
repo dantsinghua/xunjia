@@ -2,6 +2,7 @@
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { api, type TransferFilePage } from '../api'
 import { imBoundAccount } from '../lib/imLink'
+import { shanghaiStamp } from '../lib/format'
 
 const props = withDefaults(defineProps<{ offline?: boolean }>(), { offline: false })
 const page = ref<TransferFilePage | null>(null), error = ref(''), busy = ref(false)
@@ -9,9 +10,7 @@ const pair = computed(() => JSON.stringify([imBoundAccount.value?.workbench_id, 
 let generation = 0
 const kinds: Record<string, string> = { catalog: '采集端目录', contacts: '通讯录', event: '消息事件', receipt: '执行回执', command: '指令', cancel: '取消指令', query: '查询指令', manifest: '文件索引', session_reset: '会话清空与同步', session_reset_ack: '会话同步确认' }
 const states: Record<string, string> = { STORED: '已保全', DELIVERED: '已移交处理', UPLOADED: '已上传', UPLOADING: '上传处理中', UNKNOWN: '结果未知，待对账', FOREIGN: '归属待核对' }
-function when(value: number | null) {
-  return value != null && Number.isFinite(value) ? new Date(value * 1000).toLocaleString() : '未记录'
-}
+function when(value: number | null) { return shanghaiStamp(value, '未记录') }
 async function load(more = false) {
   if (props.offline || busy.value || !imBoundAccount.value || (more && !page.value?.next_before)) return
   const request = ++generation, scope = pair.value, binding = { ...imBoundAccount.value }

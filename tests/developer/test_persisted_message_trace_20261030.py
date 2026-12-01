@@ -15,6 +15,7 @@ from server.negotiation.commands import Commands
 from server.negotiation.http import router
 from server.negotiation.prices import LimitPolicy
 from server.negotiation.service import Inquiry
+from tests.negotiation_support import command_basis
 
 
 OWNER = 'trace-owner'
@@ -87,7 +88,7 @@ def test_analysis_decision_and_receipt_link_by_real_ids(desk):
     job = analyze(store, thread, message, member)
     store.set_sending(OWNER, True)
     commands = Commands(store)
-    queued = commands.propose(OWNER, member, basis=commands.basis(OWNER, member), request_id='trace-reply',
+    queued = commands.propose(OWNER, member, basis=command_basis(commands, OWNER, member), request_id='trace-reply',
         proposal={'kind': 'SOCIAL', 'text': '合成回复'}, validator=lambda p: p, expires_at=NOW + 60)
     assert queued['state'] == 'QUEUED'
     trace = store.message_trace(OWNER, message)
@@ -173,11 +174,11 @@ def test_later_analysis_and_other_member_decisions_do_not_attach(desk):
     other_group = store.create_group(OWNER, bond_code='SYN-B', our_side='BUY', target_volume='1000',
                                     trade_day=DAY, policy=LimitPolicy('ABSOLUTE', '2.00'), send_allowed=True)
     other_member, _ = store.add_member(OWNER, other_group, account_uid='trace-account', peer_uid='trace-peer')
-    commands.propose(OWNER, other_member, basis=commands.basis(OWNER, other_member), request_id='other-member',
+    commands.propose(OWNER, other_member, basis=command_basis(commands, OWNER, other_member), request_id='other-member',
         proposal={'kind': 'SOCIAL', 'text': '另一券'}, validator=lambda p: p, expires_at=NOW + 60)
     second = ingest(store, thread, 2)
     analyze(store, thread, second, member)
-    commands.propose(OWNER, member, basis=commands.basis(OWNER, member), request_id='later-message',
+    commands.propose(OWNER, member, basis=command_basis(commands, OWNER, member), request_id='later-message',
         proposal={'kind': 'SOCIAL', 'text': '后一条'}, validator=lambda p: p, expires_at=NOW + 60)
     trace = store.message_trace(OWNER, message)
     assert trace['evidence']['decisions'] == []

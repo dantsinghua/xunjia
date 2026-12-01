@@ -3,11 +3,7 @@ import json
 from .analysis_references import AnalysisAssociationError
 
 
-def _validate_result_strict(result, context, stage, *, observation_batch=None):
-    if not isinstance(result, dict) or result.get('schema_version') != '2.2':
-        raise ValueError('Expected V2.2 result')
-    if not isinstance(context, dict) or context.get('schema_version') != '2.2' or context.get('stage') != stage:
-        raise ValueError('Wrong stage context')
+def _validate_request_budget(result, context, stage):
     history = result.get('history_requests', [])
     previous_history = context.get('history_results', [])
     previous_tools = context.get('tool_results', [])
@@ -55,108 +51,143 @@ def _validate_result_strict(result, context, stage, *, observation_batch=None):
             anchors.setdefault(mid, set()).update(ids)
             if len(anchors[mid]) > 30:
                 raise ValueError('Per-member stage history budget exceeded')
+    return requests, history
+
+
+def _check_observation_fields(changes, evidence, messages, known, fields):
+    if not isinstance(changes, dict) or not changes or set(changes) - fields or not isinstance(evidence, dict) or set(evidence) != set(changes):
+        raise ValueError('Every changed field needs evidence')
+    for field, allowed in (('assertion', ('QUOTE', 'INDICATIVE', 'QUESTION', 'REPORTED')),
+                           ('validity', ('ACTIVE', 'WITHDRAWN', 'UNCONFIRMED')),
+                           ('finality', ('UNKNOWN', 'NEGOTIABLE', 'FINAL'))):
+        if field in changes and changes[field] not in allowed:
+            raise ValueError('Invalid quotation ' + field)
+    for refs in evidence.values():
+        if not isinstance(refs, list) or not 1 <= len(refs) <= 30 or any(r not in known for r in refs):
+            raise ValueError('Unknown field evidence')
+        if not any(r in messages and messages[r].get('direction') == 'in' for r in refs):
+            raise ValueError('Field requires current inbound evidence')
+
+
+def _check_observation_segments(segments, known):
+    if not isinstance(segments, list) or not segments:
+        raise ValueError('Missing source segments')
+    for segment in segments:
+        if not isinstance(segment, dict) or set(segment) != {'message_id', 'text'} or segment['message_id'] not in known:
+            raise ValueError('Invalid source segment')
+        if not isinstance(segment['text'], str) or not segment['text'] or segment['text'] not in known[segment['message_id']]['text']:
+            raise ValueError('Segment must be a literal continuous source substring')
+
+
+def _check_observation_interpretation(observation, changes):
+    interpretation = observation['interpretation']
+    if not isinstance(interpretation, dict) or set(interpretation) != {'quote_owner', 'intent', 'negotiation_space', 'reason'}:
+        raise ValueError('Missing semantic interpretation')
+    if interpretation['quote_owner'] != 'COUNTERPARTY' or interpretation['intent'] not in ('QUOTE', 'INDICATIVE', 'QUESTION', 'REPORTED', 'WITHDRAW', 'SETTLEMENT'):
+        raise ValueError('Invalid quote ownership or intent')
+    if interpretation['intent'] == 'SETTLEMENT' or 'settlement_binding' in observation:
+        binding = observation.get('settlement_binding')
+        if (interpretation['intent'] != 'SETTLEMENT' or not isinstance(binding, dict)
+                or set(binding) != {'command_id', 'quote_revision'}
+                or set(changes) != {'price', 'finality'} or changes['finality'] != 'UNKNOWN'):
+            raise ValueError('Settlement supplements cannot alter price, quantity or confirmation state')
+    if interpretation['negotiation_space'] not in ('FINAL', 'NEGOTIABLE', 'UNKNOWN') or not isinstance(interpretation['reason'], str) or not interpretation['reason'].strip():
+        raise ValueError('Missing contextual negotiation-space reason')
+    if changes.get('finality') == 'FINAL' and interpretation['negotiation_space'] != 'FINAL':
+        raise ValueError('Finality cannot bypass contextual interpretation')
+
+
+def _check_observation(observation, members, messages, known, fields):
+    required = {'member_id', 'side', 'changes', 'evidence', 'segments', 'interpretation'}
+    if isinstance(observation, dict) and 'settlement_binding' in observation:
+        required.add('settlement_binding')
+    if not isinstance(observation, dict) or set(observation) != required:
+        raise ValueError('Observation needs facts, field evidence, segments and interpretation')
+    if observation['member_id'] not in members or observation['side'] not in ('bid', 'ofr'):
+        raise ValueError('Unknown counterparty side')
+    changes, evidence = observation['changes'], observation['evidence']
+    _check_observation_fields(changes, evidence, messages, known, fields)
+    _check_observation_segments(observation['segments'], known)
+    _check_observation_interpretation(observation, changes)
+    return observation
+
+
+
+def _validate_analysis_result(result, context, *, observation_batch=None):
+    messages = {m['message_id']: m for m in context['messages']}
+    members = {m['member_id']: m for m in context['members']}
+    known = dict(messages)
+    for member in members.values():
+        known.update({m['message_id']: m for m in member.get('context', [])})
+    known.update({m['message_id']: m for m in context.get('correction_context', [])})
+    corrections = result.get('corrections', [])
+    if not isinstance(corrections, list) or len(corrections) > 100:
+        raise ValueError('Invalid corrections')
+    for correction in corrections:
+        if not isinstance(correction, dict) or set(correction) != {'message_id', 'member_ids', 'evidence'}:
+            raise ValueError('Invalid correction fields')
+        if correction['message_id'] not in known or not isinstance(correction['member_ids'], list) or not correction['member_ids'] or any(m not in members for m in correction['member_ids']):
+            raise ValueError('Correction requires supplied same-thread anchors')
+        if not isinstance(correction['evidence'], list) or not correction['evidence'] or any(r not in messages or messages[r].get('direction') != 'in' for r in correction['evidence']):
+            raise ValueError('Correction requires current inbound clarification')
+    scopes = result.get('scopes')
+    unresolved = result.get('unresolved', {})
+    observations = result.get('observations')
+    if not isinstance(scopes, dict) or set(scopes) != set(messages):
+        raise ValueError('Every raw message needs an explicit scope')
+    if not isinstance(unresolved, dict) or set(unresolved) - set(messages):
+        raise ValueError('Invalid unresolved associations')
+    for mid, scope in scopes.items():
+        unclear = unresolved.get(mid, [])
+        if not isinstance(scope, list) or not isinstance(unclear, list) or any(m not in members for m in scope + unclear) or set(scope) & set(unclear):
+            raise AnalysisAssociationError('Invalid member association')
+    if not isinstance(observations, list) or len(observations) > 100:
+        raise ValueError('Invalid observations')
+    fields = {'price', 'volume_wan', 'assertion', 'validity', 'finality', 'confirmed_day'}
+
+    def check_observation(observation):
+        return _check_observation(observation, members, messages, known, fields)
+
+    if observation_batch is not None:
+        return {**result, 'observations': observation_batch(observations, check_observation)}
+    for observation in observations:
+        check_observation(observation)
+    return result
+
+
+def _validate_reply_result(result):
+    action, proposal = result.get('action'), result.get('proposal')
+    if action not in ('SEND', 'WAIT', 'HANDOFF'):
+        raise ValueError('Invalid reply action')
+    if action != 'SEND':
+        if proposal is not None:
+            raise ValueError('WAIT/HANDOFF cannot contain public text')
+        return result
+    if not isinstance(proposal, dict) or set(proposal) - {'kind', 'text', 'our_price', 'render_plan'}:
+        raise ValueError('Invalid proposal')
+    if proposal.get('kind') not in ('REPLY', 'RECONFIRM', 'ASK_VOLUME', 'CLARIFY', 'SOCIAL', 'HANDOFF_NOTICE'):
+        raise ValueError('Invalid proposal kind')
+    if not isinstance(proposal.get('text'), str) or not 1 <= len(proposal['text']) <= 1500:
+        raise ValueError('Missing bounded public text')
+    if (proposal['kind'] == 'REPLY') != isinstance(proposal.get('our_price'), dict):
+        raise ValueError('Only REPLY requires structured price')
+    return result
+
+
+def _validate_result_strict(result, context, stage, *, observation_batch=None):
+    if not isinstance(result, dict) or result.get('schema_version') != '2.2':
+        raise ValueError('Expected V2.2 result')
+    if not isinstance(context, dict) or context.get('schema_version') != '2.2' or context.get('stage') != stage:
+        raise ValueError('Wrong stage context')
+    requests, history = _validate_request_budget(result, context, stage)
     if requests or history:
         return result
     if stage == 'analysis':
-        messages = {m['message_id']: m for m in context['messages']}
-        members = {m['member_id']: m for m in context['members']}
-        known = dict(messages)
-        for member in members.values():
-            known.update({m['message_id']: m for m in member.get('context', [])})
-        known.update({m['message_id']: m for m in context.get('correction_context', [])})
-        corrections = result.get('corrections', [])
-        if not isinstance(corrections, list) or len(corrections) > 100:
-            raise ValueError('Invalid corrections')
-        for correction in corrections:
-            if not isinstance(correction, dict) or set(correction) != {'message_id', 'member_ids', 'evidence'}:
-                raise ValueError('Invalid correction fields')
-            if correction['message_id'] not in known or not isinstance(correction['member_ids'], list) or not correction['member_ids'] or any(m not in members for m in correction['member_ids']):
-                raise ValueError('Correction requires supplied same-thread anchors')
-            if not isinstance(correction['evidence'], list) or not correction['evidence'] or any(r not in messages or messages[r].get('direction') != 'in' for r in correction['evidence']):
-                raise ValueError('Correction requires current inbound clarification')
-        scopes = result.get('scopes')
-        unresolved = result.get('unresolved', {})
-        observations = result.get('observations')
-        if not isinstance(scopes, dict) or set(scopes) != set(messages):
-            raise ValueError('Every raw message needs an explicit scope')
-        if not isinstance(unresolved, dict) or set(unresolved) - set(messages):
-            raise ValueError('Invalid unresolved associations')
-        for mid, scope in scopes.items():
-            unclear = unresolved.get(mid, [])
-            if not isinstance(scope, list) or not isinstance(unclear, list) or any(m not in members for m in scope + unclear) or set(scope) & set(unclear):
-                raise AnalysisAssociationError('Invalid member association')
-        if not isinstance(observations, list) or len(observations) > 100:
-            raise ValueError('Invalid observations')
-        fields = {'price', 'volume_wan', 'assertion', 'validity', 'finality', 'confirmed_day'}
-        def check_observation(observation):
-            required = {'member_id', 'side', 'changes', 'evidence', 'segments', 'interpretation'}
-            if isinstance(observation,dict) and 'settlement_binding' in observation:
-                required.add('settlement_binding')
-            if not isinstance(observation, dict) or set(observation) != required:
-                raise ValueError('Observation needs facts, field evidence, segments and interpretation')
-            if observation['member_id'] not in members or observation['side'] not in ('bid', 'ofr'):
-                raise ValueError('Unknown counterparty side')
-            changes, evidence = observation['changes'], observation['evidence']
-            if not isinstance(changes, dict) or not changes or set(changes) - fields or not isinstance(evidence, dict) or set(evidence) != set(changes):
-                raise ValueError('Every changed field needs evidence')
-            for field, allowed in (('assertion', ('QUOTE','INDICATIVE','QUESTION','REPORTED')),
-                                   ('validity', ('ACTIVE','WITHDRAWN','UNCONFIRMED')),
-                                   ('finality', ('UNKNOWN','NEGOTIABLE','FINAL'))):
-                if field in changes and changes[field] not in allowed:
-                    raise ValueError('Invalid quotation '+field)
-            for refs in evidence.values():
-                if not isinstance(refs, list) or not 1 <= len(refs) <= 30 or any(r not in known for r in refs):
-                    raise ValueError('Unknown field evidence')
-                if not any(r in messages and messages[r].get('direction') == 'in' for r in refs):
-                    raise ValueError('Field requires current inbound evidence')
-            segments = observation['segments']
-            if not isinstance(segments, list) or not segments:
-                raise ValueError('Missing source segments')
-            for segment in segments:
-                if not isinstance(segment, dict) or set(segment) != {'message_id', 'text'} or segment['message_id'] not in known:
-                    raise ValueError('Invalid source segment')
-                if not isinstance(segment['text'], str) or not segment['text'] or segment['text'] not in known[segment['message_id']]['text']:
-                    raise ValueError('Segment must be a literal continuous source substring')
-            interpretation = observation['interpretation']
-            if not isinstance(interpretation, dict) or set(interpretation) != {'quote_owner', 'intent', 'negotiation_space', 'reason'}:
-                raise ValueError('Missing semantic interpretation')
-            if interpretation['quote_owner'] != 'COUNTERPARTY' or interpretation['intent'] not in ('QUOTE', 'INDICATIVE', 'QUESTION', 'REPORTED', 'WITHDRAW','SETTLEMENT'):
-                raise ValueError('Invalid quote ownership or intent')
-            if interpretation['intent']=='SETTLEMENT' or 'settlement_binding' in observation:
-                binding=observation.get('settlement_binding')
-                if (interpretation['intent']!='SETTLEMENT' or not isinstance(binding,dict)
-                        or set(binding)!={'command_id','quote_revision'}
-                        or set(changes)!={'price','finality'} or changes['finality']!='UNKNOWN'):
-                    raise ValueError('Settlement supplements cannot alter price, quantity or confirmation state')
-            if interpretation['negotiation_space'] not in ('FINAL', 'NEGOTIABLE', 'UNKNOWN') or not isinstance(interpretation['reason'], str) or not interpretation['reason'].strip():
-                raise ValueError('Missing contextual negotiation-space reason')
-            if changes.get('finality') == 'FINAL' and interpretation['negotiation_space'] != 'FINAL':
-                raise ValueError('Finality cannot bypass contextual interpretation')
-            return observation
+        return _validate_analysis_result(result, context, observation_batch=observation_batch)
+    if stage == 'reply':
+        return _validate_reply_result(result)
+    raise ValueError('Unknown stage')
 
-        if observation_batch is not None:
-            return {**result, 'observations': observation_batch(observations, check_observation)}
-        for observation in observations:
-            check_observation(observation)
-    elif stage == 'reply':
-        action, proposal = result.get('action'), result.get('proposal')
-        if action not in ('SEND', 'WAIT', 'HANDOFF'):
-            raise ValueError('Invalid reply action')
-        if action != 'SEND':
-            if proposal is not None:
-                raise ValueError('WAIT/HANDOFF cannot contain public text')
-        else:
-            if not isinstance(proposal, dict) or set(proposal) - {'kind', 'text', 'our_price', 'render_plan'}:
-                raise ValueError('Invalid proposal')
-            if proposal.get('kind') not in ('REPLY', 'RECONFIRM', 'ASK_VOLUME', 'CLARIFY', 'SOCIAL', 'HANDOFF_NOTICE'):
-                raise ValueError('Invalid proposal kind')
-            if not isinstance(proposal.get('text'), str) or not 1 <= len(proposal['text']) <= 1500:
-                raise ValueError('Missing bounded public text')
-            if (proposal['kind'] == 'REPLY') != isinstance(proposal.get('our_price'), dict):
-                raise ValueError('Only REPLY requires structured price')
-    else:
-        raise ValueError('Unknown stage')
-    return result
 
 
 def validate_result(result, context, stage):

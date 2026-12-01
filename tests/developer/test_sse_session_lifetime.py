@@ -20,7 +20,7 @@ def scenario(*,ttl=3,snapshot=None):
     def read(who):
         calls.append(who)
         return snapshot(clock,who) if snapshot else {'revision':len(calls)}
-    service=SimpleNamespace(store=SimpleNamespace(snapshot=read),commands_core=None)
+    service=SimpleNamespace(store=SimpleNamespace(projection_version=lambda who:read(who)['revision']),commands_core=None)
     endpoint=next(r.endpoint for r in router(service,None,None,None).routes if r.path=='/api/negotiation/updates')
     async def stream(user='alice',headers=None,token=None):
         who=AuthUser(user,'Synthetic '+user)

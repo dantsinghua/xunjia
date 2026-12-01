@@ -2,18 +2,21 @@
 Description=Xunjia Agent (separate from njcb-all)
 After=network-online.target
 Wants=network-online.target
-
 [Service]
 Type=simple
-User=root
-Group=root
+User=xunjia
+Group=xunjia
 WorkingDirectory=/home/xunjia/app
+ExecStartPre=+/usr/bin/python3 -I -B /home/xunjia/app/deploy/business_access.py /home/xunjia
+Environment=XUNJIA_BUSINESS_SERVICE=1
+ProtectSystem=strict
+ReadWritePaths=/home/xunjia/state /home/xunjia/config
+InaccessiblePaths=-/home/xunjia/state/upgrade -/home/xunjia/state/quarantine -/home/xunjia/state/nginx-mount -/home/xunjia/control
 ExecStart=/home/xunjia/app/deploy/start.sh
 Restart=on-failure
 RestartSec=3
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
-
 [Install]
 WantedBy=multi-user.target

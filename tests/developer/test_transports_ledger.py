@@ -13,7 +13,7 @@ def test_cross_transport_concurrency_claims_once_and_persists(tmp_path):
     def run(route):
         cmd=command();cmd['transport']=route
         return ReceiverLedger(path,B,clock=lambda:100).execute(cmd,lambda c:(calls.append(c['command_id']) or {'status':'sent','evidence':'native-1'}))
-    with concurrent.futures.ThreadPoolExecutor(2) as pool:results=list(pool.map(run,['oss','mail']))
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:results=list(pool.map(run,['oss','oss']))
     assert len(calls)==1
     assert {r['status'] for r in results}=={'sent'}
     assert ReceiverLedger(path,B,clock=lambda:100).reconcile(command(),lambda c:None)['status']=='sent'
@@ -32,9 +32,8 @@ def test_cancel_before_original_blocks_late_delivery_on_both_routes(tmp_path):
     ledger=ReceiverLedger(tmp_path/'r.db',B,clock=lambda:100)
     assert ledger.cancel(command())['status']=='cancelled'
     def forbidden(c):raise AssertionError('native must not run')
-    for route in ['mail','oss']:
-        cmd=command();cmd['transport']=route
-        assert ledger.execute(cmd,forbidden)['status']=='cancelled'
+    for _ in range(2):
+        assert ledger.execute(command(),forbidden)['status']=='cancelled'
 
 def test_same_id_changed_payload_or_identity_rejected_and_expired_never_runs(tmp_path):
     ledger=ReceiverLedger(tmp_path/'r.db',B,clock=lambda:100)

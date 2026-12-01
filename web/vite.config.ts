@@ -17,7 +17,8 @@ export default defineConfig(({ command }) => ({
     apply: 'build',
     enforce: 'post',
     buildStart() { buildSourceHash = sourceHash(webRoot) },
-    generateBundle(_options, bundle) {
+    // order:'post':分片懒加载后 Vite 的 import-analysis 会在 generateBundle 里改写入口的预加载依赖表,须在其之后取摘要。
+    generateBundle: { order: 'post', handler(_options, bundle) {
       const root = webRoot
       if (sourceHash(root) !== buildSourceHash) throw new Error('FRONTEND_SOURCE_CHANGED_DURING_BUILD')
       const assets = { ...publicAssets(root), ...Object.fromEntries(Object.entries(bundle).map(([name, item]) => [name,
@@ -25,7 +26,7 @@ export default defineConfig(({ command }) => ({
       this.emitFile({ type: 'asset', fileName: 'assets/build-version.json', source: JSON.stringify({
         version: buildVersion, source_hash: buildSourceHash, assets,
       }) })
-    },
+    } },
   }],
   server: {
     port: 5190,
@@ -39,5 +40,5 @@ export default defineConfig(({ command }) => ({
       '/ws': { target: 'ws://127.0.0.1:8120', ws: true },
     },
   },
-  build: { outDir: 'dist', chunkSizeWarningLimit: 2000 },
+  build: { outDir: 'dist' },
 }))

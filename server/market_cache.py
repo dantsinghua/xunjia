@@ -9,8 +9,8 @@
 内存计数器一重启就归零,前端 last-write-wins 会被旧版本号骗过去;AUTOINCREMENT 天然满足。
 生产替换成 MySQL 时表结构同构,本模块只需换驱动。
 
-线程模型:FastAPI 同步路由跑在线程池,生产端跑在事件循环(经 to_thread 写库),
-所以这里用单连接 + RLock 串行化,而不是每次开连接——量级(每秒几十条)远不到需要连接池。
+线程模型:生产端经 to_thread 写库,写入用单连接 + RLock 串行化;页面、全选和导出
+在各线程自己的只读连接上开一个 WAL 读事务取快照,读不再持写锁,也就不会卡住实时写入。
 """
 from __future__ import annotations
 
@@ -20,9 +20,10 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from itertools import count
+from pathlib import Path
 from typing import Iterable
 
-from .market_filter_sql import NAMED_BOND_SQL, _filter_where, _group_predicate, _groups_where, _has_tag
+from .market_filter_sql import NAMED_BOND_SQL, _filter_where, _has_tag
 from .market_filters import maturity_years, number
 from .market_groups import (
     PUBLIC_QUOTE_FIELDS, SETTLEMENT_FIELDS, TENOR_BUCKETS, clearing_group, groups_of, project_settlement,
@@ -93,8 +94,10 @@ DYN_COLS = (
 FLOW_COLS = ("bond_uni_code", "group_name", "issue_time") + DYN_COLS
 
 _conn: sqlite3.Connection | None = None
+_path: str | None = None
 _lock = threading.RLock()
 _transactions = count()
+_readers = threading.local()
 
 
 @contextmanager
@@ -128,9 +131,7 @@ def _projected_latest(wanted):
             [json.dumps(wanted)])
 
 
-def _connect(path: str) -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    c = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+def _functions(c: sqlite3.Connection) -> sqlite3.Connection:
     c.row_factory = sqlite3.Row
     c.create_function('xj_number', 1, number, deterministic=True)
     c.create_function('xj_years', 2, maturity_years, deterministic=True)
@@ -138,6 +139,12 @@ def _connect(path: str) -> sqlite3.Connection:
     c.create_function('xj_has_tag', 3, _has_tag, deterministic=True)
     c.create_function('xj_settlement', 3, lambda raw, clear, wanted: json.dumps(
         project_settlement({'settlement_quotes': raw, 'clearing': clear}, json.loads(wanted))), deterministic=True)
+    return c
+
+
+def _connect(path: str) -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    c = _functions(sqlite3.connect(path, check_same_thread=False, isolation_level=None))
     # WAL:生产端持续写、REST 并发读,不能让读把写卡住
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA synchronous=NORMAL")
@@ -150,15 +157,45 @@ def conn() -> sqlite3.Connection:
     return _conn
 
 
+def _reader() -> sqlite3.Connection:
+    if _conn is None or _path is None:
+        raise RuntimeError("db 未初始化,先调 init_db()")
+    cached = getattr(_readers, 'connections', None)
+    if cached is None:
+        cached = _readers.connections = {}
+    c = cached.get(_path)
+    if c is None:
+        uri = Path(_path).absolute().as_uri() + '?mode=ro'
+        c = cached[_path] = _functions(sqlite3.connect(uri, uri=True, check_same_thread=False,
+                                                       isolation_level=None, timeout=30))
+    return c
+
+
+@contextmanager
+def snapshot():
+    """本线程只读连接上的一个读事务：计数与分页同一快照，不持写锁。可嵌套。"""
+    c = _reader()
+    if c.in_transaction:
+        yield c
+        return
+    c.execute("BEGIN")
+    try:
+        yield c
+    finally:
+        if c.in_transaction:
+            c.execute("COMMIT")
+
+
 def init_db(static_rows: list[dict] | None = None, path: str = DB_PATH) -> sqlite3.Connection:
     """建表 + 灌静态主数据。幂等:表已有数据就跳过,重复调用不会重复灌。
 
     static_rows 每项按 STATIC_COLS 取值(tags 可给 list,这里转 JSON)。
     """
-    global _conn
+    global _conn, _path
     with _lock:
         if _conn is None:
             _conn = _connect(path)
+            _path = path
         c = _conn
         c.executescript(_SCHEMA)
         for table in ('quote_flow', 'quote_latest'):
@@ -203,13 +240,6 @@ def _write_one(c: sqlite3.Connection, delta: dict) -> int:
     return fid
 
 
-def upsert_quote(delta: dict) -> int:
-    """写一条流水 + 刷新 quote_latest,返回自增 flow_id。delta 键见 FLOW_COLS。"""
-    with transaction() as c:
-        fid = _write_one(c, delta)
-    return fid
-
-
 def upsert_quotes(deltas: list[dict]) -> list[int]:
     """批量版:一个事务写一整批,生产端每个 tick 只进一次锁。"""
     if not deltas:
@@ -232,8 +262,7 @@ def _static_dict(row: sqlite3.Row) -> dict:
 
 
 def static_all() -> list[dict]:
-    with _lock:
-        rows = conn().execute(f"SELECT {','.join(STATIC_COLS)} FROM bond_static ORDER BY bond_uni_code").fetchall()
+    rows = _reader().execute(f"SELECT {','.join(STATIC_COLS)} FROM bond_static ORDER BY bond_uni_code").fetchall()
     return [_static_dict(r) for r in rows]
 
 
@@ -242,11 +271,11 @@ def static_by_codes(codes: Iterable[str]) -> list[dict]:
     if not codes:
         return []
     out = []
-    with _lock:
+    with snapshot() as c:
         # SQLite 单条语句绑定参数上限 999(旧版),分片查
         for i in range(0, len(codes), 500):
             chunk = codes[i:i + 500]
-            rows = conn().execute(
+            rows = c.execute(
                 f"SELECT {','.join(STATIC_COLS)} FROM bond_static WHERE bond_uni_code IN ({','.join('?' * len(chunk))})",
                 chunk,
             ).fetchall()
@@ -268,39 +297,6 @@ def drop_unnamed() -> int:
             for table in ('quote_latest', 'quote_flow', 'bond_static'):
                 c.execute(f"DELETE FROM {table} WHERE bond_uni_code IN ({marks})", chunk)
         return len(ids)
-
-
-def latest_by_groups(groups: Iterable[str], before: int = 0, limit: int = 0) -> tuple[list[dict], int]:
-    """quote_latest ⋈ bond_static,按 flow_id 倒序做 keyset 翻页。
-
-    返回 (rows, total):rows 每项 = {"latest": {...}, "static": {...}};
-    before>0 只取 flow_id < before;limit=0 表示不限。total 是命中组的券数(≤ 券总数)。
-    """
-    groups = list(groups) or ["bond-all"]
-    where, params = _groups_where(groups)
-    latest, projection_params = _projected_latest(requested_clearings({'chips': {}, 'groups': groups}))
-    params = projection_params + params
-    sql_from = (' FROM ' + latest + ' JOIN bond_static s ON s.bond_uni_code=l.bond_uni_code'
-                + ' WHERE ' + where + ' AND ' + NAMED_BOND_SQL)
-    # 订阅列表沿用进程锁，公开/私有分页则由调用方在一个数据库快照内读取。
-    with _lock:
-        rows, total = _quote_page(conn(), sql_from, params, _LATEST_COLS, ('l.flow_id',),
-                                  before=before, limit=limit)
-    result = _quote_rows(rows, _LATEST_COLS)
-    for row in result:
-        latest = row['latest']
-        latest['group_name'] = clearing_group(latest['clearing'])
-    return result, total
-
-
-def counts() -> dict:
-    """自测 / dev 用:各表行数与 flow_id 高水位。"""
-    with _lock:
-        c = conn()
-        result = {table: c.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0]
-                  for table in ('bond_static', 'quote_flow', 'quote_latest')}
-        result['max_flow_id'] = c.execute('SELECT COALESCE(MAX(flow_id),0) FROM quote_flow').fetchone()[0]
-        return result
 
 
 # Public-query path. Private cache columns are deliberately absent here.
@@ -355,7 +351,7 @@ def query_public(f: dict, statuses: dict, *, before=0, before_uni=0, limit=50,
     latest, projection_params = _projected_latest(requested_clearings(f))
     params = projection_params + params
     sql_from = ' FROM '+latest+' JOIN bond_static s ON s.bond_uni_code=l.bond_uni_code WHERE ' + where
-    with transaction() as db:
+    with snapshot() as db:
         rows, total = _quote_page(db, sql_from, params, _PUBLIC_LATEST_COLS, ('l.flow_id', 'l.bond_uni_code'),
                                   before=before, before_uni=before_uni, limit=limit)
     return _quote_rows(rows, _PUBLIC_LATEST_COLS), total
@@ -385,7 +381,7 @@ def query_private_static(f: dict, statuses: dict, *, windcodes, before=0, before
         # whole channel. A filtered-out public row must not reappear as private.
         where+=' AND NOT EXISTS (SELECT 1 FROM bond_static member JOIN quote_latest q ON q.bond_uni_code=member.bond_uni_code WHERE member.windcode=s.windcode)'
     sql_from=' FROM bond_static s CROSS JOIN '+empty+' WHERE '+where
-    with transaction() as db:
+    with snapshot() as db:
         rows, total = _quote_page(db, sql_from, params, (), ('-1', 's.bond_uni_code'),
                                   before=before, before_uni=before_uni, limit=limit)
     return [{'latest':{'bond_uni_code':row['bond_uni_code'],'flow_id':-1,'issue_time':None},

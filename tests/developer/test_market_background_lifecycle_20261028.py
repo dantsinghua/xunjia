@@ -69,7 +69,9 @@ def test_unexpected_normal_disconnect_is_backed_off_not_a_hot_loop(tmp_path):
     asyncio.run(run())
 
 
-def test_no_page_or_valid_browser_token_is_required_after_explicit_start(tmp_path):
+def test_no_page_or_valid_browser_token_is_required_after_explicit_start(tmp_path, monkeypatch):
+    # Shared quote connection changes are maintainer-only.
+    monkeypatch.setenv('XUNJIA_DIFY_MAINTAINERS', 'alice')
     import time
     from fastapi.testclient import TestClient
     from server.app import create_app

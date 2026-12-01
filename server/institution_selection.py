@@ -113,6 +113,7 @@ class InstitutionSelection:
             if fresh:
                 preferences.update(context_id=uuid.uuid4().hex,context_version=max(int(self.repository.clock()*1000000),int(old_prefs.get("context_version",0))+1),
                     context_started_at=self.repository.clock(),context_ready=False)
+            preferences.update(self.institution._credential_tags(self.institution.config,self.institution.keys))
             preferences.update(relay_contract=CONTRACT,relay_institution_id=self.institution.keys.institution_id,
                 collector_account_id=self.institution.directory.account(wb,uid)["account_id"])
             staged=self.institution.adapter(owner,wb,uid,preferences=preferences)

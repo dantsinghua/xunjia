@@ -10,6 +10,7 @@ from tests.acceptance.test_remediation_backend_20261102 import (
     setup, submit, receipt, Engine, LimitPolicy, Aggregation,
 )
 from server.institution_selection import InstitutionSelection
+from tests.negotiation_support import command_basis
 
 
 @pytest.mark.parametrize('explicit', [False, True])
@@ -23,7 +24,7 @@ def test_dpr03_reconfirmation_uses_selected_native_proof(tmp_path, selected, tim
     mid, tid = store.add_member('owner', gid, account_uid='account', peer_uid='peer')
     store.set_sending('owner', True)
     store.rollover('owner', gid, trade_day=today)
-    cmd = service.commands_core.propose('owner', mid, basis=service.commands_core.basis('owner', mid),
+    cmd = service.commands_core.propose('owner', mid, basis=command_basis(service.commands_core, 'owner', mid),
         request_id='reconfirm', proposal={'kind': 'RECONFIRM', 'text': 'Please confirm today'},
         validator=lambda body: body, expires_at=clock() + 120)
     cid = cmd['command_id']
@@ -76,7 +77,7 @@ def test_dpr03_reconfirmation_uses_selected_native_proof(tmp_path, selected, tim
     if selected == 'native-B' and timing == 15 and not explicit:
         store.set_sending('owner', True, member_id=mid)
         fresh = service.commands_core.propose('owner', mid,
-            basis=service.commands_core.basis('owner', mid), request_id='fresh-authorized-confirmation',
+            basis=command_basis(service.commands_core, 'owner', mid), request_id='fresh-authorized-confirmation',
             proposal={'kind': 'RECONFIRM', 'text': 'Please confirm again'}, validator=lambda body: body,
             expires_at=clock() + 120)
         assert fresh['state'] == 'QUEUED', fresh
@@ -148,7 +149,10 @@ def test_dpr04_unknown_blocks_cross_owner_physical_account_and_peer(tmp_path):
     class Runtime:
         configured = True
         _lock = RLock()
-        keys = SimpleNamespace(institution_id='isolated-institution')
+        from server.institution_runtime import InstitutionRuntime
+        _credential_tags = staticmethod(InstitutionRuntime._credential_tags)
+        config = {'base_url': 'https://workspace-fixture.invalid'}
+        keys = SimpleNamespace(institution_id='isolated-institution', sign_key=b'test-only-wire-key'.ljust(32, b'0'))
         directory = SimpleNamespace(
             account=lambda wb, uid: {'channel': 'qidian', 'account_id': 'slot-' + uid,
                                     'capabilities': ['negotiation-v22-watermark']},

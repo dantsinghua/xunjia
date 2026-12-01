@@ -7,6 +7,7 @@ import pytest
 
 from test_production_flow import NOW, OWNER, confirm, desk, draft, item, raw
 from test_acceptance_contract import current, observation, parser, setup_groups
+from tests.negotiation_support import store_group
 
 
 def test_association_correction_revokes_wrong_contribution_without_inventing_new_price(desk):
@@ -24,7 +25,7 @@ def test_association_correction_revokes_wrong_contribution_without_inventing_new
     response = client.post(path, json=body)
     assert response.status_code == 200, response.text
     assert current(app, a).price is None
-    assert app.state.repository.group(OWNER, groups["SYN-A"]["group_id"])["summary"]["reported_volume_wan"] == "0"
+    assert store_group(app.state.repository, OWNER, groups["SYN-A"]["group_id"])["summary"]["reported_volume_wan"] == "0"
     assert current(app, b).price is None, "Association correction is not permission to fabricate a new bond quote"
     history = client.get("/api/negotiation/messages/" + a["thread_id"]).json()["data"]["messages"]
     original = next(row for row in history if row["message_id"] == message_id)
@@ -199,7 +200,7 @@ def test_unresolved_fragment_allows_one_actual_clarification_without_changing_kn
     assert transport.sent[-1]["text"] == "请确认另一只是哪个券？"
     assert current(app, a).price.value == "3.10" and current(app, a).volume_wan == "500"
     assert current(app, b).price is None
-    assert app.state.repository.group(OWNER, groups["SYN-A"]["group_id"])["state"] == "OPEN"
+    assert store_group(app.state.repository, OWNER, groups["SYN-A"]["group_id"])["state"] == "OPEN"
     app.state.negotiation_engine.run_once()
     app.state.dispatcher.run_once()
     assert len(transport.sent) == 2, "No new peer evidence means no repeated clarification"
@@ -253,5 +254,5 @@ def test_archiving_whole_group_checks_other_counterpartys_unknown_command(desk):
     assert client.post("/api/negotiation/groups/" + group["group_id"] + "/sending", json={"allowed": False}).status_code == 200
     response = client.post("/api/sessions/" + peers["peer-a"]["member_id"] + "/archive")
     assert response.status_code in (400, 409), "Whole-group archival must reject another member's unresolved native command"
-    assert app.state.repository.group(OWNER, group["group_id"])["archived"] == 0
+    assert store_group(app.state.repository, OWNER, group["group_id"])["archived"] == 0
     assert commands.get(OWNER, queued["command_id"])["state"] == "UNKNOWN"

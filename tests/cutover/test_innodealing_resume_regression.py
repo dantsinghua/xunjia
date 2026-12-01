@@ -146,15 +146,13 @@ class ExistingQuoteDatabase:
 @pytest.fixture
 def recovery(tmp_path, monkeypatch):
     monkeypatch.setattr(market_cache, '_conn', None)
-    monkeypatch.setattr(qb_source, 'DIRTY', set())
-    monkeypatch.setattr(qb_source, 'INTENT', {})
     monkeypatch.setattr(qb_source, 'REPLAY', 0)
     values = {'QB_CONFIG_DIR': str(tmp_path / 'credentials'),
               'QB_MYSQL_HOST': 'synthetic-current-host.invalid', 'QB_MYSQL_PORT': '3337',
               'QB_MYSQL_USER': 'synthetic-user', 'QB_MYSQL_PASSWORD': 'synthetic-password',
               'QB_MYSQL_DB': 'synthetic-existing-db', 'XUNJIA_QUOTE_SOURCE': 'qb',
               'XUNJIA_QUOTE_CACHE': str(tmp_path / 'market.db'),
-              'XUNJIA_QUOTE_AUTOSTART': '1'}
+              'XUNJIA_QUOTE_AUTOSTART': '1', 'XUNJIA_DIFY_MAINTAINERS': 'manager'}
     for key, value in values.items(): monkeypatch.setenv(key, value)
     database = ExistingQuoteDatabase()
     monkeypatch.setattr(pymysql, 'connect', database.connect)

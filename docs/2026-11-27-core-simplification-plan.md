@@ -235,7 +235,7 @@
 | [collector/qb_apollo.py](../collector/qb_apollo.py) | 自有源码／定义 | 114 | 154 | `fafd8094c9ba` | 去掉两处恒真嵌套，保留字段解释注释和既有映射。 |
 | [collector/qb_gateway.py](../collector/qb_gateway.py) | 自有源码／定义 | 59 | 88 | `421d74ea56bf` | 已在行限内，按调用关系共同验证。 |
 | [collector/qb_login.py](../collector/qb_login.py) | 自有源码／定义 | 75 | 97 | `88692e8826ea` | 已在行限内，按调用关系共同验证。 |
-| [collector/qb_run.py](../collector/qb_run.py) | 自有源码／定义 | 119 | 145 | `56798f450405` | 已在行限内，按调用关系共同验证。 |
+| ~~collector/qb_run.py~~ | 已删除 | — | — | — | 2026-11-30 删除：托管采集会话 `collector/managed_session.py` 取代独立入口，不再随包分发。 |
 | [collector/qb_sign.py](../collector/qb_sign.py) | 自有源码／定义 | 16 | 30 | `7787544eb5a5` | 已在行限内，按调用关系共同验证。 |
 | [collector/qb_ws.py](../collector/qb_ws.py) | 自有源码／定义 | 92 | 130 | `535104e1b6d6` | 核查未用导入 struct；保留两类帧的不同解码行为。 |
 | [collector/qtrade_fix.py](../collector/qtrade_fix.py) | 自有源码／定义 | 332 | 371 | `32e46d22b52e` | 拆帧编解码、序列缺口处理和会话循环，核对重发、GapFill 及只读会话限制。 |

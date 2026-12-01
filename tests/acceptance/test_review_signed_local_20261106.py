@@ -55,8 +55,9 @@ def test_cli_uses_archived_signed_bytes_and_existing_supervisor_exactly_once(loc
     assert data.case.store.get('input:' + identity)['sha256'] == hashlib.sha256(original).hexdigest()
     data.package.write_bytes(b'original source changed after acceptance')
     installs = []
-    def supervised(prefix, job, python, script, *, progress):
+    def supervised(prefix, job, python, script, *, timeout, progress):
         assert job == identity and prefix == data.case.prefix
+        assert timeout >= 3300
         assert script.name == 'upgrade_subprocess.py'
         stage = archive.parent
         assert (stage / 'upgrade.py').read_bytes() == data.case.signing.source

@@ -12,6 +12,7 @@ from server.auth import AuthConfig
 from server.negotiation.prices import LimitPolicy,Valuation,InvalidFact
 from server.quote_runtime import QBMarket
 from server.reference_data import ReferenceSnapshot
+from tests.negotiation_support import store_group
 OWNER='synthetic-valuation-owner'
 class Reference:
     def __init__(self):self.day='2026-10-16';self.value='2.5818';self.connected=True;self.reads=0
@@ -32,7 +33,7 @@ def setup(tmp_path):
         expected_valuation_date=ref.day,send_allowed=True)
     member,thread=store.add_member(OWNER,group,account_uid='synthetic-account',peer_uid='synthetic-peer')
     return app,ref,now,group,member,thread
-def group(app,g):return app.state.repository.group(OWNER,g)
+def group(app,g):return store_group(app.state.repository, OWNER,g)
 def test_database_connection_recovery_recalculates_same_day_without_restart(tmp_path):
     app,ref,now,g,m,t=setup(tmp_path)
     app.state.repository.set_sending(OWNER,False)
@@ -178,8 +179,8 @@ def test_application_market_loop_consumes_new_valuation_without_best_quote_delta
     with TestClient(app):
         deadline=time.monotonic()+2
         while time.monotonic()<deadline:
-            if json.loads(store.group(OWNER,gid)['boundary_json'])['value']=='2.75':break
+            if json.loads(store_group(store, OWNER,gid)['boundary_json'])['value']=='2.75':break
             time.sleep(.02)
-        assert calls and json.loads(store.group(OWNER,gid)['boundary_json'])['value']=='2.75'
+        assert calls and json.loads(store_group(store, OWNER,gid)['boundary_json'])['value']=='2.75'
         assert store.quote(OWNER,member,'ofr').price is None
-        assert not store.group(OWNER,gid)['send_allowed']
+        assert not store_group(store, OWNER,gid)['send_allowed']

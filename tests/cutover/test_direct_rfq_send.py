@@ -63,7 +63,7 @@ def test_direct_accepts_explicit_initial_price_without_boundary_comparison(tmp_p
         assert counts(app)=={'xj2_batch':1,'xj2_group':1,'xj2_command':1}
         assert transport.sent==[]
 
-@pytest.mark.parametrize('side,opening,boundary',[('BUY','1.10','2.02'),('SELL','2.50','1.98')])
+@pytest.mark.parametrize('side,opening,boundary',[('BUY','1.10','2.02'),('SELL','2.50','1.97')])
 def test_bp_uses_sourced_boundary_ignores_browser_conversion_and_preserves_opening(tmp_path,side,opening,boundary):
     with desk(tmp_path) as (app,client,transport):
         app.state.repository.save_preferences(OWNER,{'floors':{'SYN-DIRECT':{'kind':'bp','value':'2'}}})

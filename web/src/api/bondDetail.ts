@@ -1,6 +1,7 @@
 import { HISTORY_RANGES, type BondDetail, type ChannelBest, type HistoryRange } from '../lib/types'
 import { normBond } from './bondRows'
 import { numberText, textOr, timeOfDay, type Dict } from './fields'
+import { shanghaiDate, shanghaiTime } from '../lib/format'
 
 /* ============================ 债券详情组装 ============================ */
 type CurvePoint = { t: number; y: number }
@@ -37,14 +38,15 @@ function drawCurve(data: ReturnType<typeof readCurve>, window?: { start: number;
   let low = Math.min(...all.map(p => p.y)), high = Math.max(...all.map(p => p.y))
   if (low === high) { const pad = Math.max(Math.abs(low) * .001, .0001); low -= pad; high += pad }
   result.min = low.toFixed(4); result.max = high.toFixed(4)
-  const label = (stamp: number) => new Date(stamp * 1000).toLocaleString('zh-CN', !window
-    ? {timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit'}
-    : {timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit'})
+  const label = (stamp: number) => {
+    const date = new Date(stamp * 1000)
+    return window ? shanghaiDate(date).slice(5).replace('-', '/') : shanghaiTime(date).slice(0, 5)
+  }
   result.d0 = label(start); result.d1 = label((start + end) / 2); result.d2 = label(end)
   for (const [target, values] of series) {
     if (window && values.length===1) {
       const point=values[0]
-      const date=new Date((point.t+8*3600)*1000).toISOString().slice(0,10)
+      const date=shanghaiDate(new Date(point.t*1000))
       result[target+'SingleLabel']=date+' · '+point.y.toFixed(4)+'%'
     }
     result[target] = values.map(p =>

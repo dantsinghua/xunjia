@@ -14,6 +14,7 @@ from dify.negotiation_v22.build import build
 from server.negotiation.prices import LimitPolicy
 from server.negotiation.slots import collect_candidates
 from test_reference_window_policy import DAY, OWNER, Desk
+from tests.negotiation_support import store_group
 
 
 def quote(case, member=None, side='ofr'):
@@ -108,7 +109,7 @@ def analyze(case, text, build_observations, *, version='0.15.3', crop=False):
 
 
 def no_coverage(case, group=None):
-    summary = case.store.group(OWNER, group or case.group)['summary']
+    summary = store_group(case.store, OWNER, group or case.group)['summary']
     assert summary['reported_volume_wan'] == '0'
     assert summary['price_eligible_volume_wan'] == summary['final_confirmed_volume_wan'] == '0'
 
@@ -193,7 +194,7 @@ def test_old_quantity_rejection_is_member_scoped_and_preserves_other_bond_new_fa
     after_b = quote(case, member_b)
     assert after_b['price']['value'] == '3.16' and after_b['volume_wan'] == '800'
     no_coverage(case)
-    assert case.store.group(OWNER, group_b)['summary']['reported_volume_wan'] == '800'
+    assert store_group(case.store, OWNER, group_b)['summary']['reported_volume_wan'] == '800'
 
 
 def test_multiple_bonds_with_correct_current_quantities_are_not_globally_rejected(tmp_path):

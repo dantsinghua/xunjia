@@ -48,7 +48,7 @@ test('所有HTTP携带询价独立token，HTTP失败不当业务成功',async()=
  globalThis.fetch=async(_url,init)=>{headers=new Headers(init?.headers);return new Response(JSON.stringify({hint:'unauthorized'}),{status:401})}
  assert.equal((await api.rfqStop({windcodes:['A.IB']})).ok,false)
  assert.equal(headers?.get('Authorization'),'Bearer token-x')
- assert.equal(headers?.get('X-Auth-Token'),'token-x')
+ assert.equal(headers?.get('X-Auth-Token'),null)
 })
 test('新账号策略是未保存草稿，首次保存显式personal且不自动写入',async()=>{
  let writes=0;let sent:any

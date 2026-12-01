@@ -8,10 +8,8 @@ from __future__ import annotations
 import argparse
 import ast
 from contextlib import closing, contextmanager
-import fcntl
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -25,13 +23,19 @@ APP = ROOT / "app" if (ROOT / "app/server/schema.py").is_file() else ROOT
 sys.path.insert(0, str(APP))
 sys.path.insert(0, str(ROOT / "deploy"))
 from common import atomic_json, read_env, effective_env
+from sysutil import DATABASE, exclusive_lock, parse_properties
 from server.schema import TABLES, statements
 from server.health import schema_health
 from server.db import Transaction
 
-DATABASE = "xunjia_business"
+# A DDL statement (CREATE INDEX on a large table) may legitimately run for many
+# minutes; the 30 second read timeout stays for metadata and fresh-install DDL.
+DDL_READ_TIMEOUT = 1800
 QB_TABLES = ("qb_live_best_quote", "qb_live_trade", "qb_broker", "qb_bond_dict")
 QB_VIEW = "qb_live_best_quote_latest"
+# Declared in collector/schema_qb_live.sql; collector/migrate_qb_live_indexes.sql for existing tables.
+QB_INDEXES = (("qb_live_best_quote", "idx_bond_cnbd_time", ("bond_uni_code", "cnbd_date", "update_time")),
+              ("qb_live_best_quote", "idx_update_time", ("update_time",)))
 
 
 class UpgradeError(ValueError):
@@ -110,7 +114,7 @@ def quote_statements(source=None):
             raise UpgradeError("QUOTE_SCHEMA_SOURCE_INVALID")
         result.append({"kind": "create_table", "object": table,
                        "sql": sql.replace("CREATE TABLE IF NOT EXISTS " + table,
-                                          "CREATE TABLE IF NOT EXISTS `xunjia_business`." + identifier(table), 1)})
+                                          "CREATE TABLE IF NOT EXISTS " + identifier(DATABASE) + "." + identifier(table), 1)})
     view = parts[-1]
     if (not view.startswith("CREATE OR REPLACE VIEW " + QB_VIEW + " AS")
             or re.search(r"\bSELECT\s+b\.name_broker\s+AS\s+broker\s*,\s*d\.bond_code\s*,\s*d\.bond_short_name\s*,\s*q\.\*", view, re.I) is None
@@ -120,7 +124,7 @@ def quote_statements(source=None):
             or set(re.findall(r"\b([A-Za-z_]\w*)\.(?:[A-Za-z_]\w*|\*)", view)) - {"q", "d", "b"}):
         raise UpgradeError("QUOTE_SCHEMA_SOURCE_INVALID")
     for name in (*QB_TABLES, QB_VIEW):
-        view = re.sub(r"\b" + re.escape(name) + r"\b", "`xunjia_business`." + identifier(name), view)
+        view = re.sub(r"\b" + re.escape(name) + r"\b", identifier(DATABASE) + "." + identifier(name), view)
     result.append({"kind": "create_view", "object": QB_VIEW, "sql": view})
     return result
 
@@ -171,6 +175,7 @@ def verify_server(connection):
 
 @contextmanager
 def migration_connection(options, connect, verify, error, unavailable, *, missing_driver=None):
+    options = {**options, "read_timeout": max(options.get("read_timeout", 0), DDL_READ_TIMEOUT)}
     connection = None
     try:
         if connect is None:
@@ -193,11 +198,53 @@ def migration_connection(options, connect, verify, error, unavailable, *, missin
             connection.close()
 
 
+def landed_after_failure(options, connect, verify, check):
+    """After a client-side DDL failure, ask the server on a fresh session whether the object exists.
+
+    Returns True only on positive proof; any error keeps the outcome UNKNOWN.
+    """
+    try:
+        if connect is None:
+            import pymysql
+            connection = pymysql.connect(**options, cursorclass=pymysql.cursors.DictCursor)
+        else:
+            connection = connect(**options)
+    except Exception:
+        return False
+    try:
+        verify(connection)
+        connection.select_db(DATABASE)
+        return check(connection) is True
+    except Exception:
+        return False
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
+
+
+def index_exists(connection, table, index, columns):
+    """Exact, complete (non-prefix) index on `columns` in order, read from information_schema."""
+    rows = query(connection, "SELECT SEQ_IN_INDEX,COLUMN_NAME,SUB_PART FROM INFORMATION_SCHEMA.STATISTICS "
+                 "WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s AND INDEX_NAME=%s ORDER BY SEQ_IN_INDEX",
+                 (DATABASE, table, index))
+    return (bool(rows) and all(row["SUB_PART"] is None for row in rows)
+            and [row["COLUMN_NAME"] for row in rows] == list(columns))
+
+
+def index_absent(connection, table, index):
+    return not query(connection, "SELECT SEQ_IN_INDEX,COLUMN_NAME,SUB_PART FROM INFORMATION_SCHEMA.STATISTICS "
+                     "WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s AND INDEX_NAME=%s ORDER BY SEQ_IN_INDEX",
+                     (DATABASE, table, index))
+
+
 class AdditiveMigrationJournal:
     def __init__(self, folder, options, ddl, error, code, write):
         self.write = write
         self.state = folder / 'journal.json'
         self.error, self.code = error, code
+        self.verified_after_failure = False
         identity = hashlib.sha256(json.dumps([options['host'], options['port'], DATABASE]).encode()).hexdigest()
         self.record = {'database_identity': identity, 'ddl': ddl}
         if folder.resolve() != folder or folder.is_symlink() or self.state.is_symlink():
@@ -210,7 +257,8 @@ class AdditiveMigrationJournal:
         self.write(self.state, {**self.record, 'status': value})
 
     @contextmanager
-    def change(self, read_backup, previous_attempt):
+    def change(self, read_backup, previous_attempt, landed=None):
+        """`landed()` re-reads the server on a fresh session; only its positive proof settles a failed DDL."""
         if self.prior:
             # An interrupted ALTER may still be running server-side. Never replay
             # while the observed column is absent; operator reconciliation needed.
@@ -221,10 +269,22 @@ class AdditiveMigrationJournal:
         self.status('STARTED')
         try:
             yield
+        except Exception:
+            if landed is None or not landed():
+                self.status('UNKNOWN')
+                raise self.error(self.code + '_OUTCOME_UNKNOWN_RETRY_CHECK_FIRST') from None
+            self.verified_after_failure = True
+            self.write(self.state, {**self.record, 'status': 'VERIFIED', 'verified_after_failure': True})
+            return
         except BaseException:
             self.status('UNKNOWN')
             raise self.error(self.code + '_OUTCOME_UNKNOWN_RETRY_CHECK_FIRST') from None
         self.status('VERIFIED')
+
+
+def landed_check(options, connect, verify, check):
+    """Deferred landed_after_failure probe for AdditiveMigrationJournal.change."""
+    return lambda: landed_after_failure({**options, "read_timeout": DDL_READ_TIMEOUT}, connect, verify, check)
 
 
 def inspect_database(connection):
@@ -247,6 +307,22 @@ def inspect_database(connection):
     before["events"] = [row["EVENT_NAME"] for row in query(connection,
         "SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA=%s", (DATABASE,))]
     return before
+
+
+def populated_tables(connection, before):
+    """Names of existing base tables holding at least one row; row contents are never read."""
+    populated = []
+    for item in before.get("objects", []):
+        if item.get("type") != "BASE TABLE":
+            continue
+        row = query(connection, "SELECT 1 AS present FROM " + identifier(DATABASE) + "." + identifier(item["name"]) + " LIMIT 1", one=True)
+        if row:
+            populated.append(item["name"])
+    return populated
+
+
+def drop_confirmation(options):
+    return DATABASE + "@" + options["host"]
 
 
 def plan_fresh(before, *, quote_enabled=False):
@@ -272,11 +348,11 @@ def plan_fresh(before, *, quote_enabled=False):
         raise UpgradeError("INVALID_DATABASE_SNAPSHOT")
     steps = []
     if not before["database_exists"]:
-        steps.append({"kind": "create_database", "sql": "CREATE DATABASE IF NOT EXISTS `xunjia_business` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"})
+        steps.append({"kind": "create_database", "sql": "CREATE DATABASE IF NOT EXISTS " + identifier(DATABASE) + " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"})
     for obj in sorted(objects, key=lambda item: (item["type"] != "VIEW", item["name"])):
         kind = "VIEW" if obj["type"] == "VIEW" else "TABLE"
         steps.append({"kind": "drop_" + kind.lower(), "object": obj["name"],
-                      "sql": "DROP " + kind + " IF EXISTS `xunjia_business`." + identifier(obj["name"])})
+                      "sql": "DROP " + kind + " IF EXISTS " + identifier(DATABASE) + "." + identifier(obj["name"])})
     ddl = statements(mysql=True)
     if len(ddl) != len(TABLES) or len(set(TABLES)) != len(TABLES):
         raise UpgradeError("SCHEMA_SOURCE_INVALID")
@@ -285,7 +361,7 @@ def plan_fresh(before, *, quote_enabled=False):
         if not table.startswith("xj2_") or not sql.startswith(prefix) or ";" in sql:
             raise UpgradeError("SCHEMA_SOURCE_INVALID")
         qualified = sql.replace("CREATE TABLE IF NOT EXISTS " + table,
-                                "CREATE TABLE IF NOT EXISTS `xunjia_business`." + identifier(table), 1)
+                                "CREATE TABLE IF NOT EXISTS " + identifier(DATABASE) + "." + identifier(table), 1)
         steps.append({"kind": "create_table", "object": table, "sql": qualified})
     # Use the same additive QA schema as incremental upgrades. App construction
     # requires these tables even before the first QA request is received.
@@ -293,7 +369,7 @@ def plan_fresh(before, *, quote_enabled=False):
     for table, sql in qa_statements().items():
         steps.append({"kind": "create_table", "object": table, "sql": sql})
     steps.append({"kind": "initialize_qa_history", "object": "xj2_qa_meta",
-                  "sql": "INSERT IGNORE INTO `xunjia_business`.`xj2_qa_meta` (`key`,`value`) VALUES ('created_at',UNIX_TIMESTAMP())"})
+                  "sql": "INSERT IGNORE INTO " + identifier(DATABASE) + ".`xj2_qa_meta` (`key`,`value`) VALUES ('created_at',UNIX_TIMESTAMP())"})
     if quote_enabled:
         steps.extend(quote_statements())
     return {"database": DATABASE, "preserve_history": False, "quote_enabled": quote_enabled,
@@ -311,7 +387,7 @@ def require_service_stopped(service):
                                 capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.SubprocessError):
         raise UpgradeError("SERVICE_STATUS_UNVERIFIED") from None
-    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    values = parse_properties(result.stdout)
     if result.returncode or values.get("LoadState") not in ("loaded", "not-found"):
         raise UpgradeError("SERVICE_STATUS_UNVERIFIED")
     if values.get("ActiveState") not in ("inactive", "failed") or values.get("MainPID") != "0":
@@ -323,7 +399,7 @@ def safe_failure(exc):
     return {"error_type": type(exc).__name__, "database_error_code": code}
 
 
-def apply_plan(connection, plan, evidence):
+def apply_plan(connection, plan, evidence, *, consent=None):
     evidence = Path(evidence)
     if plan != plan_fresh(plan.get("before", {}), quote_enabled=plan.get("quote_enabled", False)):
         raise UpgradeError("PLAN_CHANGED")
@@ -331,6 +407,8 @@ def apply_plan(connection, plan, evidence):
     if journal_path.exists():
         raise UpgradeError("DDL_JOURNAL_ALREADY_EXISTS")
     journal = {"database": DATABASE, "started_at": time.time(), "status": "STARTED", "steps": []}
+    if consent is not None:
+        journal["consent"] = consent
     atomic_json(journal_path, journal)
     setting = query(connection, "SELECT @@SESSION.FOREIGN_KEY_CHECKS AS enabled", one=True)
     enabled = setting.get("enabled") if isinstance(setting, dict) else None
@@ -409,11 +487,11 @@ def verify_fresh(connection, *, quote_enabled=False):
         raise UpgradeError("FRESH_SCHEMA_OBJECT_SET_MISMATCH")
     if quote_enabled:
         for table, required in quote_columns().items():
-            columns = query(connection, "SHOW COLUMNS FROM `xunjia_business`." + identifier(table))
+            columns = query(connection, "SHOW COLUMNS FROM " + identifier(DATABASE) + "." + identifier(table))
             if not required <= {row["Field"] for row in columns}:
                 raise UpgradeError("FRESH_QUOTE_SCHEMA_COLUMNS_MISSING")
         # Fresh deployment does not invent/import any market dictionary rows.
-        row = query(connection, "SELECT COUNT(*) AS n FROM `xunjia_business`.`qb_bond_dict`", one=True)
+        row = query(connection, "SELECT COUNT(*) AS n FROM " + identifier(DATABASE) + ".`qb_bond_dict`", one=True)
         if not row or row.get("n") != 0:
             raise UpgradeError("FRESH_QUOTE_DICTIONARY_CHANGED_CONCURRENTLY")
         health["quote"] = {"schema_ready": True, "tables": 4, "views": 1,
@@ -421,9 +499,22 @@ def verify_fresh(connection, *, quote_enabled=False):
     return health
 
 
-def run_fresh(values, evidence_dir, *, apply=False, connect=None, service="xunjia-agent.service"):
+def run_fresh(values, evidence_dir, *, apply=False, connect=None, service="xunjia-agent.service",
+              confirm_drop=None, backup_proof=None, backup_sha256=None):
     options = connection_options(values.get("XUNJIA_DATABASE_URL", ""))
     qb = quote_enabled(values, options)
+    token = drop_confirmation(options)
+    if apply and confirm_drop is not None and confirm_drop != token:
+        raise UpgradeError("CONFIRM_DROP_MISMATCH")
+    proof = None
+    if apply and backup_proof is not None:
+        from backup_evidence import verified_backup
+        try:
+            proof = verified_backup(backup_proof, options['host'], options['port'], DATABASE)
+        except ValueError as exc:
+            raise UpgradeError(str(exc)) from None
+        if backup_sha256 is not None and backup_sha256 != proof['sha256']:
+            raise UpgradeError('BACKUP_PROOF_CHANGED')
     if apply:
         require_service_stopped(service)
     evidence = Path(evidence_dir).absolute()
@@ -433,71 +524,76 @@ def run_fresh(values, evidence_dir, *, apply=False, connect=None, service="xunji
     identity = hashlib.sha256(json.dumps([options["host"], options["port"], DATABASE]).encode()).hexdigest()[:24]
     state_path = evidence.parent / ("database-fresh-" + identity + ".json")
     lock_path = evidence.parent / ("database-fresh-" + identity + ".lock")
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     connection = None
     started = False
     owns_evidence = False
-    try:
+    with exclusive_lock(lock_path, lambda: UpgradeError("DATABASE_FRESH_ALREADY_RUNNING")):
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise UpgradeError("DATABASE_FRESH_ALREADY_RUNNING") from None
-        if apply and state_path.exists():
-            if state_path.is_symlink():
-                raise UpgradeError("DATABASE_FRESH_STATE_INVALID")
-            prior = json.loads(state_path.read_text())
-            if prior.get("status") in ("STARTED", "UNKNOWN"):
-                raise UpgradeError("PREVIOUS_DDL_REQUIRES_READONLY_RECONCILIATION")
-        try:
-            evidence.mkdir(mode=0o700)
-            owns_evidence = True
-        except FileExistsError:
-            raise UpgradeError("FRESH_EVIDENCE_DIRECTORY_REQUIRED") from None
-        if connect is None:
-            import pymysql
-            connect = lambda **kw: pymysql.connect(**kw, cursorclass=pymysql.cursors.DictCursor)
-        connection = connect(**options)
-        verify_server(connection)
-        before = inspect_database(connection)
-        atomic_json(evidence / "objects-before.json", before)
-        plan = plan_fresh(before, quote_enabled=qb)
-        atomic_json(evidence / "plan.json", plan)
-        if not apply:
-            result = {"status": "CHECK_ONLY", "database": DATABASE, "planned_statements": len(plan["steps"]), "ddl_executed": 0}
-        else:
-            require_service_stopped(service)
-            if inspect_database(connection) != before:
-                raise UpgradeError("DATABASE_OBJECTS_CHANGED_BEFORE_APPLY")
-            atomic_json(state_path, {"status": "STARTED", "evidence": str(evidence), "at": time.time()})
-            started = True
-            apply_plan(connection, plan, evidence)
-            health = verify_fresh(connection, quote_enabled=qb)
-            atomic_json(evidence / "schema-health.json", health)
-            table_count = sum(step['kind'] == 'create_table' for step in plan['steps'])
-            result = {"status": "FRESH_SCHEMA_VERIFIED", "database": DATABASE,
-                      "ddl_executed": len(plan["steps"]), "tables": table_count, "history_preserved": False}
-            if qb:
-                result.update(views=1,
-                              quote_schema_ready=True, dictionary_ready=False,
-                              quote_status="REAL_DICTIONARY_IMPORT_REQUIRED")
-            atomic_json(state_path, {"status": "VERIFIED", "evidence": str(evidence), "at": time.time()})
-        atomic_json(evidence / "RESULT.json", result)
-        return result
-    except BaseException as exc:
-        if started:
-            atomic_json(state_path, {"status": "UNKNOWN", "evidence": str(evidence), "at": time.time(), **safe_failure(exc)})
-        safe = str(exc) if isinstance(exc, UpgradeError) else "DATABASE_FRESH_UNAVAILABLE"
-        if owns_evidence:
-            atomic_json(evidence / "RESULT.json", {"status": "UNKNOWN" if started else "STOPPED", "code": safe, **safe_failure(exc)})
-        raise UpgradeError(safe) from None
-    finally:
-        if connection is not None:
+            if apply and state_path.exists():
+                if state_path.is_symlink():
+                    raise UpgradeError("DATABASE_FRESH_STATE_INVALID")
+                prior = json.loads(state_path.read_text())
+                if prior.get("status") in ("STARTED", "UNKNOWN"):
+                    raise UpgradeError("PREVIOUS_DDL_REQUIRES_READONLY_RECONCILIATION")
             try:
-                connection.close()
-            except Exception:
-                pass
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+                evidence.mkdir(mode=0o700)
+                owns_evidence = True
+            except FileExistsError:
+                raise UpgradeError("FRESH_EVIDENCE_DIRECTORY_REQUIRED") from None
+            if connect is None:
+                import pymysql
+                connect = lambda **kw: pymysql.connect(**kw, cursorclass=pymysql.cursors.DictCursor)
+            connection = connect(**options)
+            verify_server(connection)
+            before = inspect_database(connection)
+            atomic_json(evidence / "objects-before.json", before)
+            plan = plan_fresh(before, quote_enabled=qb)
+            atomic_json(evidence / "plan.json", plan)
+            populated = populated_tables(connection, before)
+            drops = any(step["kind"].startswith("drop_") for step in plan["steps"])
+            atomic_json(evidence / "data-before.json", {"populated_tables": populated, "drops_planned": drops})
+            if not apply:
+                result = {"status": "CHECK_ONLY", "database": DATABASE, "planned_statements": len(plan["steps"]),
+                          "ddl_executed": 0, "populated_tables": populated,
+                          "confirm_drop": token, "backup_proof_required": bool(populated)}
+            else:
+                if drops and confirm_drop != token:
+                    raise UpgradeError("CONFIRM_DROP_REQUIRED")
+                if populated and proof is None:
+                    raise UpgradeError("POPULATED_TABLES_REQUIRE_BACKUP_PROOF")
+                consent = {"confirm_drop": confirm_drop, "populated_tables": populated, "backup_proof": proof}
+                atomic_json(evidence / "consent.json", consent)
+                require_service_stopped(service)
+                if inspect_database(connection) != before or populated_tables(connection, before) != populated:
+                    raise UpgradeError("DATABASE_OBJECTS_CHANGED_BEFORE_APPLY")
+                atomic_json(state_path, {"status": "STARTED", "evidence": str(evidence), "at": time.time()})
+                started = True
+                apply_plan(connection, plan, evidence, consent=consent)
+                health = verify_fresh(connection, quote_enabled=qb)
+                atomic_json(evidence / "schema-health.json", health)
+                table_count = sum(step['kind'] == 'create_table' for step in plan['steps'])
+                result = {"status": "FRESH_SCHEMA_VERIFIED", "database": DATABASE,
+                          "ddl_executed": len(plan["steps"]), "tables": table_count, "history_preserved": False}
+                if qb:
+                    result.update(views=1,
+                                  quote_schema_ready=True, dictionary_ready=False,
+                                  quote_status="REAL_DICTIONARY_IMPORT_REQUIRED")
+                atomic_json(state_path, {"status": "VERIFIED", "evidence": str(evidence), "at": time.time()})
+            atomic_json(evidence / "RESULT.json", result)
+            return result
+        except BaseException as exc:
+            if started:
+                atomic_json(state_path, {"status": "UNKNOWN", "evidence": str(evidence), "at": time.time(), **safe_failure(exc)})
+            safe = str(exc) if isinstance(exc, UpgradeError) else "DATABASE_FRESH_UNAVAILABLE"
+            if owns_evidence:
+                atomic_json(evidence / "RESULT.json", {"status": "UNKNOWN" if started else "STOPPED", "code": safe, **safe_failure(exc)})
+            raise UpgradeError(safe) from None
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
 
 
 def main():
@@ -508,11 +604,15 @@ def main():
     modes.add_argument("--check", action="store_true")
     modes.add_argument("--apply", action="store_true")
     parser.add_argument("--service", default="xunjia-agent.service")
+    parser.add_argument("--confirm-drop", help="typed confirmation: xunjia_business@<database host>")
+    parser.add_argument("--backup-sha256", help=argparse.SUPPRESS)
+    parser.add_argument("--backup-proof", type=Path, help="verified backup artifact, recorded by SHA-256")
     args = parser.parse_args()
     try:
         prefix=args.config.resolve().parent.parent
         values=effective_env(read_env(args.config),prefix,prefix/'app')
-        result = run_fresh(values, args.evidence, apply=args.apply, service=args.service)
+        result = run_fresh(values, args.evidence, apply=args.apply, service=args.service,
+                           confirm_drop=args.confirm_drop, backup_proof=args.backup_proof, backup_sha256=args.backup_sha256)
     except Exception as exc:
         print(json.dumps({"status": "STOPPED", "code": str(exc) if isinstance(exc, UpgradeError) else "DATABASE_FRESH_UNAVAILABLE"}))
         return 2

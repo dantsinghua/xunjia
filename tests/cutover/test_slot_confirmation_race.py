@@ -7,6 +7,7 @@ from dify.negotiation_v22.node_code import decode_stage_result
 from server.negotiation.prices import InvalidFact
 from server.negotiation.slots import collect_candidates
 from test_reference_window_policy import DAY, OWNER, Desk
+from tests.negotiation_support import store_group
 
 
 TODAY = '2026-10-18'
@@ -92,7 +93,7 @@ def test_sent_snapshot_then_conflicting_receipt_preserves_quote_without_confirmi
     assert quote['finality'] == 'FINAL' and quote['confirmed_day'] is None
     assert current_member(case)['reconfirm_day'] == TODAY
     assert case.service.commands_core.get(OWNER, command_id)['state'] == 'UNKNOWN'
-    summary = case.store.group(OWNER, case.group)['summary']
+    summary = store_group(case.store, OWNER, case.group)['summary']
     assert summary['price_eligible_volume_wan'] == summary['final_confirmed_volume_wan'] == '0'
     assert not case.store.snapshot(OWNER)['threads'][0]['analysis_pending']
 
@@ -112,7 +113,7 @@ def test_actual_sent_question_followed_by_new_quote_is_confirmed_in_fact_commit(
     assert quote['evidence']['confirmed_day'] == [incoming]
     assert current_member(case)['reconfirm_day'] is None
     assert case.service.commands_core.get(OWNER, command_id)['state'] == 'SENT'
-    summary = case.store.group(OWNER, case.group)['summary']
+    summary = store_group(case.store, OWNER, case.group)['summary']
     assert summary['price_eligible_volume_wan'] == summary['final_confirmed_volume_wan'] == '500'
 
 

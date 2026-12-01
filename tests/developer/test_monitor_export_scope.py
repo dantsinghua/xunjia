@@ -1,4 +1,5 @@
 """A chat export must carry an explicit target on the authenticated binding."""
+import asyncio
 from datetime import datetime, timezone
 from io import BytesIO
 from types import SimpleNamespace
@@ -12,6 +13,12 @@ from starlette.requests import Request
 from server.db import Database
 from server.negotiation.http import router
 from server.negotiation.prices import InvalidFact
+
+
+def streamed_body(response):
+    async def collect():
+        return b''.join([chunk async for chunk in response.body_iterator])
+    return asyncio.run(collect())
 
 
 @pytest.fixture
@@ -50,7 +57,7 @@ def export():
 ])
 def test_workbook_scope(export, params, peers):
     response = export(params)
-    book = load_workbook(BytesIO(response.body), read_only=True)
+    book = load_workbook(BytesIO(streamed_body(response)), read_only=True)
     try:
         assert [r[2] for r in book.active.iter_rows(min_row=2, values_only=True)] == peers
     finally:

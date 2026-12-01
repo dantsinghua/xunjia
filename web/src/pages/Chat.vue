@@ -10,6 +10,8 @@ import QaSessionList from '../components/QaSessionList.vue'
 import Chart from '../components/Chart.vue'
 import RfqAssignModal from '../components/RfqAssignModal.vue'
 import { imBoundAccount } from '../lib/imLink'
+import { accountScopeKey } from '../lib/scope'
+import { isImeComposing } from '../lib/uiGuards'
 import { newRequestId } from '../lib/requestId'
 import { canStartRfqFromStatus } from '../lib/rfqAssign'
 
@@ -146,6 +148,7 @@ async function submitQuestion(value: QaRequestScope & {question: string}) {
     if (!disposed && request === generation) sendError.value = (e instanceof Error ? e.message : '问答请求未完成') + '。请读取当前会话核对，或使用同一请求重试。'
   } finally { if (!disposed && request === generation) { busy.value = false; scrollDown() } }
 }
+function onEnter(event: KeyboardEvent) { if (!isImeComposing(event)) void send() }
 async function send(text?: string) {
   const q = (text ?? input.value).trim()
   if (!q || busy.value || sessionBusy.value || listBusy.value || pendingRequest.value || hasPending.value || !historyReady.value) return
@@ -198,7 +201,7 @@ async function configureInquiry(message: Msg) {
   finally { if (request === generation) rfqOpening.value = false }
 }
 function inquirySent() { rfqOpen.value = false; inquiryNotice.value = '询价结果已由服务端确认，可在机器人监控查看当前会话。' }
-watch(() => JSON.stringify([userId.value, imBoundAccount.value?.account_uid, imBoundAccount.value?.workbench_id, imBoundAccount.value?.version, imBoundAccount.value?.context_id]), () => {
+watch(() => accountScopeKey(imBoundAccount.value, userId.value), () => {
   resetPage()
   if (userId.value) void loadSessions(true)
 })
@@ -272,7 +275,7 @@ function scrollDown() { nextTick(() => box.value?.scrollTo({ top: box.value.scro
       <!-- 输入 -->
       <div class="input-bar">
         <div class="input-wrap">
-          <input v-model="input" class="q-input" maxlength="200" placeholder="查券、当日报价，或说明想询价的债券" @keydown.enter="send()" />
+          <input v-model="input" class="q-input" maxlength="200" placeholder="查券、当日报价，或说明想询价的债券" @keydown.enter="onEnter" />
           <button class="btn-primary send" :disabled="busy || sessionBusy || listBusy || !historyReady || !!pendingRequest || hasPending || !input.trim()" @click="send()">发 送</button>
         </div>
         <p class="foot">{{ workflow?.hint || workflowError || '回车即可查询；模型只能读取行情，不能替你发送询价。' }}</p>

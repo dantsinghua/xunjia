@@ -15,6 +15,7 @@ from test_rendered_reply_plan_revision import context
 from test_reference_window_policy import Desk, OWNER
 from test_production_flow import desk, OWNER as HTTP_OWNER
 from test_reply_text_repair import reply_case
+from tests.negotiation_support import command_basis
 
 
 def dynamic_context():
@@ -173,7 +174,7 @@ def test_complete_trusted_outbound_snapshot_commits_without_model_call(tmp_path)
     case = Desk(tmp_path / 'trusted-out.sqlite')
     commands = case.service.commands_core
     case.store.set_sending(OWNER, True)
-    command = commands.propose(OWNER, case.member, basis=commands.basis(OWNER, case.member),
+    command = commands.propose(OWNER, case.member, basis=command_basis(commands, OWNER, case.member),
         request_id='synthetic-bound-clarify', proposal={'kind':'CLARIFY', 'text':'请确认当前报价'},
         validator=lambda value:value, expires_at=case.now+60)
     assert commands.claim(OWNER, command['command_id'])

@@ -5,9 +5,13 @@ All source baselines are separate from the application's local message revisions
 """
 from __future__ import annotations
 import json
+from .negotiation.application_store import TRANSPORT_RETIRED
 from .negotiation.prices import InvalidFact
-from .negotiation.store import encoded,identity,new_id
+from .negotiation.store import RESET_TERMINAL as TERMINAL,encoded,identity,new_id
 from relay.protocol import session_reset_hash,validate_session_reset
+
+# Terminal states: superseded marks a reset orphaned by a later binding/workspace change.
+_OPEN="state NOT IN ('complete','superseded')"
 
 
 class SessionReset:
@@ -27,6 +31,7 @@ class SessionReset:
             'snapshot':json.loads(value['snapshot_json'])}
 
     def _adapter(self,binding):
+        if binding['transport']!='oss':raise InvalidFact(TRANSPORT_RETIRED)
         key=(binding['owner_id'],binding['account_uid'],binding['transport'])
         adapter=getattr(self.transport,'adapters',{}).get(key)
         if adapter is None or not callable(getattr(adapter,'queue_session_reset',None)):
@@ -51,7 +56,9 @@ class SessionReset:
     def _find_request(tx,owner,request_id):
         row=tx.execute('SELECT * FROM xj2_session_reset WHERE owner_id=? AND request_id=?',(owner,request_id)).fetchone()
         if row:return row
-        for candidate in tx.execute('SELECT * FROM xj2_session_reset WHERE owner_id=? ORDER BY created_at DESC',(owner,)).fetchall():
+        # Retry aliases live in local_cut_json; narrow by the encoded alias text, then confirm.
+        pattern='%'+json.dumps(request_id,ensure_ascii=False).replace('!','!!').replace('%','!%').replace('_','!_')+'%'
+        for candidate in tx.execute("SELECT * FROM xj2_session_reset WHERE owner_id=? AND local_cut_json LIKE ? ESCAPE '!' ORDER BY created_at DESC",(owner,pattern)).fetchall():
             if request_id in json.loads(candidate['local_cut_json']).get('request_ids',[]):return candidate
         return None
 
@@ -82,7 +89,7 @@ class SessionReset:
                 raise InvalidFact('Account binding changed; review the reset scope')
             previous=self._find_request(tx,owner,request_id)
             latest=self.store._account_reset(tx,owner,before['account_uid'])
-            needs_capability=previous is None and (latest is None or latest['state']=='complete')
+            needs_capability=previous is None and (latest is None or latest['state'] in TERMINAL)
         if needs_capability:
             adapter=self._adapter(before)
             try:catalog=adapter.catalog()
@@ -99,33 +106,50 @@ class SessionReset:
             if old:
                 if any(old[k]!=binding[k] for k in ('workbench_id','account_uid')) or old['binding_version']!=binding['version']:
                     raise InvalidFact('Reset request id belongs to another binding')
-                return self._retry(tx,old,request_id) if old['state']!='complete' else self.public(old)
+                return self._retry(tx,old,request_id) if old['state'] not in TERMINAL else self.public(old)
             latest=self.store._account_reset(tx,owner,binding['account_uid'])
-            if latest and latest['state']!='complete':return self._retry(tx,latest,request_id)
+            if latest and latest['state'] not in TERMINAL:return self._retry(tx,latest,request_id)
             self._adapter(binding)
-            epoch=latest['account_epoch'] if latest else 0
+            epoch=self._expected_epoch(tx,owner,binding,latest)
             payload={'reset_id':new_id(),'owner_user_id':owner,'workbench_id':binding['workbench_id'],
                 'account_uid':binding['account_uid'],'binding_version':binding['version'],
                 'expected_account_epoch':epoch,'account_epoch':epoch+1,'transport':binding['transport']}
             context=json.loads(binding['config_json']).get('context_id')
             if context:payload['context_id']=context
             payload['request_hash']=session_reset_hash(payload)
-            groups=self._groups(tx,owner,binding['account_uid'],binding['workbench_id'])
-            for group in groups:
-                tx.execute('UPDATE xj2_group SET send_allowed=0,control_version=control_version+1 WHERE group_id=?',(group['group_id'],))
-                for peer in tx.execute('SELECT member_id FROM xj2_peer WHERE group_id=?',(group['group_id'],)).fetchall():
-                    tx.execute('UPDATE xj2_peer SET send_allowed=0,control_version=control_version+1 WHERE member_id=?',(peer['member_id'],))
-                    tx.execute("UPDATE xj2_reply_job SET state='CANCELLED',lease_until=0 WHERE member_id=? AND state IN ('RUNNING','RETRY')",(peer['member_id'],))
-                self.store._cancel_commands(tx,group_id=group['group_id'],reason='ACCOUNT_SESSION_RESET')
-            threads=tx.execute('SELECT thread_id FROM xj2_thread WHERE owner_id=? AND account_uid=? AND workbench_id=?',(owner,binding['account_uid'],binding['workbench_id'])).fetchall()
-            for thread in threads:
-                tx.execute("UPDATE xj2_analysis SET state='CANCELLED',lease_until=0 WHERE thread_id=? AND state IN ('RUNNING','RETRY')",(thread['thread_id'],))
+            self._fence_account(tx,owner,binding)
             now=self.clock()
             tx.execute("INSERT INTO xj2_session_reset(reset_id,owner_id,workbench_id,account_uid,binding_version,request_id,request_hash,account_epoch,state,code,request_json,snapshot_hash,snapshot_json,local_cut_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'requested','',?,'','null','{}',?,?)",
                 (payload['reset_id'],owner,binding['workbench_id'],binding['account_uid'],binding['version'],request_id,payload['request_hash'],epoch+1,encoded(payload),now,now))
             self.store.audit(tx,owner,'session_reset_requested',payload['reset_id'],{'account_uid':binding['account_uid'],'workbench_id':binding['workbench_id'],'account_epoch':epoch+1})
             row=tx.execute('SELECT * FROM xj2_session_reset WHERE reset_id=?',(payload['reset_id'],)).fetchone()
             return self.public(row)
+
+    @staticmethod
+    def _expected_epoch(tx,owner,binding,latest):
+        """Epoch the collector holds now.
+
+        The collector's latest rx_reset spans every context of this account and
+        is reported at context activation; this owner's own history across
+        contexts bounds the UNIQUE(owner,workbench,account,epoch) key.
+        """
+        if latest:return latest['account_epoch']
+        reported=int(json.loads(binding['config_json']).get('context_epoch',0))
+        row=tx.execute('SELECT MAX(account_epoch) AS epoch FROM xj2_session_reset WHERE owner_id=? AND workbench_id=? AND account_uid=?',
+                       (owner,binding['workbench_id'],binding['account_uid'])).fetchone()
+        return max(reported,int(row['epoch'] or 0))
+
+    def _fence_account(self,tx,owner,binding):
+        groups=[row['group_id'] for row in self._groups(tx,owner,binding['account_uid'],binding['workbench_id'])]
+        for start in range(0,len(groups),200):
+            chunk=groups[start:start+200];marks=','.join('?'*len(chunk))
+            tx.execute('UPDATE xj2_group SET send_allowed=0,control_version=control_version+1 WHERE group_id IN ('+marks+')',chunk)
+            tx.execute('UPDATE xj2_peer SET send_allowed=0,control_version=control_version+1 WHERE group_id IN ('+marks+')',chunk)
+            tx.execute("UPDATE xj2_reply_job SET state='CANCELLED',lease_until=0 WHERE state IN ('RUNNING','RETRY') AND member_id IN (SELECT member_id FROM xj2_peer WHERE group_id IN ("+marks+"))",chunk)
+        for group in groups:
+            self.store._cancel_commands(tx,group_id=group,reason='ACCOUNT_SESSION_RESET')
+        tx.execute("UPDATE xj2_analysis SET state='CANCELLED',lease_until=0 WHERE state IN ('RUNNING','RETRY') AND thread_id IN (SELECT thread_id FROM xj2_thread WHERE owner_id=? AND account_uid=? AND workbench_id=?)",
+                   (owner,binding['account_uid'],binding['workbench_id']))
 
     @staticmethod
     def _groups(tx,owner,account,workbench):
@@ -150,6 +174,7 @@ class SessionReset:
             latest=self.store._account_reset(tx,owner,current['account_uid'])
             if latest['reset_id']!=row['reset_id']:return self.public(row) # Old exact ACK cannot replace a newer reset.
             phase=payload['phase'];snapshot=payload.get('snapshot')
+            if row['state']=='superseded':return self.public(row)
             if row['state']=='complete':
                 if phase=='complete' and payload['snapshot_hash']!=row['snapshot_hash']:
                     raise InvalidFact('Completed reset snapshot changed')
@@ -177,10 +202,9 @@ class SessionReset:
                     watermark=peer.get('source_watermark',0)
                     # Snapshot omission cannot assert receipt of messages never observed there.
                     if watermark>source_cut:raise InvalidFact('Peer source watermark exceeds the publication snapshot')
-                    cuts[thread['thread_id']]=0
-                    for message in tx.execute('SELECT ingest_revision,source_seq FROM xj2_message WHERE thread_id=? ORDER BY ingest_revision',(thread['thread_id'],)).fetchall():
-                        if message['source_seq']>source_cut:break
-                        cuts[thread['thread_id']]=message['ingest_revision']
+                    # Last revision before the first message beyond the published cut.
+                    cuts[thread['thread_id']]=tx.execute('SELECT COALESCE(MAX(ingest_revision),0) AS cut FROM xj2_message WHERE thread_id=? AND ingest_revision<COALESCE((SELECT MIN(ingest_revision) FROM xj2_message WHERE thread_id=? AND source_seq>?),9223372036854775807)',
+                        (thread['thread_id'],thread['thread_id'],source_cut)).fetchone()['cut']
                     fence_id=thread['receiver_fence_id'];fence_version=thread['receiver_fence_version']
                     if peer.get('receiver_fence_version',0)>fence_version:
                         fence_id=peer['receiver_fence_id'];fence_version=peer['receiver_fence_version']
@@ -202,12 +226,25 @@ class SessionReset:
                 self.store.audit(tx,owner,'session_reset_complete',row['reset_id'],{'account_epoch':row['account_epoch'],'snapshot_hash':row['snapshot_hash']})
             return self.public(tx.execute('SELECT * FROM xj2_session_reset WHERE reset_id=?',(row['reset_id'],)).fetchone())
 
+    def _supersede(self,row):
+        """The binding this reset fenced no longer exists; it can never be delivered or acknowledged."""
+        with self.store.write(row['owner_id']) as tx:
+            current=tx.execute('SELECT * FROM xj2_binding WHERE owner_id=?',(row['owner_id'],)).fetchone()
+            if current is not None and all(current[k]==row[k] for k in ('workbench_id','account_uid')) and current['version']==row['binding_version']:
+                return
+            changed=tx.execute("UPDATE xj2_session_reset SET state='superseded',code='SESSION_RESET_BINDING_CHANGED',updated_at=? WHERE reset_id=? AND "+_OPEN,
+                               (self.clock(),row['reset_id'])).rowcount
+            if changed:
+                self.store.audit(tx,row['owner_id'],'session_reset_superseded',row['reset_id'],
+                                 {'account_uid':row['account_uid'],'workbench_id':row['workbench_id'],'account_epoch':row['account_epoch']})
+        self._next_attempt.pop(row['reset_id'],None)
+
     def run_once(self):
         with self.store.db.transaction(write=False) as tx:
             stamp,identity_after=self._scan_after
-            rows=[dict(r) for r in tx.execute("SELECT * FROM xj2_session_reset WHERE state<>'complete' AND (created_at>? OR (created_at=? AND reset_id>?)) ORDER BY created_at,reset_id LIMIT 20",(stamp,stamp,identity_after)).fetchall()]
+            rows=[dict(r) for r in tx.execute("SELECT * FROM xj2_session_reset WHERE "+_OPEN+" AND (created_at>? OR (created_at=? AND reset_id>?)) ORDER BY created_at,reset_id LIMIT 20",(stamp,stamp,identity_after)).fetchall()]
             if len(rows)<20 and identity_after:
-                rows.extend(dict(r) for r in tx.execute("SELECT * FROM xj2_session_reset WHERE state<>'complete' AND (created_at<? OR (created_at=? AND reset_id<=?)) ORDER BY created_at,reset_id LIMIT ?",(stamp,stamp,identity_after,20-len(rows))).fetchall())
+                rows.extend(dict(r) for r in tx.execute("SELECT * FROM xj2_session_reset WHERE "+_OPEN+" AND (created_at<? OR (created_at=? AND reset_id<=?)) ORDER BY created_at,reset_id LIMIT ?",(stamp,stamp,identity_after,20-len(rows))).fetchall())
             if rows:self._scan_after=(rows[-1]['created_at'],rows[-1]['reset_id'])
         processed=0
         for row in rows:
@@ -215,9 +252,12 @@ class SessionReset:
             self._next_attempt[row['reset_id']]=self.clock()+5
             try:
                 with self.store.db.transaction(write=False) as tx:
-                    binding=self.store.require_binding(tx,row['owner_id'])
-                    if any(binding[k]!=row[k] for k in ('workbench_id','account_uid')) or binding['version']!=row['binding_version']:
-                        raise InvalidFact('SESSION_RESET_BINDING_CHANGED')
+                    binding=tx.execute('SELECT * FROM xj2_binding WHERE owner_id=?',(row['owner_id'],)).fetchone()
+                    binding=dict(binding) if binding is not None else None
+                if (binding is None or any(binding[k]!=row[k] for k in ('workbench_id','account_uid'))
+                        or binding['version']!=row['binding_version']):
+                    self._supersede(row)
+                    continue
                 payload=json.loads(row['request_json'])
                 payload['phase']='applied' if row['state']=='local_applied' else 'request'
                 if payload['phase']=='applied':payload['snapshot_hash']=row['snapshot_hash']
@@ -228,7 +268,7 @@ class SessionReset:
                 processed+=1
             except Exception as exc:
                 with self.store.write(row['owner_id']) as tx:
-                    tx.execute("UPDATE xj2_session_reset SET code=?,updated_at=? WHERE reset_id=? AND state<>'complete'",
-                        ('SESSION_RESET_BINDING_CHANGED' if str(exc)=='SESSION_RESET_BINDING_CHANGED' else 'SESSION_RESET_DELIVERY_RETRY',self.clock(),row['reset_id']))
+                    tx.execute("UPDATE xj2_session_reset SET code=?,updated_at=? WHERE reset_id=? AND "+_OPEN,
+                        ('SESSION_RESET_DELIVERY_RETRY',self.clock(),row['reset_id']))
                 self.service.diagnostics.record('session_reset',owner=row['owner_id'],entity=row['reset_id'],code='SESSION_RESET_DELIVERY_RETRY',error=exc)
         return processed

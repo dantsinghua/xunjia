@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 from types import SimpleNamespace
 import zipfile
@@ -85,6 +86,8 @@ def bundle_inputs(tmp_path, monkeypatch):
         "source_hashes": {"server/__init__.py": hashlib.sha256((root / "server/__init__.py").read_bytes()).hexdigest()},
     }))
     monkeypatch.setattr(builder, "ROOT", root)
+    # render_package prepends ROOT to sys.path; spawned children of later tests inherit it.
+    monkeypatch.setattr(sys, "path", list(sys.path))
     # Asset authenticity has a separate real negative gate below. Synthetic
     # package-selection cases do not repeatedly hash an 85 MB ARM runtime.
     real_runtime_validator = builder.validate_arm_runtime

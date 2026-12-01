@@ -15,7 +15,7 @@ import urllib.request
 
 # Installed bootstrap helpers are frozen independently of control/current.
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'bootstrap_lib'))
-from common import atomic_json, fsync_dir, safe_prefix
+from common import DeployError, atomic_json, fsync_dir, safe_prefix, sha256
 import mount_xunjia
 
 
@@ -41,11 +41,14 @@ def restore_routes(prefix, record):
     config = Path(record['config_dir'])
     if route['config_dir'] != str(config):raise ValueError('CONTROL_NGINX_CONFIG_UNPROVEN')
     binary = mount_xunjia.running_nginx(config)
+    host = route.get('portal_host')
     def check():
         observations={}
         for path, key in (('/', 'root_sha256'), ('/xunjia/', 'entry_sha256')):
+            if host is None:
+                observations[path]='host_not_recorded';continue
             try:
-                same=mount_xunjia.digest(mount_xunjia.http_read(path, '158.188.1.200')[1]) == route[key]
+                same=mount_xunjia.digest(mount_xunjia.http_read(path, host)[1]) == route[key]
                 observations[path]='unchanged' if same else 'content_changed'
             except (OSError,ValueError):
                 observations[path]='unavailable'
@@ -103,6 +106,23 @@ def record_failure(prefix, record):
     finally:os.close(fd)
 
 
+def restore_bootstrap(root, changes):
+    for change in reversed(changes or []):
+        if (change['path'] not in ('bootstrap.py', 'bootstrap_lib/common.py', 'bootstrap_lib/mount_xunjia.py')
+                or not all(isinstance(change.get(k), str) and re.fullmatch('[0-9a-f]{64}', change[k]) for k in ('before','after'))):
+            raise DeployError('CONTROL_BOOTSTRAP_BACKUP_INVALID')
+        destination = root / change['path']
+        if destination.parent.resolve() != destination.parent:
+            raise DeployError('CONTROL_BOOTSTRAP_CHANGED_NO_OVERWRITE')
+        actual = sha256(destination) if destination.is_file() and not destination.is_symlink() else None
+        if actual == change['before']:
+            continue
+        backup = root / 'bootstrap-previous' / change['before']
+        if actual != change['after'] or backup.parent.resolve() != backup.parent or backup.is_symlink() or not backup.is_file() or sha256(backup) != change['before']:
+            raise DeployError('CONTROL_BOOTSTRAP_CHANGED_NO_OVERWRITE')
+        mount_xunjia.atomic_write(destination, backup.read_bytes(), destination)
+
+
 def recover_activation(prefix, record, child=None):
     root=prefix/'control'; journal=root/'activation.json'
     fd=os.open(root/'activation.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
@@ -114,6 +134,7 @@ def recover_activation(prefix, record, child=None):
         try:
             restore_routes(prefix,fresh)  # Keep the serving child if routing cannot be restored.
             stop_child(child)
+            restore_bootstrap(root, fresh.get('bootstrap'))
             restore_pointer(prefix,fresh)
             record_failure(prefix,fresh)
             phase='RESTORED_PENDING_HEALTH' if fresh['previous'] else 'ROLLED_BACK'
@@ -126,11 +147,23 @@ def recover_activation(prefix, record, child=None):
     finally:os.close(fd)
 
 
+def read_journal(journal):
+    """An unreadable journal is reported and left for reconciliation, never a supervisor crash."""
+    try:
+        record=json.loads(journal.read_text()) if journal.exists() else {}
+        if not isinstance(record,dict):raise ValueError
+        return record
+    except (OSError,ValueError):
+        print('CONTROL_ACTIVATION_JOURNAL_INVALID',file=sys.stderr,flush=True)
+        return {}
+
+
 def supervise(prefix):
     root=prefix/'control'; journal=root/'activation.json'; child=None
+    failures=0; started=0.0; next_start=0.0
     try:
         while True:
-            record=json.loads(journal.read_text()) if journal.exists() else {}
+            record=read_journal(journal)
             pending=record and record.get('phase') not in ('COMMITTED','ROLLED_BACK','RESTORED_PENDING_HEALTH')
             if pending and not owner_alive(record.get('owner',{})):
                 try:
@@ -140,14 +173,19 @@ def supervise(prefix):
                     # Preserve the candidate and its diagnostic surface if safe
                     # routing recovery cannot yet be proved (e.g. nginx booting).
                     print('CONTROL_BOOTSTRAP_RECOVERY_UNCONFIRMED',file=sys.stderr,flush=True)
-            if child is not None and child.poll() is not None:child=None
+            if child is not None and child.poll() is not None:
+                # Exponential restart backoff, reset after a minute of stable service.
+                failures=0 if time.monotonic()-started>=60 else failures+1
+                next_start=time.monotonic()+min(60,2**failures)
+                child=None
             current=root/'current'
-            if child is None and current.is_symlink():
+            if child is None and current.is_symlink() and time.monotonic()>=next_start:
                 runtime=current.resolve()
                 if runtime.parent!=root/'releases' or not re.fullmatch('[0-9a-f]{64}',runtime.name):
                     raise ValueError('CONTROL_CURRENT_UNREVIEWED')
                 child=subprocess.Popen([sys.executable,'-I','-B',str(runtime/'deploy/upgrade_daemon.py'),
                                         '--prefix',str(prefix)])
+                started=time.monotonic()
             if child is not None and record.get('phase')=='RESTORED_PENDING_HEALTH':
                 try:
                     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -158,7 +196,7 @@ def supervise(prefix):
                         fd=os.open(root/'activation.lock',os.O_RDWR|os.O_NOFOLLOW)
                         try:
                             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                            fresh=json.loads(journal.read_text())
+                            fresh=read_journal(journal)
                             if (fresh.get('phase')=='RESTORED_PENDING_HEALTH' and fresh.get('target')==record['target']
                                     and fresh.get('previous')==record['previous'] and fresh.get('owner')==record.get('owner')):
                                 atomic_json(journal,{**fresh,'phase':'ROLLED_BACK','control_health':'ready'})
@@ -170,6 +208,6 @@ def supervise(prefix):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--prefix',type=Path,required=True)
-    def terminate(signum, frame):raise SystemExit(0)
+    def terminate(signum, _frame):raise SystemExit(0)
     signal.signal(signal.SIGTERM,terminate)
     args=parser.parse_args();os.umask(0o077);supervise(safe_prefix(args.prefix))

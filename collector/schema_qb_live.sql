@@ -1,5 +1,5 @@
--- QB(羿珩 DM)经纪商行情真实数据(浏览器旁路采集,见 agent/qb_ingest.py)
--- 与 bondtrade_test 里的合成造数表(bond_broker_quote 等)分开存放,互不污染。
+-- QB(羿珩 DM)经纪商行情真实数据(托管采集会话 collector/managed_session.py 写入)
+-- 已有库的索引迁移见 collector/migrate_qb_live_indexes.sql。
 
 -- 经纪商最优报价:每次行变化(seq_ns 变)存一行 → 天然是报价变动历史
 CREATE TABLE IF NOT EXISTS qb_live_best_quote (
@@ -39,7 +39,9 @@ CREATE TABLE IF NOT EXISTS qb_live_best_quote (
     update_time     DATETIME(3)  NULL COMMENT '报价更新时间',
     raw_json        JSON         NULL COMMENT '原始 protobuf 通览,供重映射',
     UNIQUE KEY uk_key_seq (quote_key, seq_ns),
-    KEY idx_bond_time (bond_uni_code, update_time)
+    KEY idx_bond_time (bond_uni_code, update_time),
+    KEY idx_bond_cnbd_time (bond_uni_code, cnbd_date, update_time),
+    KEY idx_update_time (update_time)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='QB 经纪商最优报价(真实,旁路采集)';
 
 CREATE TABLE IF NOT EXISTS qb_live_trade (

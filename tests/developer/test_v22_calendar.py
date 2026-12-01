@@ -6,6 +6,7 @@ from server.app import create_app
 from server.auth import AuthConfig
 from server.negotiation.prices import InvalidFact, LimitPolicy
 from server.reference_data import ReferenceSnapshot
+from tests.negotiation_support import command_basis
 
 
 def test_no_calendar_still_requires_each_peer_to_reconfirm_after_midnight(tmp_path):
@@ -48,7 +49,7 @@ def test_economic_send_is_blocked_at_midnight_before_rollover_poll_runs(tmp_path
     group=store.create_group('owner',bond_code='SYN-A',our_side='BUY',target_volume='1000',
         trade_day='2026-10-16',policy=LimitPolicy('ABSOLUTE','3.12'),send_allowed=True)
     member,_thread=store.add_member('owner',group,account_uid='synthetic-account',peer_uid='p1',workbench_id='synthetic-calendar-workbench')
-    basis=commands.basis('owner',member)
+    basis=command_basis(commands, 'owner',member)
     now[0]+=120
     result=commands.propose('owner',member,basis=basis,request_id='midnight-test',
         proposal={'kind':'REPLY','text':'3.20%收'},validator=lambda value:value,expires_at=now[0]+60)

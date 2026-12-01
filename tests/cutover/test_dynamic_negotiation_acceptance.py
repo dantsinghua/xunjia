@@ -17,6 +17,7 @@ from test_rendered_reply_plan_revision import context as sourced_context
 from test_rendered_reply_plan_revision import with_public
 from test_production_flow import OWNER as HTTP_OWNER, desk
 from test_reply_text_repair import reply_case
+from tests.negotiation_support import command_basis
 
 
 def dynamic_context(side='BUY'):
@@ -236,7 +237,7 @@ def sent_outbound_case(tmp_path, *, kind='CLARIFY', state='SENT'):
     assert saved['facts_committed'] and saved['accepted']
     case.store.set_sending(OWNER, True)
     commands = case.service.commands_core
-    created = commands.propose(OWNER, case.member, basis=commands.basis(OWNER, case.member),
+    created = commands.propose(OWNER, case.member, basis=command_basis(commands, OWNER, case.member),
         request_id='synthetic-dynamic-outbound', proposal={'kind': kind, 'text': 'SYN-A 请再确认当前条件'},
         validator=lambda value: value, expires_at=case.now+120)
     command_id = created['command_id']

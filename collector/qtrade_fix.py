@@ -22,6 +22,10 @@ SOH = b'\x01'
 MAX_BODY = 256 * 1024
 SESSION_TYPES = frozenset(('A', '0', '1', '2', '3', '4', '5'))
 HEADER_TAGS = frozenset(('8', '9', '10', '49', '56', '34', '52', '43', '97', '122', '369'))
+# Parsed party/route metadata does not identify the instrument, owner or quote.
+# Leave economic groups to the strict business validator until their meaning is supported.
+QUOTE_METADATA_GROUPS = frozenset(('453', '627'))
+
 
 
 class FixAuthenticationError(FixProtocolError):
@@ -235,7 +239,8 @@ class Session:
             if '553' in fields or '554' in fields:
                 raise FixProtocolError('QT_FIX_SECRET_IN_BUSINESS_MESSAGE')
             if not probe:
-                business = {k:v for k,v in fields.items() if k not in HEADER_TAGS}
+                business = {k:v for k,v in fields.items() if k not in HEADER_TAGS
+                            and not (k in QUOTE_METADATA_GROUPS and isinstance(v,list))}
                 result = self.receive(business)
                 if inspect.isawaitable(result):
                     await result

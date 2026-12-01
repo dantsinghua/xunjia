@@ -41,8 +41,9 @@ def open_detail(page):
 def test_unbound_initial_and_periodic_market_reads_do_not_poll_private_state_or_toast(ui,public_desk):
     page,url,*_=ui;app,client=public_desk
     page.clock.install()
-    page.add_init_script("""window.__testIntervals = []; const original = window.setInterval;
+    page.add_init_script("""window.__testIntervals = []; const original = window.setInterval, originalTimeout = window.setTimeout;
       window.setInterval = (...args) => { window.__testIntervals.push(args[1]); return original(...args); };
+      window.setTimeout = (...args) => { window.__testIntervals.push(args[1]); return originalTimeout(...args); };
       window.__privateErrors = []; addEventListener('DOMContentLoaded', () => {
         new MutationObserver(() => document.querySelectorAll('.ant-message-error').forEach(n => {
           if (!window.__privateErrors.includes(n.textContent)) window.__privateErrors.push(n.textContent);

@@ -20,7 +20,8 @@ import tempfile
 import threading
 import time
 
-HOST = '172.26.64.36'
+# The approved site gateway; another site sets XUNJIA_JUMP_HOST in the unit environment.
+HOST = str(ipaddress.IPv4Address(os.environ.get('XUNJIA_JUMP_HOST', '172.26.64.36')))
 ENDPOINTS = {50443: 'its-relay.yingmi.cn', 11443: 'web.innodealing.com',
              12443: 'rest.innodealing.com', 13443: 'bosh2.innodealing.com'}
 STATE_DIR = '/var/lib/xunjia-network-maintenance'
@@ -403,18 +404,8 @@ class Maintenance:
             result['30080'] = {'local': local.result(), 'observe_only': True}
             return result
 
-    def cycle(self, apply=False, now=None):
-        now = time.time() if now is None else now
-        snapshot = self.system.snapshot()
-        state = self.read()
-        probes = self.probes()
-        report = {'time': now, 'host': HOST, 'mode': 'active' if apply else 'check',
-                  'identity_valid': True, 'config_sha256': snapshot['config_sha256'],
-                  'nginx_active': snapshot['active'], 'probes': probes, 'action': None,
-                  'healthy': snapshot['active'] and all(p['local']['reachable'] for p in probes.values())}
-        stable_identity = state.get('config_sha256', snapshot['config_sha256']) == snapshot['config_sha256']
-        if not stable_identity:
-            state['endpoints'] = {}
+    def track_endpoints(self, state, probes):
+        """Fold this observation into per-endpoint counters; return the recovery reasons."""
         reasons = []
         for port in ENDPOINTS:
             key = str(port); row = probes[key]
@@ -431,19 +422,63 @@ class Maintenance:
             if previous['failures'] >= 3:
                 reasons.append('LOCAL_FORWARD_FAILED_' + key)
             state['endpoints'][key] = previous
+        return reasons
+
+    def blocked(self, state, now, attempts):
+        if now < state['clock']:
+            return 'CLOCK_MOVED_BACKWARD'
+        if self.stop_requested():
+            return 'STOP_REQUESTED'
+        if attempts and now - max(attempts) < COOLDOWN:
+            return 'RECOVERY_COOLDOWN'
+        if len(attempts) >= HOURLY_LIMIT:
+            return 'RECOVERY_HOURLY_LIMIT'
+        return None
+
+    def recover(self, report, state, snapshot, operation, now):
+        again = self.system.snapshot()
+        if any(again[k] != snapshot[k] for k in ('config_sha256', 'unit_sha256', 'pid', 'active', 'binary', 'main', 'prefix')):
+            report['blocked'] = 'IDENTITY_CHANGED_BEFORE_ACTION'
+            return
+        state['attempts'].append(now)
+        # Persist the budget before requesting recovery, including uncertain outcomes.
+        self.save(state)
+        report['action'] = {'operation': operation, 'status': 'REQUESTED'}
+        self.record(report)
+        try:
+            self.system.action(operation, again)
+            report['action']['status'] = 'COMMAND_SUCCEEDED'
+        except MaintenanceError:
+            report['action']['status'] = 'COMMAND_FAILED_OR_UNCERTAIN'
+        report['after'] = self.probes()
+        current = self.system.snapshot()
+        report['healthy'] = current['active'] and all(p['local']['reachable'] for p in report['after'].values())
+        report['action']['recovery_verified'] = report['healthy']
+        if report['action']['status'] == 'COMMAND_SUCCEEDED':
+            for key, previous in state['endpoints'].items():
+                if report['after'][key]['local']['reachable'] and report['after'][key]['dns'] == previous['candidate_dns']:
+                    previous['accepted_dns'] = previous['candidate_dns']
+                    previous['failures'] = 0
+            self.save(state)
+
+    def cycle(self, apply=False, now=None):
+        now = time.time() if now is None else now
+        snapshot = self.system.snapshot()
+        state = self.read()
+        probes = self.probes()
+        report = {'time': now, 'host': HOST, 'mode': 'active' if apply else 'check',
+                  'identity_valid': True, 'config_sha256': snapshot['config_sha256'],
+                  'nginx_active': snapshot['active'], 'probes': probes, 'action': None,
+                  'healthy': snapshot['active'] and all(p['local']['reachable'] for p in probes.values())}
+        stable_identity = state.get('config_sha256', snapshot['config_sha256']) == snapshot['config_sha256']
+        if not stable_identity:
+            state['endpoints'] = {}
+        reasons = self.track_endpoints(state, probes)
         operation = 'reload' if snapshot['active'] and reasons else None
         if not snapshot['active']:
             operation = 'start'; reasons = ['NGINX_INACTIVE']
         attempts = [value for value in state['attempts'] if now - value < 3600]
-        blocked = None
-        if now < state['clock']:
-            blocked = 'CLOCK_MOVED_BACKWARD'
-        elif self.stop_requested():
-            blocked = 'STOP_REQUESTED'
-        elif attempts and now - max(attempts) < COOLDOWN:
-            blocked = 'RECOVERY_COOLDOWN'
-        elif len(attempts) >= HOURLY_LIMIT:
-            blocked = 'RECOVERY_HOURLY_LIMIT'
+        blocked = self.blocked(state, now, attempts)
         report.update(planned_action=operation, reasons=reasons, blocked=blocked if operation else None)
         if not apply:
             report['status'] = 'CHECK_PASSED' if report['healthy'] else 'CHECK_DEGRADED'
@@ -457,35 +492,11 @@ class Maintenance:
         # Readiness means a complete observation; recovery, if needed, is separate.
         self.record(report)
         if operation and not blocked:
-            again = self.system.snapshot()
-            if any(again[k] != snapshot[k] for k in ('config_sha256', 'unit_sha256', 'pid', 'active', 'binary', 'main', 'prefix')):
-                report['blocked'] = 'IDENTITY_CHANGED_BEFORE_ACTION'
-            else:
-                state['attempts'].append(now)
-                # Persist the budget before requesting recovery, including uncertain outcomes.
-                self.save(state)
-                report['action'] = {'operation': operation, 'status': 'REQUESTED'}
-                self.record(report)
-                try:
-                    self.system.action(operation, again)
-                    report['action']['status'] = 'COMMAND_SUCCEEDED'
-                except MaintenanceError:
-                    report['action']['status'] = 'COMMAND_FAILED_OR_UNCERTAIN'
-                report['after'] = self.probes()
-                current = self.system.snapshot()
-                report['healthy'] = current['active'] and all(p['local']['reachable'] for p in report['after'].values())
-                report['action']['recovery_verified'] = report['healthy']
-                if report['action']['status'] == 'COMMAND_SUCCEEDED':
-                    for key, previous in state['endpoints'].items():
-                        if report['after'][key]['local']['reachable'] and report['after'][key]['dns'] == previous['candidate_dns']:
-                            previous['accepted_dns'] = previous['candidate_dns']
-                            previous['failures'] = 0
-                    self.save(state)
+            self.recover(report, state, snapshot, operation, now)
         report['status'] = 'HEALTHY' if report['healthy'] else 'DEGRADED'
         report['phase'] = 'ready'
         self.record(report)
         return report
-
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)

@@ -10,7 +10,7 @@ import { statusColors as st, tagStyle } from '../theme'
 import { HISTORY_RANGES, type HistoryRange, type BondRow, type BondDetail } from '../lib/types'
 import { useBodyScrollLock } from '../lib/useModal'
 import { imBoundAccount } from '../lib/imLink'
-import { authUserId } from '../lib/http'
+import { accountScopeKey } from '../lib/scope'
 import { canStartRfqFromStatus, RFQ_SIDES } from '../lib/rfqAssign'
 
 const props = defineProps<{ bond: BondRow | string | null; rfqBusy?: boolean }>()
@@ -38,10 +38,7 @@ const history = computed(() => detail.value?.histByRange[range.value])
 const panels = ['内部意向','市场报价','最近成交','成交与走势','询价对手'] as const
 const panel = ref(0)
 
-const bindingScope = computed(() => {
-  const binding = imBoundAccount.value
-  return JSON.stringify([authUserId(), binding?.context_id, binding?.workbench_id, binding?.account_uid, binding?.version ?? 0])
-})
+const bindingScope = computed(() => accountScopeKey(imBoundAccount.value))
 watch(() => [props.bond, bindingScope.value] as const, async ([b, scope], previous) => {
   const request = ++generation
   requestController?.abort()

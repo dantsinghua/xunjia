@@ -4,6 +4,7 @@ second source of truth and never supplies authorization or current quantities.
 """
 from __future__ import annotations
 from copy import deepcopy
+from decimal import Decimal
 import hashlib
 import uuid
 from relay.file_gateway import timing_event
@@ -17,8 +18,7 @@ import urllib.error
 import urllib.request
 from .model_feedback import (ANALYSIS_ASSOCIATION_CODE as _ANALYSIS_ASSOCIATION_CODE,
                              MODEL_CONTRACT_ERRORS as _MODEL_CONTRACT_ERRORS,
-                             OUTPUT_CONTRACT_MARKER as _OUTPUT_CONTRACT_MARKER, reply_correction_feedback,
-                             validate_output_contract_feedback)
+                             OUTPUT_CONTRACT_MARKER as _OUTPUT_CONTRACT_MARKER, reply_correction_feedback)
 from .prices import InvalidFact
 from .store import encoded
 class FlowUnavailable(RuntimeError):
@@ -105,9 +105,6 @@ def _http_failure(status, raw):
     except (ValueError,TypeError,UnicodeError,RecursionError):pass
     return "DIFY_HTTP_ERROR", None
 
-def _http_error_code(status, raw):
-    return _http_failure(status, raw)[0]
-
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,request,fp,code,message,headers,newurl):
@@ -129,8 +126,9 @@ def json_object(text):
         return out
     def invalid(_):raise InvalidFact('Nonfinite Chatflow JSON number')
     def finite(raw):
-        value=float(raw)
-        if not math.isfinite(value):raise InvalidFact('Nonfinite Chatflow JSON number')
+        # Exact decimal: a binary float would silently change quoted digits.
+        value=Decimal(raw)
+        if not value.is_finite() or not math.isfinite(float(value)):raise InvalidFact('Nonfinite Chatflow JSON number')
         return value
     try:result=json.loads(text,object_pairs_hook=pairs,parse_constant=invalid,parse_float=finite)
     except (ValueError,TypeError) as exc:raise InvalidFact('Chatflow did not return one valid JSON object') from exc

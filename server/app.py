@@ -4,44 +4,56 @@ Old business runtime is never selected by a flag or used as a silent fallback.
 from __future__ import annotations
 import asyncio
 import json
+import logging
 import os
 from contextlib import asynccontextmanager,suppress
 from pathlib import Path
 from fastapi import Body,FastAPI,Request,WebSocket
 from fastapi.responses import JSONResponse
 from .auth import AuthConfig,AuthError,AuthService
+from .upgrade_config_io import institution_config_path
 from .negotiation.application_store import ApplicationStore
 from .negotiation.service import Inquiry
 from .negotiation.engine import Engine
 from .negotiation.runtime import Inbox,Dispatcher
 from .negotiation.settings import Settings,Aggregation
-def create_app(*,database_url=None,auth_config=None,enable_background=None,transport=None,
-               chat_client=None,chatflows=None,market=None,reference_provider=None,calendar=None,
-               agent_service_token=None,aggregation=None,stage_budget_seconds=None,quote_control=None,quote_source=None,submission_guard=None,qt_source=None):
+
+logger=logging.getLogger(__name__)
+TOOL_PREFIXES=('/api/agent/tools/','/api/tools/')
+PUBLIC_PATHS=('/api/auth/sso-config','/api/auth/sso','/api/auth/business-sso','/api/health','/api/health/live',
+              '/api/health/ready','/api/health/automation')
+TOOL_BODY_LIMIT=262144
+
+
+def request_token(request):
+    supplied=request.headers.get('Authorization','')
+    return supplied[7:] if supplied.startswith('Bearer ') else request.headers.get('X-Auth-Token','')
+
+
+def _institution_settings(transport):
     retired=[name for name in ('XUNJIA_TRANSPORT_CONFIG','XUNJIA_MQ_CONNECTION_CONFIG')
              if os.environ.get(name,'').strip()]
     if retired:
         raise ValueError('旧询价传输入口已停用：'+', '.join(retired)+'；仅使用XUNJIA_INSTITUTION_CONFIG和XUNJIA_STATE_DIR，旧账本不自动迁移或删除')
     state_dir=os.environ.get('XUNJIA_STATE_DIR','').strip()
     institution_config=os.environ.get('XUNJIA_INSTITUTION_CONFIG','').strip()
-    if not institution_config and state_dir and transport is None:
-        institution_config=str(Path(state_dir)/'institution-connection.json')
-    if institution_config:
+    if institution_config or (state_dir and transport is None):
         if not state_dir:raise ValueError('机构模式必须配置XUNJIA_STATE_DIR')
         if transport is not None:raise ValueError('机构模式不能同时注入其它传输实例')
-    url=database_url or os.environ.get('XUNJIA_DATABASE_URL','')
-    if not url:raise ValueError('尚未配置XUNJIA_DATABASE_URL')
-    auth=AuthService(auth_config or AuthConfig.from_env())
-    store=ApplicationStore(url,clock=auth.config.clock,settings=Settings.from_env(os.environ))
-    if not store.db.mysql:store.initialize()  # Explicit test SQLite; never auto-DDL on OceanBase.
-    enabled=os.environ.get('XUNJIA_RUN_BACKGROUND','0')=='1' if enable_background is None else enable_background
-    if type(enabled) is not bool:raise ValueError('后台开关必须为布尔值')
-    if aggregation is None and os.environ.get('XUNJIA_AGGREGATION_PROFILE'):
-        value=json.loads(Path(os.environ['XUNJIA_AGGREGATION_PROFILE']).read_text(encoding='utf8'))
-        aggregation=Aggregation(**value)
-    from .bond_tools import BondTools
+        institution_config=institution_config_path(institution_config,state_dir)
+    return state_dir,institution_config
+
+
+def _pool_options(environ):
+    size,idle=environ.get('XUNJIA_DB_POOL_SIZE','16').strip(),environ.get('XUNJIA_DB_POOL_IDLE_SECONDS','300').strip()
+    if not size.isdigit() or not 1<=int(size)<=128:raise ValueError('XUNJIA_DB_POOL_SIZE必须为1..128的整数')
+    if not idle.isdigit() or not 1<=int(idle)<=3600:raise ValueError('XUNJIA_DB_POOL_IDLE_SECONDS必须为1..3600的整数秒')
+    return {'max_connections':int(size),'max_idle_seconds':int(idle)}
+
+
+def _market_components(store,*,market,quote_source,quote_control,reference_provider,calendar):
     from .market import MarketService
-    from .quote_runtime import QuoteHub,QBMarket
+    from .quote_runtime import QBMarket
     source=quote_source
     if reference_provider is None and os.environ.get('XUNJIA_REFERENCE_CONFIG'):
         from .negotiation.reference import HTTPReferenceProvider
@@ -55,7 +67,7 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
         source=QBMarket(os.environ['XUNJIA_QUOTE_CACHE'],connection_options=database_options())
     if market is None and source is not None:
         market=MarketService(store,rows_provider=source.rows,static_provider=source.db.static_all,detail_provider=source.source.detail,brokers_provider=source.source.broker_choices)
-    from .quote_control import QuoteControl,UnavailableQuoteControl,quote_router
+    from .quote_control import QuoteControl,UnavailableQuoteControl
     if quote_control is None:
         try:quote_control=QuoteControl(reader=source)
         except ValueError as exc:
@@ -65,6 +77,219 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
     market.repo=store
     if market.static_lookup is None:
         market.static_lookup=getattr(quote_control.reader,'query_private',None)
+    return source,market,quote_control,reference_provider,calendar
+
+
+async def market_loop(source,hub,quote_control,service,runtime):
+    from .collector_supervisor import RetryBackoff
+    # Normal cadence 0.5s; consecutive failures back off up to 30s.
+    backoff=RetryBackoff((1,2,4,8,16,30))
+    while True:
+        delay=.5
+        try:
+            for delta,groups in await asyncio.to_thread(source.poll):hub.publish(delta,groups)
+            quote_control.reader_result(ok=True,note="行情读取正常；空表表示尚无当日有效报价")
+            if getattr(source,'valuation_changed',False):
+                runtime['valuation_refresh']=await asyncio.to_thread(service.refresh_valuations,refresh_reference=False)
+            backoff.reset()
+        except asyncio.CancelledError:raise
+        except Exception as exc:
+            quote_control.reader_result(ok=False,note='行情读取失败，请检查数据库连接、表结构及字典')
+            service.diagnostics.record('market',code='MARKET_POLL_FAILED',error=exc)
+            delay=backoff.failure()
+        await asyncio.sleep(delay)
+
+
+def _background(*,store,service,source,quote_control,hub,institution,runtime,auth,enabled,transport,
+                inbox,dispatcher,session_reset,engine,client,aggregation,refresh_seconds,rollover_once,qt_source):
+    def channel_operation(operation):
+        # Selection/reset and transport I/O cannot interleave in this process.
+        if institution:
+            with institution._lock:
+                if (getattr(institution,'changing',False) or institution.errors.get('configuration')
+                        or institution.configured and not institution._configuration_current()):return
+                return operation()
+        return operation()
+    async def repeated(name,operation,delay):
+        runtime['workers'][name]={'running':True}
+        while True:
+            try:
+                await asyncio.to_thread(channel_operation,operation) if name in ('inbox','dispatch','session_reset') else await asyncio.to_thread(operation)
+                runtime['background_errors'].pop(name,None)
+                service.diagnostics.record(name)
+            except asyncio.CancelledError:
+                runtime['workers'][name]['running']=False
+                raise
+            except Exception as exc:
+                runtime['background_errors'][name]=type(exc).__name__
+                service.diagnostics.record(name,code='BACKGROUND_TASK_FAILED',error=exc)
+            await asyncio.sleep(delay)
+    @asynccontextmanager
+    async def lifespan(app):
+        tasks=[]
+        try:
+            if enabled and not auth.configured:raise ValueError('后台处理启动前必须配置本系统登录密钥')
+            if institution and enabled:await asyncio.to_thread(institution.start)
+            if enabled:
+                # Upgrade recovery, retention and scheduling belong to the
+                # persistent control daemon, independently of business startup.
+                if transport:
+                    tasks.append(asyncio.create_task(repeated('inbox',inbox.poll_once,.5)))
+                # Expiry needs no transport; reconciliation continues while sending is paused.
+                tasks.append(asyncio.create_task(repeated('dispatch',dispatcher.run_once,.5)))
+                tasks.append(asyncio.create_task(repeated('session_reset',session_reset.run_once,.5)))
+                if client and aggregation:tasks.append(asyncio.create_task(repeated('analysis',engine.tick_background,.25)))
+                tasks.append(asyncio.create_task(repeated('day_rollover',rollover_once,refresh_seconds)))
+            if source:tasks.append(asyncio.create_task(market_loop(source,hub,quote_control,service,runtime)))
+            await quote_control.startup()
+            if qt_source is not None:await qt_source.startup()
+            yield
+        finally:
+            try:
+                await quote_control.shutdown()
+                if qt_source is not None:await qt_source.shutdown()
+            finally:
+                for worker in runtime['workers'].values():worker['running']=False
+                for task in tasks:task.cancel()
+                try:
+                    for task in tasks:
+                        with suppress(asyncio.CancelledError,Exception):await task
+                finally:
+                    try:
+                        if institution:await asyncio.to_thread(institution.close)
+                    finally:
+                        try:await asyncio.to_thread(engine.close)
+                        finally:store.db.close()
+    return lifespan
+
+
+def _install_middleware(app,auth):
+    from .rate_limit import TokenBuckets
+    tools=TokenBuckets(float(os.environ.get('XUNJIA_TOOL_RATE_PER_MINUTE','240')),
+                       int(os.environ.get('XUNJIA_TOOL_RATE_BURST','60')))
+    def headers(response,path):
+        response.headers['X-Content-Type-Options']='nosniff'
+        response.headers['Referrer-Policy']='no-referrer'
+        response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+        if path.startswith('/api/') or path in ('/','/quote','/monitor','/chat','/link','/assets/build-version.json'):
+            response.headers['Cache-Control']='no-store'
+        return response
+    @app.middleware('http')
+    async def authenticated(request:Request,call_next):
+        path=request.url.path
+        tool=path.startswith(TOOL_PREFIXES)
+        if tool:
+            # Public reference tools take no token; bound their rate and body per source address.
+            if not tools.allow(request.client.host if request.client else ''):
+                return headers(JSONResponse({'ok':False,'code':'TOOL_RATE_LIMITED','hint':'公开工具调用过于频繁，请稍后重试'},status_code=429),path)
+            length=request.headers.get('content-length','')
+            if length and (not length.isdigit() or int(length)>TOOL_BODY_LIMIT):
+                return headers(JSONResponse({'ok':False,'code':'TOOL_REQUEST_TOO_LARGE','hint':'工具请求过大'},status_code=413),path)
+        elif path.startswith('/api/') and path not in PUBLIC_PATHS:
+            user=auth.verify_token(request_token(request))
+            if user is None:return headers(JSONResponse({'ok':False,'hint':'未登录或登录已过期'},status_code=401),path)
+            request.state.user=user
+        return headers(await call_next(request),path)
+
+
+def _install_error_handlers(app):
+    from .error_codes import public_hint,status_for
+    @app.exception_handler(PermissionError)
+    async def forbidden(_req,exc):return JSONResponse({'ok':False,'hint':str(exc)},status_code=403)
+    @app.exception_handler(ValueError)
+    async def invalid(_req,exc):
+        result={'ok':False,'hint':public_hint(exc)}
+        if hasattr(exc,'submitted'):result.update(submitted=exc.submitted,code=getattr(exc,'code','SUBMISSION_REJECTED'))
+        return JSONResponse(result,status_code=status_for(exc))
+
+
+def _health_routes(app,report,identity,runtime,enabled,auth):
+    from .health import public_view
+    def view(request,data):
+        # Deployment probes read only public identity/readiness; details need a session.
+        return data if auth.verify_token(request_token(request)) else public_view(data)
+    @app.get('/api/health')
+    def health(request:Request):return {'ok':True,'data':view(request,report())}
+    @app.get('/api/health/live')
+    def live_health():return {'ok':True,'data':{'service':'xunjia','engine':'v22','alive':True,**identity}}
+    @app.get('/api/health/ready')
+    def ready(request:Request):
+        data=report();return JSONResponse({'ok':data['ready'],'data':view(request,data)},status_code=200 if data['ready'] else 503)
+    @app.get('/api/health/automation')
+    def auto_ready(request:Request):
+        data=report()
+        workers=runtime.get('workers',{})
+        running=bool(enabled and all(workers.get(n,{}).get('running') for n in ('dispatch','inbox','analysis')))
+        data.update(automation_ready=running,automation_state='workers_running' if running else 'workers_not_running',live_chain_verified=False)
+        return JSONResponse({'ok':running,'data':view(request,data)},status_code=200 if running else 503)
+
+
+def _auth_routes(app,auth,store):
+    @app.get("/api/auth/sso-config")
+    def sso_config():
+        dev = auth.config.dev_login is True and auth.configured
+        return {"ok": True, "dev_login": dev, "password_login": False,
+                "sso_configured": auth.configured, "ts_skew_seconds": auth.config.sso_skew_seconds,
+                "dev_user_name": auth.config.dev_user_name if dev else "",
+                "dev_nick_name": auth.config.dev_nick_name if dev else ""}
+    @app.post('/api/auth/sso')
+    @app.post('/api/auth/business-sso')
+    def sso(body:dict=Body(default_factory=dict)):
+        try:user=auth.verify_sso(body)
+        except AuthError as exc:return JSONResponse({'ok':False,'hint':str(exc)},status_code=401 if auth.configured else 503)
+        return {'ok':True,'token':auth.issue_token(user),'user_id':user.user_id,'display_name':user.display_name}
+    @app.post('/api/auth/logout')
+    def logout(request:Request):
+        auth.revoke_token(request_token(request))
+        return {'ok':True}
+    @app.get('/api/auth/me')
+    def me(request:Request):
+        u=request.state.user;b=store.binding_for(u.user_id)
+        return {'ok':True,'data':{'user_id':u.user_id,'display_name':u.display_name,'binding':b,'account_uid':b['account_uid'] if b else None,'engine':'v22'}}
+
+
+def _mount_web(app):
+    web_dist=os.environ.get('XUNJIA_WEB_DIST')
+    if not web_dist:return
+    from fastapi.staticfiles import StaticFiles
+    from fastapi.responses import FileResponse
+    built=Path(web_dist).resolve()
+    if not (built/'index.html').is_file() or not (built/'assets').is_dir():raise ValueError('前端构建目录无效')
+    app.mount('/assets',StaticFiles(directory=built/'assets'),name='assets')
+    # Public branding is shipped at the distribution root, not under assets.
+    async def web_logo():
+        logo=built/'logo.png'
+        if not logo.is_file():return JSONResponse({'detail':'Not Found'},status_code=404)
+        return FileResponse(logo,media_type='image/png')
+    app.add_api_route('/logo.png',web_logo,methods=['GET','HEAD'],include_in_schema=False)
+    async def web_page():return FileResponse(built/'index.html')
+    for path in ('/','/quote','/monitor','/chat','/link'):app.add_api_route(path,web_page,methods=['GET'],include_in_schema=False)
+
+
+def create_app(*,database_url=None,auth_config=None,enable_background=None,transport=None,
+               chat_client=None,chatflows=None,market=None,reference_provider=None,calendar=None,
+               aggregation=None,stage_budget_seconds=None,quote_control=None,quote_source=None,submission_guard=None,qt_source=None):
+    state_dir,institution_config=_institution_settings(transport)
+    url=database_url or os.environ.get('XUNJIA_DATABASE_URL','')
+    if not url:raise ValueError('尚未配置XUNJIA_DATABASE_URL')
+    auth=AuthService(auth_config or AuthConfig.from_env())
+    if auth.config.dev_login is True:
+        if (os.environ.get('XUNJIA_BUSINESS_SERVICE')=='1'
+                or (Path(__file__).resolve().parents[1]/'.deployment.json').is_file()):
+            raise ValueError('MANAGED_DEV_LOGIN_FORBIDDEN')
+        logger.warning('XUNJIA_AUTH_DEV_LOGIN is enabled: the development login form is exposed; never enable it in production')
+    pool=_pool_options(os.environ)
+    store=ApplicationStore(url,clock=auth.config.clock,settings=Settings.from_env(os.environ),pool=pool)
+    if not store.db.mysql:store.initialize()  # Explicit test SQLite; never auto-DDL on OceanBase.
+    enabled=os.environ.get('XUNJIA_RUN_BACKGROUND','0')=='1' if enable_background is None else enable_background
+    if type(enabled) is not bool:raise ValueError('后台开关必须为布尔值')
+    if aggregation is None and os.environ.get('XUNJIA_AGGREGATION_PROFILE'):
+        value=json.loads(Path(os.environ['XUNJIA_AGGREGATION_PROFILE']).read_text(encoding='utf8'))
+        aggregation=Aggregation(**value)
+    from .bond_tools import BondTools
+    from .quote_runtime import QuoteHub
+    source,market,quote_control,reference_provider,calendar=_market_components(store,market=market,
+        quote_source=quote_source,quote_control=quote_control,reference_provider=reference_provider,calendar=calendar)
     from .qt_control import QtControl,qt_router
     qt_config=Path(os.environ.get('XUNJIA_QT_CONFIG') or (quote_control.directory.parent/'qtrade'/'connection.json'))
     qt_control=QtControl(qt_config,state_dir or qt_config.parent/'state',clock=auth.config.clock,require_existing=bool(os.environ.get('XUNJIA_QT_CONFIG')))
@@ -106,73 +331,14 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
     from .channel_readiness import ChannelAdmission
     admission=ChannelAdmission(service,institution,transport,enabled,runtime)
     service.submit_guard=admission if submission_guard is None else submission_guard
-    def channel_operation(operation):
-        # Selection/reset and transport I/O cannot interleave in this process.
-        if institution:
-            with institution._lock:return operation()
-        return operation()
-    async def repeated(name,operation,delay):
-        runtime['workers'][name]={'running':True}
-        while True:
-            try:
-                await asyncio.to_thread(channel_operation,operation) if name in ('inbox','dispatch','session_reset') else await asyncio.to_thread(operation)
-                runtime['background_errors'].pop(name,None)
-                service.diagnostics.record(name)
-            except asyncio.CancelledError:
-                runtime['workers'][name]['running']=False
-                raise
-            except Exception as exc:
-                runtime['background_errors'][name]=type(exc).__name__
-                service.diagnostics.record(name,code='BACKGROUND_TASK_FAILED',error=exc)
-            await asyncio.sleep(delay)
     def rollover_once():
         result=service.refresh_valuations()
         runtime['valuation_refresh']=result
         return result
-    async def market_loop():
-        while True:
-            try:
-                for delta,groups in await asyncio.to_thread(source.poll):hub.publish(delta,groups)
-                quote_control.reader_result(ok=True,note="行情读取正常；空表表示尚无当日有效报价")
-                if getattr(source,'valuation_changed',False):
-                    runtime['valuation_refresh']=await asyncio.to_thread(service.refresh_valuations,refresh_reference=False)
-            except asyncio.CancelledError:raise
-            except Exception as exc:
-                quote_control.reader_result(ok=False,note='行情读取失败，请检查数据库连接、表结构及字典')
-                service.diagnostics.record('market',code='MARKET_POLL_FAILED',error=exc)
-            await asyncio.sleep(.5)
-    @asynccontextmanager
-    async def lifespan(app):
-        tasks=[]
-        try:
-            if enabled and not auth.configured:raise ValueError('后台处理启动前必须配置本系统登录密钥')
-            if institution and enabled:await asyncio.to_thread(institution.start)
-            if enabled:
-                # Upgrade recovery, retention and scheduling belong to the
-                # persistent control daemon, independently of business startup.
-                if transport:
-                    tasks.append(asyncio.create_task(repeated('inbox',inbox.poll_once,.5)))
-                # Expiry needs no transport; reconciliation continues while sending is paused.
-                tasks.append(asyncio.create_task(repeated('dispatch',dispatcher.run_once,.5)))
-                tasks.append(asyncio.create_task(repeated('session_reset',session_reset.run_once,.5)))
-                if client and aggregation:tasks.append(asyncio.create_task(repeated('analysis',engine.run_once,.25)))
-                tasks.append(asyncio.create_task(repeated('day_rollover',rollover_once,refresh_seconds)))
-            if source:tasks.append(asyncio.create_task(market_loop()))
-            await quote_control.startup()
-            if qt_source is not None:await qt_source.startup()
-            yield
-        finally:
-            try:
-                await quote_control.shutdown()
-                if qt_source is not None:await qt_source.shutdown()
-            finally:
-                for worker in runtime['workers'].values():worker['running']=False
-                for task in tasks:task.cancel()
-                try:
-                    for task in tasks:
-                        with suppress(asyncio.CancelledError,Exception):await task
-                finally:
-                    if institution:await asyncio.to_thread(institution.close)
+    lifespan=_background(store=store,service=service,source=source,quote_control=quote_control,hub=hub,institution=institution,
+        runtime=runtime,auth=auth,enabled=enabled,transport=transport,inbox=inbox,dispatcher=dispatcher,
+        session_reset=session_reset,engine=engine,client=client,aggregation=aggregation,
+        refresh_seconds=refresh_seconds,rollover_once=rollover_once,qt_source=qt_source)
     app=FastAPI(title='现券询价工作台 V2.2',lifespan=lifespan)
     app.state.repository=store;app.state.auth=auth;app.state.inquiry=service
     app.state.transport=transport;app.state.chat_client=client;app.state.enable_background=enabled
@@ -186,7 +352,9 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
     app.state.quote_control=quote_control
     app.state.qt_control=qt_control
     app.state.upgrade_control=upgrade
-    app.include_router(upgrade_router(upgrade))
+    # Managed upgrade operations are served only by the independent control unit.
+    if upgrade.prefix is None:
+        app.include_router(upgrade_router(upgrade))
     app.include_router(dify_settings_router(dify_settings,refresh_dify_readiness))
     app.include_router(qt_router(qt_control))
     from .institution_settings import connection_settings_router
@@ -199,35 +367,13 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
         from .institution_selection import InstitutionSelection
         collector_selection=InstitutionSelection(store,transport,institution)
     app.state.collector_selection=collector_selection
-    @app.exception_handler(PermissionError)
-    async def forbidden(_req,exc):return JSONResponse({'ok':False,'hint':str(exc)},status_code=403)
-    @app.exception_handler(ValueError)
-    async def invalid(_req,exc):
-        result={'ok':False,'hint':str(exc)}
-        if hasattr(exc,'submitted'):result.update(submitted=exc.submitted,code=getattr(exc,'code','SUBMISSION_REJECTED'))
-        return JSONResponse(result,status_code=503 if getattr(exc,'code','') in ('DISPATCH_DISABLED','DISPATCH_NOT_RUNNING','GATEWAY_UNAVAILABLE','COLLECTOR_HEARTBEAT_STALE','COLLECTOR_NOT_READY','COLLECTOR_NOT_DISCOVERED','COLLECTOR_IDENTITY_CONFLICT','CONTEXT_NOT_READY','CHANNEL_WORKER_FAILED') else 400)
-    def headers(response,path):
-        response.headers['X-Content-Type-Options']='nosniff'
-        response.headers['Referrer-Policy']='no-referrer'
-        response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
-        if path.startswith('/api/') or path in ('/','/quote','/monitor','/chat','/link','/assets/build-version.json'):
-            response.headers['Cache-Control']='no-store'
-        return response
-    @app.middleware('http')
-    async def authenticated(request:Request,call_next):
-        path=request.url.path
-        public=path.startswith(('/api/agent/tools/','/api/tools/')) or path in ('/api/auth/sso-config','/api/auth/sso','/api/auth/business-sso','/api/health','/api/health/live','/api/health/ready','/api/health/automation')
-        if path.startswith('/api/') and not public:
-            supplied=request.headers.get('Authorization','')
-            token=supplied[7:] if supplied.startswith('Bearer ') else request.headers.get('X-Auth-Token','')
-            user=auth.verify_token(token)
-            if user is None:return headers(JSONResponse({'ok':False,'hint':'未登录或登录已过期'},status_code=401),path)
-            request.state.user=user
-        return headers(await call_next(request),path)
-    from .health import health_report,release_identity
+    _install_error_handlers(app)
+    _install_middleware(app,auth)
+    from .health import SchemaHealthCache,health_report,release_identity
     identity=release_identity();app.state.release_identity=identity
+    schema=SchemaHealthCache(store)
     def report():
-        result=health_report(store,auth,identity,enabled=enabled,transport=transport,chat=client)
+        result=health_report(store,auth,identity,enabled=enabled,transport=transport,chat=client,schema=schema())
         blockers=[]
         if client is None or not getattr(client,'configured',True):blockers.append('DIFY_V22_CHATFLOWS_NOT_CONFIGURED')
         runtime['analysis_enabled']=bool(client is not None and getattr(client,'configured',True) and aggregation is not None)
@@ -236,42 +382,14 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
                       context_messages=store.settings.context_messages,calendar_configured=calendar is not None,
                       live_transport_enabled=bool(enabled and transport is not None))
         return result
-    @app.get('/api/health')
-    def health():return {'ok':True,'data':report()}
-    @app.get('/api/health/live')
-    def live_health():return {'ok':True,'data':{'service':'xunjia','engine':'v22','alive':True,**identity}}
-    @app.get('/api/health/ready')
-    def ready():
-        data=report();return JSONResponse({'ok':data['ready'],'data':data},status_code=200 if data['ready'] else 503)
-    @app.get('/api/health/automation')
-    def auto_ready():
-        data=report()
-        workers=runtime.get('workers',{})
-        running=bool(enabled and all(workers.get(n,{}).get('running') for n in ('dispatch','inbox','analysis')))
-        data.update(automation_ready=running,automation_state='workers_running' if running else 'workers_not_running',live_chain_verified=False)
-        return JSONResponse({'ok':running,'data':data},status_code=200 if running else 503)
+    _health_routes(app,report,identity,runtime,enabled,auth)
     @app.get('/api/runtime/status')
     def runtime_status(request:Request):
         return {'ok':True,'data':{**runtime,'readiness':report(),'sending':admission.report(request.state.user.user_id),'components':service.diagnostics.snapshot(request.state.user.user_id)}}
-    @app.get("/api/auth/sso-config")
-    def sso_config():
-        dev = auth.config.dev_login is True and auth.configured
-        return {"ok": True, "dev_login": dev, "password_login": False,
-                "sso_configured": auth.configured, "ts_skew_seconds": auth.config.sso_skew_seconds,
-                "dev_user_name": auth.config.dev_user_name if dev else "",
-                "dev_nick_name": auth.config.dev_nick_name if dev else ""}
-    @app.post('/api/auth/sso')
-    @app.post('/api/auth/business-sso')
-    def sso(body:dict=Body(default_factory=dict)):
-        try:user=auth.verify_sso(body)
-        except AuthError as exc:return JSONResponse({'ok':False,'hint':str(exc)},status_code=401 if auth.configured else 503)
-        return {'ok':True,'token':auth.issue_token(user),'user_id':user.user_id,'display_name':user.display_name}
-    @app.get('/api/auth/me')
-    def me(request:Request):
-        u=request.state.user;b=store.binding_for(u.user_id)
-        return {'ok':True,'data':{'user_id':u.user_id,'display_name':u.display_name,'binding':b,'account_uid':b['account_uid'] if b else None,'engine':'v22'}}
+    _auth_routes(app,auth,store)
     from .negotiation.http import router
     from .qa_routes import qa_router
+    from .quote_control import quote_router
     app.include_router(quote_router(quote_control))
     app.include_router(router(service,market,tools,transport,collector_selection=collector_selection))
     app.include_router(qa_router(service,market,tools))
@@ -283,19 +401,5 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
         return JSONResponse({'ok':False,'code':'V22_CHATFLOW_CONTRACT_REQUIRED','hint':'使用两阶段 V2.2 Chatflow；旧 turn_ref 回调合同不再执行任何业务写入'},status_code=410)
     @app.websocket('/ws/quote')
     async def quotes(ws:WebSocket):await hub.websocket(ws,auth,tuple(x.strip() for x in os.environ.get('XUNJIA_ALLOWED_ORIGINS','').split(',') if x.strip()))
-    web_dist=os.environ.get('XUNJIA_WEB_DIST')
-    if web_dist:
-        from fastapi.staticfiles import StaticFiles
-        from fastapi.responses import FileResponse
-        built=Path(web_dist).resolve()
-        if not (built/'index.html').is_file() or not (built/'assets').is_dir():raise ValueError('前端构建目录无效')
-        app.mount('/assets',StaticFiles(directory=built/'assets'),name='assets')
-        # Public branding is shipped at the distribution root, not under assets.
-        async def web_logo():
-            logo=built/'logo.png'
-            if not logo.is_file():return JSONResponse({'detail':'Not Found'},status_code=404)
-            return FileResponse(logo,media_type='image/png')
-        app.add_api_route('/logo.png',web_logo,methods=['GET','HEAD'],include_in_schema=False)
-        async def web_page():return FileResponse(built/'index.html')
-        for path in ('/','/quote','/monitor','/chat','/link'):app.add_api_route(path,web_page,methods=['GET'],include_in_schema=False)
+    _mount_web(app)
     return app

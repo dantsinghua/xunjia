@@ -116,7 +116,7 @@ def test_cash_sibling_keeps_first_verified_calculation_during_other_slot_repair(
     assert saved['facts_committed'] and not saved['rejected']
     assert len(calculations) == 1, 'A repair must not recalculate a previously valid cash sibling'
     quote = app.state.repository.quote(OWNER, members['SYN-A'], 'ofr')
-    assert quote.price.computed_yield == '3.09'
+    assert quote.price.computed_yield == '3.0928'
     assert quote.price.calculation_ref == calculations[0]['calculation_ref']
     with app.state.repository.db.transaction(write=False) as tx:
         rows = tx.execute("SELECT data_json FROM xj2_audit WHERE kind='cash_conversion_evidence'").fetchall()

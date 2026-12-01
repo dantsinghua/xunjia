@@ -1,4 +1,4 @@
-﻿"""its-relay file API. Fresh SM4 tokens; no client AK/SK and no implicit retries."""
+"""its-relay file API. Fresh SM4 tokens; no client AK/SK and no implicit retries."""
 from __future__ import annotations
 import base64
 import hashlib
@@ -21,10 +21,10 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from relay.site_egress import EgressError, SiteHTTPSHandler, destination
 
-def timing_event(stage, **fields):
+def timing_event(stage, *, level=logging.INFO, **fields):
     """Best-effort metadata only; diagnostics must never alter delivery semantics."""
     try:
-        logging.getLogger('xunjia.timing').info(json.dumps(
+        logging.getLogger('xunjia.timing').log(level, json.dumps(
             {'stage': stage, 'at': time.time(), **fields}, separators=(',', ':')))
     except Exception:
         pass
@@ -174,7 +174,7 @@ class FileGatewayClient:
         queue_id = hashlib.sha256(repr(self.queue_identity).encode()).hexdigest()[:16]
         trace = {'blob_sha256': blob_sha256} if blob_sha256 is not None else {}
         outcome.update(trace)
-        timing_event('http_started', operation=operation, request_id=request_id, queue_id=queue_id, **trace)
+        timing_event('http_started', level=logging.DEBUG, operation=operation, request_id=request_id, queue_id=queue_id, **trace)
         try:
             return self._request_response(operation, body, content_type, outcome)
         except FileGatewayError as exc:
@@ -182,7 +182,7 @@ class FileGatewayClient:
             if exc.status is not None:outcome['status']=exc.status
             raise
         finally:
-            timing_event('http_completed', operation=operation, request_id=request_id,
+            timing_event('http_completed', level=logging.DEBUG, operation=operation, request_id=request_id,
                          queue_id=queue_id, elapsed_ms=round((time.monotonic()-started)*1000,3), **outcome)
 
     def _request_response(self, operation, body, content_type, outcome):

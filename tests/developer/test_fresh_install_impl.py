@@ -11,6 +11,47 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'deploy'))
 from common import DeployError
 
+CONFIRM = 'xunjia_business@db'
+
+
+def _fixture_restore_receipt(backup, confirmation, port=2881):
+    """Model the external backup job without needing a privileged pytest process."""
+    from contextlib import contextmanager
+    from hashlib import sha256
+    import json
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import backup_evidence
+
+    database, host = confirmation.split('@')
+    source = {'host': host, 'port': port, 'database': database}
+    receipt = backup.with_name(backup.name + '.restore.json')
+    receipt.write_text(json.dumps({'version': 1, 'source': source, 'result': 'RESTORE_VERIFIED',
+        'backup_completed_at': 1, 'restore_verified_at': 2,
+        'restored_to': {**source, 'database': database + '_restore_probe'},
+        'bytes': backup.stat().st_size, 'sha256': sha256(backup.read_bytes()).hexdigest()}))
+    receipt.chmod(0o600)
+    original_open = backup_evidence._open_file
+
+    @contextmanager
+    def open_fixture(path):
+        with original_open(path) as (stream, info):
+            if path == receipt and os.geteuid() != 0:
+                info = SimpleNamespace(st_uid=0, st_mode=info.st_mode, st_size=info.st_size)
+            yield stream, info
+
+    return patch.object(backup_evidence, '_open_file', open_fixture)
+
+
+def apply(fresh, manager, **options):
+    proof = manager.bundle.parent / 'operator-backup.dump'
+    proof.write_bytes(b'synthetic verified backup')
+    options.setdefault('confirm_drop', CONFIRM)
+    options.setdefault('backup_proof', proof)
+    with _fixture_restore_receipt(proof, CONFIRM):
+        return fresh.run_fresh_install(manager, apply=True, **options)
+
 
 def module():
     path = ROOT / 'deploy/fresh_install.py'
@@ -92,7 +133,7 @@ def fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(fresh, 'install_unit', lambda m: m.events.append('unit'))
     monkeypatch.setattr(fresh, 'enable_service', lambda m: m.events.append('enable'))
     monkeypatch.setattr(fresh, 'runtime_check', lambda m, e: m.events.append('runtime'))
-    monkeypatch.setattr(fresh, 'database_step', lambda m, e, apply: m.events.append('db-apply' if apply else 'db-check'))
+    monkeypatch.setattr(fresh, 'database_step', lambda m, e, apply, consent=None: m.events.append('db-apply' if apply else 'db-check'))
     import install_upgrade_control
     import upgrade_supervisor
     unit_directory = tmp_path / 'fixture-control-units'
@@ -132,7 +173,7 @@ def test_bad_configuration_fails_before_stop(tmp_path, monkeypatch, key, value):
     fresh, manager, values = fixture(tmp_path, monkeypatch)
     values[key] = value
     with pytest.raises(DeployError):
-        fresh.run_fresh_install(manager, apply=True)
+        apply(fresh, manager)
     assert manager.events == []
     assert (manager.prefix / 'state/old').exists()
 
@@ -142,23 +183,25 @@ def test_fresh_success_orders_operations_and_removes_only_old_prefix(tmp_path, m
     neighbor = tmp_path / 'njcb'
     neighbor.mkdir()
     (neighbor / 'keep').write_text('untouched')
-    result = fresh.run_fresh_install(manager, apply=True)
+    result = apply(fresh, manager)
     assert result['status'] == 'fresh_running_verified'
     assert manager.events == ['stop', 'install', 'runtime', 'db-check', 'db-apply', 'control-ready', 'unit', 'start', 'ready', 'enable']
     assert not (manager.prefix / 'state/old').exists()
     assert not list(tmp_path.glob('.xunjia-old-*'))
+    kept = Path(result['old_prefix_quarantined'])
+    assert kept.parent == manager.prefix / 'state/quarantine' and (kept / 'state/old').read_text() == 'old-state'
     assert (neighbor / 'keep').read_text() == 'untouched'
 
 
 def test_database_failure_retains_old_and_new_stopped_without_rollback(tmp_path, monkeypatch):
     fresh, manager, _ = fixture(tmp_path, monkeypatch)
-    def fail(m, evidence, apply):
+    def fail(m, evidence, apply, consent=None):
         m.events.append('db-apply' if apply else 'db-check')
         if apply:
             raise DeployError('DATABASE_UNKNOWN')
     monkeypatch.setattr(fresh, 'database_step', fail)
     with pytest.raises(DeployError):
-        fresh.run_fresh_install(manager, apply=True)
+        apply(fresh, manager)
     assert not manager.service.active()
     assert 'start' not in manager.events
     isolated = list(tmp_path.glob('.xunjia-old-*'))
@@ -173,7 +216,7 @@ def test_ready_failure_stops_new_service_and_preserves_isolation(tmp_path, monke
         raise DeployError('HEALTH_WRONG_PROCESS')
     monkeypatch.setattr(manager, 'check_health', fail)
     with pytest.raises(DeployError):
-        fresh.run_fresh_install(manager, apply=True)
+        apply(fresh, manager)
     assert not manager.service.active()
     assert 'enable' not in manager.events
     assert len(list(tmp_path.glob('.xunjia-old-*'))) == 1
@@ -183,7 +226,7 @@ def test_unknown_existing_layout_is_never_moved(tmp_path, monkeypatch):
     fresh, manager, _ = fixture(tmp_path, monkeypatch)
     (manager.prefix / 'another-project').mkdir()
     with pytest.raises(DeployError):
-        fresh.run_fresh_install(manager, apply=True)
+        apply(fresh, manager)
     assert manager.events == []
     assert (manager.prefix / 'another-project').exists()
 
@@ -195,7 +238,7 @@ def test_new_host_does_not_stop_a_nonexistent_unit(tmp_path, monkeypatch):
     def stop_missing():
         raise AssertionError('systemctl stop must not target an absent unit')
     monkeypatch.setattr(manager.service, 'stop', stop_missing)
-    result = fresh.run_fresh_install(manager, apply=True)
+    result = apply(fresh, manager)
     assert result['status'] == 'fresh_running_verified'
 
 
@@ -224,7 +267,7 @@ def test_isolated_cleanup_rejects_replaced_directory(tmp_path):
     isolated.mkdir()
     (isolated / 'keep').write_text('replacement')
     with pytest.raises(DeployError):
-        fresh.remove_isolated(isolated, old_identity, tmp_path)
+        fresh.quarantine_isolated(isolated, old_identity, tmp_path / 'xunjia', None)
     assert (isolated / 'keep').read_text() == 'replacement'
 
 
@@ -233,7 +276,7 @@ def test_empty_target_prefix_does_not_reuse_old_configuration(tmp_path, monkeypa
     shutil.rmtree(manager.prefix)
     manager.service.running = False
     monkeypatch.setattr(manager.service, 'exists', lambda: False)
-    result = fresh.run_fresh_install(manager, apply=True)
+    result = apply(fresh, manager)
     assert result['old_prefix_removed'] is False
     assert (manager.prefix / 'config/xunjia.env').read_text() == 'fixture'
 
@@ -272,7 +315,7 @@ def test_database_child_uses_new_interpreter_and_does_not_pass_site_secrets(tmp_
 
 def test_second_fresh_run_refuses_prior_unknown_before_stopping(tmp_path, monkeypatch):
     fresh, manager, _ = fixture(tmp_path, monkeypatch)
-    def unknown(m, evidence, apply):
+    def unknown(m, evidence, apply, consent=None):
         if apply:
             root = fresh.database_audit_root(m.prefix)
             root.mkdir(mode=0o700, exist_ok=True)
@@ -280,9 +323,9 @@ def test_second_fresh_run_refuses_prior_unknown_before_stopping(tmp_path, monkey
             raise DeployError('DDL_OUTCOME_UNKNOWN')
     monkeypatch.setattr(fresh, 'database_step', unknown)
     with pytest.raises(DeployError):
-        fresh.run_fresh_install(manager, apply=True)
+        apply(fresh, manager)
     before = list(manager.events)
     with pytest.raises(DeployError) as caught:
-        fresh.run_fresh_install(manager, apply=True)
+        apply(fresh, manager)
     assert caught.value.code == 'FRESH_DATABASE_RECONCILIATION_REQUIRED'
     assert manager.events == before

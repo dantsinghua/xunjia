@@ -7,6 +7,7 @@ import { computed, ref, watch } from 'vue'
 import { getMessageTrace, traceOf } from '../api'
 import type { ChatMsg, TraceView } from '../lib/types'
 import { useBodyScrollLock } from '../lib/useModal'
+import { traceStepNote } from '../lib/manualReview'
 
 const props = defineProps<{ msg: (ChatMsg & { idx: number; cp: string }) | null }>()
 const emit = defineEmits<{ (e: 'close'): void }>()
@@ -68,6 +69,7 @@ const isBot = computed(() => props.msg && (props.msg.role === 'bot' || props.msg
               <div class="step-card">
                 <div class="step-hd"><b>{{ s.title }}</b><span :class="s.reached === false ? 'st-bad' : 'st-ok'">{{ s.reached === false ? '未到达' : '已到达' }}</span><span class="cost mono">耗时 <b>{{ s.cost }}</b></span></div>
                 <div class="desc">{{ s.desc }}</div>
+                <div v-if="traceStepNote(s)" class="desc note" data-testid="trace-step-note">{{ traceStepNote(s) }}</div>
                 <div class="chips"><span v-for="(c, k) in s.chips" :key="k" class="chip">{{ c.k }} <b class="mono">{{ c.v }}</b></span></div>
               </div>
             </div>
@@ -115,6 +117,7 @@ const isBot = computed(() => props.msg && (props.msg.role === 'bot' || props.msg
 .cost { margin-left: auto; font-size: 12px; color: #8A7F76; }
 .cost b { color: #1F6B3E; }
 .desc { font-size: 13px; color: #5C5148; line-height: 1.7; margin-top: 6px; }
+.desc.note { color: #885600; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .chip { padding: 3px 9px; border-radius: 7px; font-size: 11.5px; background: rgba(255,255,255,.9); border: 1px solid rgba(176, 28, 36,.14); color: #6E6258; overflow-wrap: anywhere; }
 .chip b { color: #2B2320; }

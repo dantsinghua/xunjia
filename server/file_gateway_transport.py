@@ -9,12 +9,16 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import time
 from relay.file_gateway import FileGatewayClient, FileGatewayError, GatewayAuth, timing_event
-from relay.protocol import EnvelopeNotReady, EnvelopeRejected, ProtocolError, canonical, digest
-from .receiver_ledger import account_lock, _replica_locked, ReplicaExpired
+from relay.protocol import EnvelopeExpired, EnvelopeNotReady, EnvelopeRejected, ProtocolError, canonical, digest
+from .receiver_ledger import account_lock, replica_locked, ReplicaExpired
 from .transports import _Transport, TransportUnavailable
 
 UPLINK = frozenset(("event", "receipt", "catalog", "contacts", "session_reset_ack"))
 DOWNLINK = frozenset(("command", "cancel", "query", "session_reset"))
+# The collector Bridge settles these from durable evidence into a terminal receipt, never executing them.
+EXPIRED_SETTLEMENT = frozenset(("command", "cancel", "query"))
+# Idempotent, independently ordered data may pass a time-ahead envelope; controls and commands keep file order.
+REORDERABLE = frozenset(("event", "receipt"))
 
 
 class CollectorNotReady(RuntimeError):
@@ -75,7 +79,7 @@ class FileGatewayTransport(_Transport):
                 raise FileGatewayError("FILE_GATEWAY_STATE_ROUTE_CHANGED")
             db.execute("INSERT OR IGNORE INTO fg_identity VALUES(?,?)", (self.store.scope, identity))
 
-    @_replica_locked
+    @replica_locked
     def _publish(self, data, blob):
         require_collector_ready(self.publication_guard)
         if data["kind"] in ("receipt", "session_reset_ack"):
@@ -122,20 +126,36 @@ class FileGatewayTransport(_Transport):
         # Historical file outcomes do not disable the account intake.
         return True
 
-    @_replica_locked
+    @replica_locked
     def _stage_downloads(self):
         with self.store.db() as db:
             rows = db.execute("SELECT * FROM fg_download WHERE scope=? AND state=? ORDER BY seq", (self.store.scope, "STORED")).fetchall()
+        barrier = False
         for row in rows:
             try:
-                if not row['blob'] or self.store.blob_expired(row['blob']):continue
-                data = self.codec.unpack(bytes(row["blob"]))
+                if not row['blob']:continue
+                blob = bytes(row["blob"])
+                if self.store.blob_expired(blob):continue
+                try:
+                    data = self.codec.unpack(blob)
+                except EnvelopeExpired:
+                    if self.role != "collector":raise
+                    data = self.codec._authenticated(blob)
+                    if data.get("kind") not in EXPIRED_SETTLEMENT:raise
+                    self.codec._validate(data, allow_expired=True)
                 if data["kind"] not in self.incoming_kinds:
                     raise EnvelopeRejected("FILE_QUEUE_DIRECTION_MISMATCH")
-                self.store.stage(self.stream, "v1", row["seq"], data, download_blob=bytes(row["blob"]))
+                if barrier and data["kind"] not in REORDERABLE:continue
+                self.store.stage(self.stream, "v1", row["seq"], data, download_blob=blob)
                 timing_event('download_staged', role=self.role, download_seq=row['seq'],
-                             blob_sha256=hashlib.sha256(bytes(row['blob'])).hexdigest(),
+                             blob_sha256=hashlib.sha256(blob).hexdigest(),
                              message_ref=hashlib.sha256(data['message_id'].encode()).hexdigest())
+            except EnvelopeNotReady:
+                # Ahead of the local clock: retried by a later poll; only ordered kinds wait behind it.
+                barrier = barrier or self.codec._authenticated(blob).get("kind") not in REORDERABLE
+                with self.store.db() as db:
+                    db.execute("UPDATE fg_download SET code=? WHERE seq=? AND scope=?", ("ENVELOPE_TIME_AHEAD", row["seq"], self.store.scope))
+                continue
             except EnvelopeRejected:
                 with self.store.db() as db:
                     db.execute("UPDATE fg_download SET state=?,code=? WHERE seq=? AND scope=?", ("QUARANTINED", "FILE_QUEUE_ENVELOPE_REJECTED", row["seq"], self.store.scope))
@@ -143,22 +163,40 @@ class FileGatewayTransport(_Transport):
             with self.store.db() as db:
                 db.execute("UPDATE fg_download SET state=? WHERE seq=? AND scope=?", ("STAGED", row["seq"], self.store.scope))
 
+    def ack(self, source_token, *, reason="", db=None):
+        self.store.ack(source_token, db=db, reason=reason)
+
+    def _admit(self, rows, *, expired_kinds=frozenset()):
+        """Revalidate staged rows one by one; a single bad row never blocks the rows behind it."""
+        admitted = []
+        for row in rows:
+            try:
+                self.codec._validate(row["envelope"], allow_expired=row["kind"] in expired_kinds)
+            except EnvelopeNotReady:
+                continue
+            except EnvelopeExpired:
+                self.ack(row["source_token"], reason="ENVELOPE_EXPIRED")
+                continue
+            except EnvelopeRejected:
+                with self.store.db() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("""UPDATE fg_download SET state='QUARANTINED',code='FILE_QUEUE_ENVELOPE_REJECTED'
+                        WHERE scope=? AND seq IN (SELECT position FROM tx_source WHERE scope=? AND token=?)""",
+                               (self.store.scope, self.store.scope, row["source_token"]))
+                    self.ack(row["source_token"], reason="FILE_QUEUE_ENVELOPE_REJECTED", db=db)
+                continue
+            admitted.append(row)
+        return admitted
+
     def _poll_pending(self, limit, control_intake):
         if not control_intake:
             if self.role == "service":
-                rows = self.store.pending(self.stream, limit=limit, prioritize_control=True)
-                for row in rows:
-                    self.codec._validate(row['envelope'])
-            else:
-                rows = self._pending(self.stream, limit)
-            return rows
-        rows = self.store.pending(self.stream, limit=limit)
-        for row in rows:
-            # These bytes were authenticated before durable staging. The
-            # Bridge still rejects an expired command before execution; allow
-            # that rejection to retire the old input without hiding a reset.
-            self.codec._validate(row['envelope'], allow_expired=row['kind'] in DOWNLINK)
-        return rows
+                return self._admit(self.store.pending(self.stream, limit=limit, prioritize_control=True))
+            return self._admit(self.store.pending(self.stream)[:limit])
+        # These bytes were authenticated before durable staging. The
+        # Bridge still rejects an expired command before execution; allow
+        # that rejection to retire the old input without hiding a reset.
+        return self._admit(self.store.pending(self.stream, limit=limit), expired_kinds=DOWNLINK)
 
     def _receive_one(self):
         with self.store.db() as db:
@@ -258,6 +296,6 @@ class FileGatewayTransport(_Transport):
 
     def delivery_diagnostics(self):
         with self.store.db() as db:
-            downloads = db.execute("SELECT seq,state,code FROM fg_download WHERE scope=? AND state IN (?,?,?) ORDER BY seq LIMIT 50", (self.store.scope, "RECEIVING", "UNKNOWN", "QUARANTINED")).fetchall()
+            downloads = db.execute("SELECT seq,state,code FROM fg_download WHERE scope=? AND (state IN (?,?,?) OR state=? AND code=?) ORDER BY seq LIMIT 50", (self.store.scope, "RECEIVING", "UNKNOWN", "QUARANTINED", "STORED", "ENVELOPE_TIME_AHEAD")).fetchall()
             uploads = db.execute("SELECT id,state,code FROM fg_upload WHERE scope=? AND state IN (?,?) LIMIT 50", (self.store.scope, "UPLOADING", "UNKNOWN")).fetchall()
         return {"carrier": "its-relay", "role": self.role, "independent_queues": self.inbound.queue_identity != self.outbound.queue_identity, "download_replay_supported": False, "download_blockers": [], "download_issues": [dict(r) for r in downloads], "upload_unknown": [dict(r) for r in uploads]}

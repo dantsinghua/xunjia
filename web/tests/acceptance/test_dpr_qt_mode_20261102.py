@@ -43,12 +43,13 @@ def test_current_page_qt_enable_and_disable_fences_public_websocket(ui, record_p
     expect(page.locator('.mkt-row')).to_contain_text(row['name'])
     expect(page.locator('.mkt-row')).to_contain_text('2.0000')
     state.update(bid=2.2)
-    page.clock.run_for(4000)
+    # Live public push keeps REST as a 15 s fallback poll.
+    page.clock.run_for(16000)
     expect(page.locator('.mkt-row')).to_contain_text('2.2000')
     assert subscribed
     original = subscribed[-1]
     state.update(private=True, revision='enabled', bid=1.8)
-    page.clock.run_for(12000)
+    page.clock.run_for(16000)
     expect(page.locator('.mkt-row')).to_contain_text('1.8000')
     def delta(ws, flow, bid):
         ws.send(json.dumps({'op': 'batch', 'group': 'bond-all',

@@ -12,7 +12,7 @@ sys.path.insert(0,str(ROOT/'deploy'))
 from common import DeployError, atomic_json, config_fingerprint, read_env, sha256, snapshot_payload, verify_bundle
 import manager as dm
 from manager import Manager
-CONFIG="""XUNJIA_DATABASE_URL='oceanbase://synthetic:local-only@127.0.0.1:39999/xunjia_qa'
+CONFIG="""XUNJIA_DATABASE_URL='oceanbase://synthetic:local-only@127.0.0.1:39999/xunjia_business'
 XUNJIA_HOST='127.0.0.1'
 XUNJIA_PORT='19997'
 XUNJIA_SSO_SECRET='synthetic-portal'

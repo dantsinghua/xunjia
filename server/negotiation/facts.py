@@ -41,7 +41,9 @@ class Quote:
             raise InvalidFact("Quote evidence must be a field/message mapping")
 
     def dump(self) -> dict:
-        return asdict(self)
+        result=asdict(self)
+        if self.price is not None:result["price"]=self.price.dump()
+        return result
 
     @classmethod
     def load(cls, value: dict) -> "Quote":

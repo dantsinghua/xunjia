@@ -50,8 +50,8 @@ def cases():
         ('reported','听说别家有SYN-A 3.10出500万，不是我的报价',[{'member':'a','side':'ofr','assertion':'REPORTED'}]),
         ('quantity-revision','SYN-A 出量改成800万，价格不变',[{'member':'a','side':'ofr','volume':'800'}]),
         ('referenced-confirmation','SYN-A 按你刚才那个3.20收的价，我出500万，不能再改善了',[{'member':'a','side':'ofr','price':'3.20','volume':'500','finality':'FINAL'}]),
-        ('bp-minus','SYN-A 中债估值减5BP收1000万',[{'member':'a','side':'bid','price':'2.53','volume':'1000'}]),
-        ('bp-plus','SYN-A 中债估值加5BP出1000万',[{'member':'a','side':'ofr','price':'3.04','volume':'1000'}]),
+        ('bp-minus','SYN-A 中债估值减5BP收1000万',[{'member':'a','side':'bid','price':'2.5318','volume':'1000'}]),
+        ('bp-plus','SYN-A 中债估值加5BP出1000万',[{'member':'a','side':'ofr','price':'3.0372','volume':'1000'}]),
         ('carry-suffix','SYN-A 04出1000万',[{'member':'a','side':'ofr','price':'3.04','volume':'1000'}]),
         ('current-bond-wins','SYN-B 3.05出800万',[{'member':'b','side':'ofr','price':'3.05','volume':'800'}]),
         ('net-settlement','SYN-A 净价34.19出500万，结算日还没定',[{'member':'a','side':'ofr','price':'34.19','kind':'NET_PRICE','volume':'500'}]),
@@ -135,11 +135,11 @@ def snapshot(case):
 def review_cases():
     """Independent review inputs; the original 47-case corpus stays unchanged."""
     entries = [
-        ("review-bp-minus-omitted", "SYN-A 估值-5收5000万", "SELL", [("bid", "2.53", "5000")]),
-        ("review-bp-plus-omitted", "SYN-A 估值加5出1000万", "BUY", [("ofr", "2.63", "1000")]),
-        ("review-bp-fullwidth", "SYN-A 中债估值－５收５０００万", "SELL", [("bid", "2.53", "5000")]),
-        ("review-bp-explicit-control", "SYN-A 估值-5BP收5000万", "SELL", [("bid", "2.53", "5000")]),
-        ("review-bp-two-sided", "SYN-A 估值-5收5000万，估值+5出1000万", "BUY", [("bid", "2.53", "5000"), ("ofr", "2.63", "1000")]),
+        ("review-bp-minus-omitted", "SYN-A 估值-5收5000万", "SELL", [("bid", "2.5318", "5000")]),
+        ("review-bp-plus-omitted", "SYN-A 估值加5出1000万", "BUY", [("ofr", "2.6318", "1000")]),
+        ("review-bp-fullwidth", "SYN-A 中债估值－５收５０００万", "SELL", [("bid", "2.5318", "5000")]),
+        ("review-bp-explicit-control", "SYN-A 估值-5BP收5000万", "SELL", [("bid", "2.5318", "5000")]),
+        ("review-bp-two-sided", "SYN-A 估值-5收5000万，估值+5出1000万", "BUY", [("bid", "2.5318", "5000"), ("ofr", "2.6318", "1000")]),
         ("review-negative-yield", "SYN-A 收益率-0.05%出1000万", "BUY", [("ofr", "-0.05", "1000")]),
     ]
     return [{"id": key, "path": "review_regression", "text": text, "our_side": direction,

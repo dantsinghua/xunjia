@@ -26,7 +26,7 @@ def market(tmp_path, monkeypatch):
     service = MarketService(repo, rows_provider=public.rows)
     def feed(rows):
         best = src._best_of(rows)
-        cache.upsert_quote(dict(bond_uni_code='1', group_name=cache.clearing_group(best['clearing']), **best))
+        cache.upsert_quotes([dict(bond_uni_code='1', group_name=cache.clearing_group(best['clearing']), **best)])[0]
     yield service, src, conn, feed
     conn.close()
 
@@ -85,7 +85,8 @@ def test_detail_retains_both_original_settlement_sides(monkeypatch):
 
 def test_legacy_group_query_uses_same_selected_settlement(market):
     _,_,_,feed=market;feed([raw()])
-    rows,total=cache.latest_by_groups(['bond-clearing_T1'])
+    from tests.market_cache_support import latest_by_groups
+    rows,total=latest_by_groups(['bond-clearing_T1'])
     assert total==1
     assert rows[0]['latest']['best_ofr']==2.2 and rows[0]['latest']['best_bid'] is None
 
@@ -95,7 +96,7 @@ def test_qt_keeps_unpriced_bond_static_identity_and_valuation(market,tmp_path):
     from tests.developer.test_qt_quote_views_20261028 import NOW,record
     service,_,conn,_=market
     conn.execute('UPDATE bond_static SET val_yield=2.1 WHERE bond_uni_code=?',('1',))
-    cache.upsert_quote(dict(bond_uni_code='1',group_name='bond-clearing_T1',issue_time=1,clearing='+1'))
+    cache.upsert_quotes([dict(bond_uni_code='1',group_name='bond-clearing_T1',issue_time=1,clearing='+1')])[0]
     service.repo.market_overlays=lambda owner:({}, {})
     book=QtQuoteBook(tmp_path/'qt.db',source_id='dev',account_owners={'qt-alice':'alice'},clock=lambda:NOW)
     book.ingest(record(BidSettlType='1',OfrSettlType='1'),event_id='e',sequence=1)
@@ -111,7 +112,7 @@ def test_selected_settlement_keyset_and_numeric_filters_keep_one_bond_per_row(ma
     for i in range(1,8):
         if i>1:conn.execute('INSERT INTO bond_static(bond_uni_code,windcode,sec_name) VALUES(?,?,?)',(str(i),f'{i:06}.IB','Synthetic'))
         best=src._best_of([raw(ofr=2+i/10)])
-        cache.upsert_quote(dict(bond_uni_code=str(i),group_name='bond-clearing_T0',**best))
+        cache.upsert_quotes([dict(bond_uni_code=str(i),group_name='bond-clearing_T0',**best)])[0]
     conn.execute('UPDATE quote_latest SET flow_id=42')
     f={'chips':{'清算':2},'prices':{'Ofr':{'lo':'2.3'}}}
     before=0;uni=0;seen=[]
@@ -148,7 +149,7 @@ def test_public_variants_strip_private_and_nested_extra_fields(market):
     best=src._best_of([raw()]);variants=json.loads(best['settlement_quotes'])
     variants['+0'].update(ib='OTHER-OWNER-SECRET', owner='other', instructions=[{'secret':'hidden'}])
     best['settlement_quotes']=json.dumps(variants)
-    cache.upsert_quote(dict(bond_uni_code='1',group_name='bond-clearing_T0',**best))
+    cache.upsert_quotes([dict(bond_uni_code='1',group_name='bond-clearing_T0',**best)])[0]
     row=service.page('bob')['data'][0]
     assert row['ib'] is None
     assert 'OTHER-OWNER-SECRET' not in json.dumps(row) and 'hidden' not in json.dumps(row)
@@ -174,12 +175,10 @@ def test_legacy_mixed_checkpoint_reprojects_once_then_restart_dedupes(market,mon
     import json
     from server import qb_source
     _,src,conn,_=market
-    monkeypatch.setattr(qb_source,'INTENT',{})
-    monkeypatch.setattr(qb_source,'DIRTY',set())
     when=datetime.now();record={**raw(), 'id':1,'seq_ns':1,'bond_uni_code':1,'update_time':when}
     old=dict(best_bid=2.,best_bid_vol=100,best_bid_side='A',best_ofr=2.2,best_ofr_vol=100,
              best_ofr_side='A',firmness='实盘',clearing='+0',issue_time=int(when.timestamp()*1000))
-    fid=cache.upsert_quote(dict(bond_uni_code='1',group_name='bond-clearing_T0',**old))
+    fid=cache.upsert_quotes([dict(bond_uni_code='1',group_name='bond-clearing_T0',**old)])[0]
     old_cols=[k for k in cache.DYN_COLS if k!='settlement_quotes']
     key=[old.get(k) for k in old_cols]+[old['issue_time'],None,None,None,None]
     state=dict(last_id=1,book_day=when.date().isoformat(),wall_day=when.date().isoformat(),

@@ -78,7 +78,9 @@ def test_external_400ms_lock_does_not_starve_timers_or_leave_late_startup(tmp_pa
 
 
 @pytest.mark.parametrize('operation',['status','save','test','start'])
-def test_http_busy_response_precedes_external_lock_release_and_same_request_can_retry(tmp_path,operation):
+def test_http_busy_response_precedes_external_lock_release_and_same_request_can_retry(tmp_path,operation,monkeypatch):
+    # Shared quote connection changes are maintainer-only.
+    monkeypatch.setenv('XUNJIA_DIFY_MAINTAINERS','manager')
     from fastapi.testclient import TestClient
     from server.app import create_app
     from server.auth import AuthConfig,AuthUser

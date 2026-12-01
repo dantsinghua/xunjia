@@ -7,6 +7,7 @@ from server.negotiation.prices import LimitPolicy
 from test_production_flow import NOW, OWNER, confirm, desk, draft, item, raw
 from test_acceptance_contract import current, observation, setup_groups
 from test_private_history_requests import request, scope_only
+from tests.negotiation_support import store_group
 
 
 def completed_round(desk, *, archived=False):
@@ -26,7 +27,7 @@ def completed_round(desk, *, archived=False):
                                      finality="FINAL", segment=snapshot["messages"][-1]["text"])], "unresolved": {}}
     saved = app.state.negotiation_engine.analyze_thread(OWNER, peer["thread_id"])
     assert saved["facts_committed"] and not saved["rejected"]
-    assert app.state.repository.group(OWNER, group["group_id"])["state"] == "HANDOFF"
+    assert store_group(app.state.repository, OWNER, group["group_id"])["state"] == "HANDOFF"
     if archived:
         response = client.post("/api/sessions/" + peer["member_id"] + "/archive")
         assert response.status_code == 200, response.text
@@ -52,7 +53,7 @@ def test_current_quote_goes_only_to_new_round_without_mutating_old_handoff(desk,
     app, _, flows, transport, _ = desk
     old_group, old_peer, _, _ = completed_round(desk, archived=archived)
     old_quote = current(app, old_peer).dump()
-    old_plan = app.state.repository.group(OWNER, old_group["group_id"])["handoff_json"]
+    old_plan = store_group(app.state.repository, OWNER, old_group["group_id"])["handoff_json"]
     new_group, new_peer, _ = new_round(desk)
     incoming = raw(app, new_peer["thread_id"], "SYN-A 3.10出500万", seq=100)
     def analyze(snapshot):
@@ -70,7 +71,7 @@ def test_current_quote_goes_only_to_new_round_without_mutating_old_handoff(desk,
     assert saved["facts_committed"]
     assert current(app, new_peer).price.value == "3.10" and current(app, new_peer).volume_wan == "500"
     assert current(app, old_peer).dump() == old_quote, "Current new-round input mutated the old handoff quote"
-    old = app.state.repository.group(OWNER, old_group["group_id"])
+    old = store_group(app.state.repository, OWNER, old_group["group_id"])
     assert old["state"] == "HANDOFF" and old["send_allowed"] == 0 and old["handoff_json"] == old_plan
     message = next(m for m in app.state.repository.raw_page(OWNER, new_peer["thread_id"])["messages"] if m["message_id"] == incoming)
     assert {ctx["member_id"] for ctx in message["contexts"] if ctx["relation"] == "MENTION"} == {new_peer["member_id"]}
@@ -182,7 +183,7 @@ def test_changing_old_round_anchor_recomputes_new_round_dependents_and_coverage(
     group, peer, _, anchor, _ = seed_cross_round_dependency(desk, final=True)
     store = app.state.repository
     before = current(app, peer)
-    before_group = store.group(OWNER, group["group_id"])
+    before_group = store_group(store, OWNER, group["group_id"])
     assert before_group["state"] == "HANDOFF" and before_group["summary"]["final_confirmed_volume_wan"] == "1000"
     if change == "association":
         other = store.create_group(OWNER, bond_code="SYN-B", our_side="BUY", target_volume="1000",
@@ -199,7 +200,7 @@ def test_changing_old_round_anchor_recomputes_new_round_dependents_and_coverage(
     quote = current(app, peer)
     assert quote.price is None, "Current quote still trusts a changed anchor from the previous round"
     assert quote.revision > before.revision and quote.finality == "UNKNOWN"
-    after = store.group(OWNER, group["group_id"])
+    after = store_group(store, OWNER, group["group_id"])
     assert after["summary"]["price_eligible_volume_wan"] == "0"
     assert after["summary"]["final_confirmed_volume_wan"] == "0"
     assert after["state"] == "HANDOFF" and after["send_allowed"] == 0 and after["review_needed"] == 1
@@ -224,5 +225,5 @@ def test_unrelated_quantity_recompute_preserves_valid_cross_round_price_anchor(d
     assert quote.price.value == "3.20" and quote.evidence["price"] == original.evidence["price"]
     assert anchor["message_id"] in quote.evidence["price"]
     assert quote.volume_wan == "500" and quote.validity == "ACTIVE"
-    assert app.state.repository.group(OWNER, group["group_id"])["summary"]["price_eligible_volume_wan"] == "500"
+    assert store_group(app.state.repository, OWNER, group["group_id"])["summary"]["price_eligible_volume_wan"] == "500"
     assert current(app, old_peer).dump() == old_quote

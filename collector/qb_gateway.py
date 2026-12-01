@@ -26,7 +26,9 @@ from relay.site_egress import httpx_request
 CFG = pathlib.Path.home() / ".config" / "qb"
 API = os.environ.get("QB_API_BASE", "https://rest.innodealing.com")
 WS = os.environ.get("QB_WS_URL", "wss://bosh2.innodealing.com/onshore-ws-gateway")
-FE_VER = os.environ.get("QB_FE_VER", "14260")
+# QB web front-end build sent with every signed request; QB_FE_VER follows a vendor upgrade.
+DEFAULT_FE_VER = "14260"
+FE_VER = os.environ.get("QB_FE_VER", DEFAULT_FE_VER)
 
 
 class QuoteAuthenticationError(RuntimeError):

@@ -167,7 +167,7 @@ def test_existing_canonical_iso_price_still_uses_the_same_verified_fixture(label
     _, observations, tools, _ = normalize(context, result)
     quote = accepted(observations)
     assert quote.price.settlement_date == NEXT_SETTLEMENT
-    assert quote.price.computed_yield == '3.09' and quote.price.calculation_ref.startswith('calc-')
+    assert quote.price.computed_yield == '3.0928' and quote.price.calculation_ref.startswith('calc-')
     assert len(tools.calls) == 1
 
 

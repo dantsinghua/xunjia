@@ -14,9 +14,13 @@ import time
 
 # 保留原字典入口；resolver 和 worker 均通过本模块取得可注入的数据来源。
 from .bond_dictionary_sources import (
-    _CAMEL, _FIELDS, DictionaryError, JsonDictionary, MySQLDictionary, identifier, identifiers,
+    _FIELDS, DictionaryError, JsonDictionary, MySQLDictionary, identifiers,
     normalize_rows, normalized_row, private_file, valid_uni,
 )
+
+# A bond the source answered without, this many times, is retried hourly instead.
+MISSING_FAST_ATTEMPTS = 10
+MISSING_RETRY_SECONDS = 3600
 
 
 def fetch_innodealing(ids, cookie, device_id, *, client_factory=None):
@@ -151,7 +155,7 @@ class DictionaryWorker:
         self.resolver, self.store, self.update = resolver, store, update
         self.interval, self.retry_seconds, self.max_pending = interval, retry_seconds, max_pending
         self.pending, self.known = set(), set()
-        self._due, self._attempts = {}, {}
+        self._due, self._attempts, self._misses = {}, {}, {}
         self._event, self._lock = asyncio.Event(), asyncio.Lock()
         self.task, self._closed = None, False
         self.resolved, self.failures = 0, 0
@@ -207,11 +211,13 @@ class DictionaryWorker:
             batch = sorted(uni for uni in self.pending if self._due.get(uni, 0) <= now)[:100]
             if not batch or self._closed:
                 return False
+            answered = True
             try:
                 known, written = await _finish_io(self._process, batch)
             except Exception:
                 self.failures += 1
                 known, written = set(), 0
+                answered = False
             self.known.update(known)
             self.pending.difference_update(known)
             self.resolved += written
@@ -219,10 +225,15 @@ class DictionaryWorker:
                 if uni in known:
                     self._due.pop(uni, None)
                     self._attempts.pop(uni, None)
+                    self._misses.pop(uni, None)
                 else:
                     attempt = min(self._attempts.get(uni, 0) + 1, 5)
                     self._attempts[uni] = attempt
-                    self._due[uni] = time.monotonic() + min(60, self.retry_seconds * 2 ** (attempt - 1))
+                    misses = self._misses.get(uni, 0) + answered
+                    self._misses[uni] = misses
+                    delay = (MISSING_RETRY_SECONDS if misses >= MISSING_FAST_ATTEMPTS
+                             else min(60, self.retry_seconds * 2 ** (attempt - 1)))
+                    self._due[uni] = time.monotonic() + delay
             if self.update:
                 with suppress(Exception):
                     self.update(dictionary_pending=len(self.pending), dictionary_resolved=self.resolved, dictionary_failures=self.failures)

@@ -1,4 +1,4 @@
-"""Independent synthetic 24-hour session and owner/public data contract."""
+"""Independent synthetic 8-hour session and owner/public data contract."""
 import base64
 import hashlib
 import hmac
@@ -17,7 +17,7 @@ def config(clock):
     return AuthConfig(sso_secret=SSO,session_secret=SECRET,clock=lambda:clock[0])
 
 
-@pytest.mark.parametrize('age',[23*3600,24*3600-1])
+@pytest.mark.parametrize('age',[7*3600,8*3600-1])
 def test_default_session_remains_valid_through_full_business_day_and_recreation(age):
     clock=[NOW];auth=AuthService(config(clock));user=AuthUser('alice','Synthetic Alice')
     token=auth.issue_token(user)

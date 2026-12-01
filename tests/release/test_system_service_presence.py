@@ -54,7 +54,10 @@ class SystemctlBoundary:
                 values.update(self.status_overrides)
                 stdout = '\n'.join(key+'='+value for key,value in values.items())+'\n'
             else:
-                raise AssertionError(command)
+                if '--property=User' in command:
+                    stdout = self.status_overrides.get('User', 'xunjia') + '\n'
+                else:
+                    raise AssertionError(command)
         elif action == 'is-active':
             code = 0 if self.running else 3
             if self.load_state != 'loaded\n':

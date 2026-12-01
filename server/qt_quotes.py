@@ -7,7 +7,6 @@ No browser-supplied owner is accepted at the ingestion boundary.
 """
 from __future__ import annotations
 from .db import sqlite_rows
-from .qt_credentials import journal_shape
 import asyncio
 from contextlib import suppress
 from datetime import datetime
@@ -446,30 +445,3 @@ class QtQuoteBook:
             self._task.cancel()
             with suppress(asyncio.CancelledError):await self._task
             self._task=None
-
-
-def configured_book(state_dir):
-    path=os.environ.get('XUNJIA_QT_CONFIG','').strip()
-    if not path:return None
-    p=Path(path)
-    if not p.is_absolute() or p.is_symlink() or p.stat().st_mode & 0o077 or p.stat().st_size>65536:
-        raise ValueError('QT_CONFIG_MUST_BE_PRIVATE_ABSOLUTE_FILE')
-    data=json.loads(p.read_text(encoding='utf8'))
-    if not isinstance(data,dict) or not journal_shape(data):
-        raise ValueError('QT_CONFIG_INVALID')
-    if not data['enabled']:return None
-    journal=Path(data['journal_path'])
-    if not journal.is_absolute():raise ValueError('QT_JOURNAL_ABSOLUTE_PATH_REQUIRED')
-    return QtQuoteBook.from_journal(state_dir, data)
-
-
-class UnavailableQtBook:
-    """An optional misconfigured private feed must not take public market service down."""
-    configured=False
-    state='configuration_error'
-    def rows(self,owner):return []
-    def status(self,owner):
-        return {'configured':False,'mapped':False,'state':self.state,'code':'QT_CONFIGURATION_INVALID',
-                'fix_session_connected':False,'note':'QT配置无效，私有报价未启用；公共行情继续运行'}
-    async def startup(self):pass
-    async def shutdown(self):pass

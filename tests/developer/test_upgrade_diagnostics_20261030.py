@@ -84,7 +84,17 @@ def test_diagnostics_and_logs_require_real_application_login(store,monkeypatch,t
     app=create_app(database_url='sqlite:///'+str(tmp_path/'business.db'),enable_background=False,
         auth_config=AuthConfig(sso_secret='synthetic',session_secret='synthetic-session-secret-at-least-32'))
     token=app.state.auth.issue_token(AuthUser('reader','Reader'))
-    with TestClient(app) as client:
+    from deploy import upgrade_daemon
+    # Authenticate the same locally-issued business session at the service handling this route.
+    monkeypatch.setattr(upgrade_daemon, 'UpgradeControl', lambda prefix: control)
+    folder = control.prefix / 'config'
+    folder.mkdir(exist_ok=True)
+    env = folder / 'xunjia.env'
+    secrets = app.state.auth.config
+    env.write_text(f'XUNJIA_SSO_SECRET={secrets.sso_secret}\nXUNJIA_AUTH_SECRET={secrets.session_secret}\n')
+    env.chmod(0o600)
+    controller = upgrade_daemon.create_app(control.prefix, background=False)
+    with TestClient(controller) as client:
         for path in (f'/api/system/upgrade/{JOB}/diagnostics',f'/api/system/upgrade/{JOB}/log'):
             assert client.get(path).status_code==401
             response=client.get(path,headers={'Authorization':'Bearer '+token})

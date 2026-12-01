@@ -3,6 +3,8 @@
 No proxy discovery, DNS mutation, certificate bypass, or site-specific credentials.
 The optional gateway is an IP literal, never an HTTP proxy URL.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import http.client
 import ipaddress
@@ -11,7 +13,8 @@ import urllib.parse
 import urllib.request
 
 
-_PORTS = {
+# Original HTTPS host -> fixed TCP port on the site gateway that passes it through.
+PASSTHROUGH_PORTS = {
     'its-relay.yingmi.cn': 50443,
     'rest.innodealing.com': 12443,
     'bosh2.innodealing.com': 13443,
@@ -32,8 +35,25 @@ class Destination:
     port: int
 
 
+# An upgrade controller can reload site configuration while other requests are running.
+# Each newly constructed handler captures its own gateway; no process-wide env writes.
+_client_gateway = ContextVar("site_client_gateway", default=None)
+
+
+@contextmanager
+def client_gateway(value):
+    token = _client_gateway.set(gateway_ip(value))
+    try:
+        yield
+    finally:
+        _client_gateway.reset(token)
+
+
 def gateway_ip(value=None):
-    value = os.environ.get('XUNJIA_EGRESS_GATEWAY', '') if value is None else value
+    if value is None:
+        value = _client_gateway.get()
+    if value is None:
+        value = os.environ.get('XUNJIA_EGRESS_GATEWAY', '')
     if value == '':
         return ''
     if not isinstance(value, str) or value != value.strip() or '%' in value:
@@ -53,7 +73,7 @@ def destination(url, gateway=None):
         host = parsed.hostname
     except (TypeError, ValueError):
         raise EgressError('EGRESS_TARGET_URL_INVALID') from None
-    if host not in _PORTS:
+    if host not in PASSTHROUGH_PORTS:
         return None
     try:
         port = parsed.port
@@ -65,7 +85,18 @@ def destination(url, gateway=None):
         raise EgressError('EGRESS_TARGET_TLS_REQUIRED')
     if parsed.username is not None or parsed.password is not None:
         raise EgressError('EGRESS_TARGET_AUTHORITY_INVALID')
-    return Destination(host, gateway, _PORTS[host])
+    return Destination(host, gateway, PASSTHROUGH_PORTS[host])
+
+
+def redirect_tcp(connection, target):
+    """Replace only the socket address of an http.client connection.
+
+    http.client exposes no public dial hook; ``_create_connection`` is the one
+    seam that leaves Host, SNI and certificate checks on the original host.
+    """
+    original = connection._create_connection
+    connection._create_connection = lambda address, *args, **kw: original(target(address), *args, **kw)
+    return connection
 
 
 class SiteHTTPSConnection(http.client.HTTPSConnection):
@@ -74,10 +105,9 @@ class SiteHTTPSConnection(http.client.HTTPSConnection):
         if route is not None:
             if self.host.lower() != route.host or self.port != 443:
                 raise EgressError('EGRESS_CONNECTION_IDENTITY_MISMATCH')
-            original = self._create_connection
             # HTTPSConnection.connect still passes self.host to wrap_socket;
             # only the underlying TCP address is replaced, including for mTLS.
-            self._create_connection = lambda address, *args, **kw: original((route.gateway, route.port), *args, **kw)
+            redirect_tcp(self, lambda address: (route.gateway, route.port))
 
 
 class SiteHTTPSHandler(urllib.request.HTTPSHandler):

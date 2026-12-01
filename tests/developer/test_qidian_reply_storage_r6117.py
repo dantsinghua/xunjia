@@ -269,7 +269,7 @@ class World:
         Store('sqlite:///'+str(path), clock=lambda: NOW, initialize=True)
         if not column:
             drop_reply_column(path)
-        self.store = Store('sqlite:///'+str(path), clock=lambda: NOW)
+        self.store = Store('sqlite:///'+str(path), clock=lambda: NOW, allow_unbound_threads=True)
         self.group = self.store.create_group(OWNER, bond_code='SYN-A', our_side='BUY', target_volume='1000',
                                              trade_day=DAY, policy=LimitPolicy('ABSOLUTE', '3.12'))
         self.member, self.thread = self.store.add_member(OWNER, self.group, account_uid='synthetic-account',
@@ -614,6 +614,12 @@ def test_correction_anchor_context_carries_parsed_reply(tmp_path, monkeypatch):
 # ---------------------------------------------------------------- health
 
 
+def ops_headers(app):
+    # Schema details in health responses are returned to signed-in callers only.
+    from server.auth import AuthUser
+    return {'Authorization': 'Bearer ' + app.state.auth.issue_token(AuthUser('ops', 'ops'))}
+
+
 def health_app(tmp_path):
     return create_app(database_url='sqlite:///'+str(tmp_path/'schema.db'), enable_background=False,
                       auth_config=AuthConfig(sso_secret='synthetic-portal',
@@ -632,7 +638,7 @@ def test_missing_reply_column_is_warning_only_and_ready_stays_200(tmp_path):
     with app.state.repository.db.transaction() as tx:
         tx.execute('ALTER TABLE xj2_message DROP COLUMN reply_json')
     with TestClient(app) as client:
-        response = client.get('/api/health/ready')
+        response = client.get('/api/health/ready', headers=ops_headers(app))
     assert response.status_code == 200, response.text
     data = response.json()['data']
     assert data['ready'] and data['schema']['code'] == 'SCHEMA_OK'
@@ -669,7 +675,7 @@ def test_other_missing_column_still_fails_even_when_reply_column_is_missing(tmp_
         tx.execute('ALTER TABLE xj2_message DROP COLUMN reply_json')
         tx.execute('ALTER TABLE xj2_message RENAME COLUMN received_at TO obsolete_received')
     with TestClient(app) as client:
-        response = client.get('/api/health/ready')
+        response = client.get('/api/health/ready', headers=ops_headers(app))
     assert response.status_code == 503
     schema = response.json()['data']['schema']
     assert schema['code'] == 'SCHEMA_INCOMPLETE'

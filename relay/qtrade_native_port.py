@@ -27,7 +27,7 @@ import math
 import threading
 from typing import Any, Callable
 
-from relay.protocol import Binding, ProtocolError, validate_command
+from relay.protocol import WECHAT_PEER_PREFIX, Binding, ProtocolError, validate_command, wechat_peer
 
 _PRE_EXECUTION = frozenset({
     "TARGET_NOT_FOUND", "LOGIN_REQUIRED", "INVALID_ARGS", "UNSUPPORTED", "GATE_BLOCKED",
@@ -111,9 +111,9 @@ class QTradeNativePort:
     def _native_peer(self, peer):
         if self.channel != "wechat":
             return peer
-        if not isinstance(peer, str) or not peer.startswith("wxpeer-"):
+        if not isinstance(peer, str) or not peer.startswith(WECHAT_PEER_PREFIX):
             raise ProtocolError("Wechat peer is missing native session encoding")
-        encoded = peer[7:]
+        encoded = peer[len(WECHAT_PEER_PREFIX):]
         try:
             value = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf8")
         except (ValueError, UnicodeError):
@@ -123,7 +123,7 @@ class QTradeNativePort:
         return value
 
     def _relay_peer(self, peer):
-        return ("wxpeer-" + base64.urlsafe_b64encode(peer.encode("utf8")).decode("ascii").rstrip("=")) if self.channel == "wechat" else peer
+        return wechat_peer(peer) if self.channel == "wechat" else peer
 
     def ready(self) -> dict[str, bool]:
         account = self._account()
@@ -187,20 +187,21 @@ class QTradeNativePort:
         except ProtocolError:
             return {"status": "failed", "evidence": "qtrade-invalid-native-session"}
         qcommand = self.command_factory(str(account["id"]), native_command)
-        if command.get('business_version') == '2.2' or 'account_epoch' in command or callable(self.execution_permission):
-            if not callable(self.execution_permission) or getattr(self.bus,'supports_xunjia_v22_guard',False) is not True:
-                return {'status':'failed','evidence':'qtrade-v22-native-guard-not-installed'}
-            fixed = copy.deepcopy(command)
-            expected_args = {'session':self._native_peer(fixed['peer_id']),'text':fixed['text']}
-            def permitted():
-                current = self._account()
-                return bool(self.legacy_inbox_disabled()
-                    and current and current['id']==account['id'] and current.get('state') in ('running','degraded')
-                    and getattr(qcommand,'account_id',None)==str(account['id'])
-                    and getattr(qcommand,'op',None)=='send_text' and getattr(qcommand,'args',None)==expected_args
-                    and getattr(qcommand,'idempotency_key',None)==fixed['command_id']
-                    and self.execution_permission(copy.deepcopy(fixed)) is True)
-            qcommand._xunjia_native_guard = permitted
+        ledgered = command.get('business_version') == '2.2' or 'account_epoch' in command or callable(self.execution_permission)
+        if ledgered and (not callable(self.execution_permission) or getattr(self.bus,'supports_xunjia_v22_guard',False) is not True):
+            return {'status':'failed','evidence':'qtrade-v22-native-guard-not-installed'}
+        fixed = copy.deepcopy(command)
+        expected_args = {'session':self._native_peer(fixed['peer_id']),'text':fixed['text']}
+        def permitted():
+            current = self._account()
+            return bool(self.legacy_inbox_disabled()
+                and current and current['id']==account['id'] and current.get('state') in ('running','degraded')
+                and getattr(qcommand,'account_id',None)==str(account['id'])
+                and getattr(qcommand,'op',None)=='send_text' and getattr(qcommand,'args',None)==expected_args
+                and getattr(qcommand,'idempotency_key',None)==fixed['command_id']
+                and (not ledgered or self.execution_permission(copy.deepcopy(fixed)) is True))
+        # Every command this port submits carries its guard; the Bus refuses a xunjia command without one.
+        qcommand._xunjia_native_guard = permitted
         # This call must not share the event loop thread. No resend on timeout:
         # the QTrade Bus may still finish the already claimed native action.
         task = object()

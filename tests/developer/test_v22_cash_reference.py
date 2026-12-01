@@ -30,7 +30,7 @@ def normalize(text, *, verified=True):
 
 def test_confirmed_cash_settlement_uses_actual_public_calculator_and_terms():
     price,output=normalize('SYN-A 净价97出500万，确认2026-10-17结算')
-    assert price['computed_yield']=='3.09'
+    assert price['computed_yield']=='3.0928'
     assert price['calculation_ref'].startswith('calc-')
     assert output['_verified_calculations'][0]['response']['data']['hypothetical'] is False
 

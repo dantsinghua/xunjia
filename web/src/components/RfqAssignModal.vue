@@ -9,11 +9,13 @@ import { api, type RfqPolicy, type RfqPreview, type RfqSubmission, type Counterp
 import type { BondRow, Strategy } from '../lib/types'
 import { useBodyScrollLock } from '../lib/useModal'
 import {
-  imContacts, imCurrent, imBoundAccount, imIdentityText, imOrg, imOrgStatus, orgEmptyLabel, orgReadNotice, orgTree, refreshImContacts,
-  type OrgTreeNode, type VisibleOrgNode,
+  imCurrent, imBoundAccount, imIdentityText, imOrg, imOrgStatus, orgEmptyLabel, orgReadNotice, refreshImContacts,
 } from '../lib/imLink'
+import { useRecipientDirectory } from '../lib/useRecipientDirectory'
 import { quoteBroker, quoteFields, quoteFieldText, renderQuote, yieldAfterBp, RFQ_MERGED_LIMIT, type RfqFields } from '../lib/rfqAssign'
 import { isSubmitRejected } from '../lib/http'
+import { accountScopeKey } from '../lib/scope'
+import { commandReasonText, reviewErrorText, yieldTickValid } from '../lib/manualReview'
 
 const props = defineProps<{ open: boolean; bonds: BondRow[]; pickedCount?: number; floors?: Record<string, string>; savedFloors?: Record<string, {kind:'bp'|'yield';value:number}>; strategy?: Strategy }>()
 type SubmissionEvent = 'sent' | 'pending' | 'failed'
@@ -57,7 +59,7 @@ let previewAttempt: { fingerprint: string; id: string } | null = null
 let confirmRequestId = ''
 interface DirectAttempt { account: string; id: string; items: (RfqPolicy & {peer_ids:string[]})[] }
 let directAttempt: DirectAttempt | null = null
-function accountKey() { const b = imBoundAccount.value; return JSON.stringify([b?.workbench_id || '', b?.account_uid || '', b?.version ?? 0, b?.context_id || '']) }
+function accountKey() { return accountScopeKey() }
 function invalidatePreview() {
   generation++
   previewBusy.value = false
@@ -70,7 +72,7 @@ function resetSession() {
 }
 function releaseRejectedSubmission(error: unknown): boolean {
   if (!isSubmitRejected(error)) return false
-  const hint = error instanceof Error ? error.message : typeof error.hint === 'string' ? error.hint : '本次提交已拒绝，未创建发送指令'
+  const hint = reviewErrorText(error, '本次提交已拒绝，未创建发送指令')
   invalidatePreview()
   previewNotice.value = ''
   formError.value = hint
@@ -135,8 +137,8 @@ function valuationReady(d: Draft): boolean {
   // Public display values are arithmetic references, never trusted authorization evidence.
   return numeric(d.fields.cnbd)
 }
-function referenceYield(d: Draft, bp: number): string {
-  return yieldAfterBp(d.fields.cnbd.trim(), String((d.our_side === 'BUY' ? 1 : -1) * bp))
+function referenceYield(d: Draft, bp: number, boundary = false): string {
+  return yieldAfterBp(d.fields.cnbd.trim(), String((d.our_side === 'BUY' ? 1 : -1) * bp), boundary && d.our_side ? d.our_side : undefined)
 }
 function fillSavedBpBoundary(d: Draft) {
   if (editingLocked.value || !d.our_side || d.pricing_basis !== 'bp') return
@@ -148,7 +150,7 @@ function fillSavedBpBoundary(d: Draft) {
   }
   if (!valuationReady(d)) return
   try {
-    d.limit_yield_pct = referenceYield(d, floor.value)
+    d.limit_yield_pct = referenceYield(d, floor.value, true)
     previewNotice.value = '已按明确方向返显保存BP的边界参考；未改变授权口径，服务端将按当前中债估值重算。'
   } catch { previewNotice.value = '保存BP无法按页面参考估值换算，请填写本批边界并交由服务端按当前中债估值重算。' }
 }
@@ -159,6 +161,7 @@ function draftIssues(d: Draft): DraftIssue[] {
   for (const [field, name] of [['volume_wan','询价量'],['opening_yield_pct','起始收益率'],['limit_yield_pct','收益率边界'],['step_bp','步幅']] as const) {
     if (!numeric(d[field])) issues.push({field,reason:`${name}须填写有限数字`})
     else if ((field === 'volume_wan' || field === 'step_bp') && Number(d[field]) <= 0) issues.push({field,reason:`${name}必须大于0`})
+    else if (field === 'opening_yield_pct' && !yieldTickValid(d[field])) issues.push({field,reason:`${name}须为0.01精度（最多两位小数）`})
   }
   if (d.pricing_basis === 'bp') {
     const floor = props.savedFloors?.[d.code]
@@ -216,7 +219,7 @@ function prefillFromSaved(d: Draft) {
     // The explicit click fills blanks only, and never changes the chosen pricing basis.
     if (!d.limit_yield_pct.trim() && floor && Number.isFinite(floor.value)) {
       if (floor.kind === 'yield') d.limit_yield_pct = String(floor.value)
-      else if (hasValuation) d.limit_yield_pct = referenceYield(d, floor.value)
+      else if (hasValuation) d.limit_yield_pct = referenceYield(d, floor.value, true)
     }
     if (!d.opening_yield_pct.trim() && strategy && hasValuation && Number.isFinite(strategy.startDev)) {
       d.opening_yield_pct = referenceYield(d, strategy.startDev)
@@ -233,61 +236,7 @@ async function copySource(d: Draft) {
   try { await navigator.clipboard.writeText(d.text); message.success('行情原文已复制，请在人工发送前核对') }
   catch { message.error('复制失败，请手工复制行情原文') }
 }
-const needle = computed(() => query.value.trim())
-const friends = computed(() => {
-  const n = needle.value
-  return imContacts.value.filter(p => p.uin && (!n || p.name.includes(n) || p.uin.includes(n)))
-})
-const bookEmpty = computed(() => imContacts.value.length === 0 && imOrg.value.departments.length === 0 && imOrg.value.members.length === 0)
-
-type FlatRow =
-  | (Pick<VisibleOrgNode, 'id' | 'name' | 'opened' | 'childCount' | 'memberCount'> & { kind: 'dept'; depth: number })
-  | { kind: 'person'; id: string; depth: number; name: string; uin: string }
-
-function walk(nodes: (OrgTreeNode | VisibleOrgNode)[], depth: number): FlatRow[] {
-  const rows: FlatRow[] = []
-  // 只遍历展开的部门，直接构建显示行；同人在不同部门各占一行。
-  function append(branch: typeof nodes, level: number) {
-    for (const node of branch) {
-      const { id, name, children, members } = node
-      const { opened, childCount, memberCount } = 'opened' in node ? node :
-        { opened: openIds.value.has(id), childCount: children.length, memberCount: members.length }
-      rows.push({ kind: 'dept', id, depth: level, name, opened, childCount, memberCount })
-      if (!opened) continue
-      for (const member of members) {
-        rows.push({ kind: 'person', id: id + ':' + member.uin + ':' + member.order,
-          depth: level + 1, name: member.name, uin: member.uin })
-      }
-      append(children, level + 1)
-    }
-  }
-  append(nodes, depth)
-  return rows
-}
-
-const orgRows = computed(() => walk(orgTree.value, 0))
-const orgHits = computed(() => {
-  const n = needle.value
-  if (!n) return []
-  const depts = new Map(imOrg.value.departments.map(d => [d.id, d.name]))
-  const seen = new Set<string>()
-  const found: { uin: string; name: string; dept: string }[] = []
-  for (const member of imOrg.value.members) {
-    if (!member.uin || seen.has(member.uin)) continue
-    const account = member.account || ''
-    if (!member.name.includes(n) && !member.uin.includes(n) && !account.includes(n)) continue
-    seen.add(member.uin)
-    found.push({ uin: member.uin, name: member.name || member.uin, dept: depts.get(member.department_id) || '' })
-  }
-  return found
-})
-
-function personName(uin: string): string {
-  const friend = imContacts.value.find(p => p.uin === uin)
-  if (friend?.name) return friend.name
-  const member = imOrg.value.members.find(m => m.uin === uin)
-  return member?.name || uin
-}
+const { needle, friends, bookEmpty, orgRows, orgHits, personName } = useRecipientDirectory(query, openIds)
 
 function checked(uin: string): boolean {
   return !!activeDraft.value?.uins.includes(uin)
@@ -417,7 +366,7 @@ async function requestPreview() {
     preview.value = data
     confirmRequestId = newRequestId()
   } catch (e) {
-    if (request === generation) formError.value = e instanceof Error ? e.message : '预览请求失败'
+    if (request === generation) formError.value = reviewErrorText(e, '预览请求失败')
   } finally { if (request === generation) previewBusy.value = false }
 }
 const stopStates = ['failed', 'cancelled', 'expired']
@@ -666,7 +615,7 @@ function commandStatus(status: string): string {
         </section>
         <section v-if="submission" class="server-preview" data-testid="rfq-submission" role="status">
           <h3>本批服务端状态</h3>
-          <p v-for="command in submission.commands" :key="command.command_id">{{ personName(command.peer_id) }}：{{ commandStatus(command.status) }}</p>
+          <p v-for="command in submission.commands" :key="command.command_id">{{ personName(command.peer_id) }}：{{ commandStatus(command.status) }}<template v-if="command.reason"> · {{ commandReasonText(command.reason) }}</template></p>
           <p>排队、提交和结果未知均不代表已发送；可刷新本批确认结果，不会新建发送请求。</p>
         </section>
 

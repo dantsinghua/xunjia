@@ -34,9 +34,10 @@ class QBMarket:
     """
     def __init__(self,cache_path,*,connection_options=None):
         from server import market_cache as db
-        from server.qb_source import QBSource
+        from server.qb_source import QBSource,REPLAY,ReplayQBSource
         db.init_db(None,path=cache_path)
-        self.db=db;self.source=QBSource(connection_options);self.groups={}
+        self.db=db;self.groups={}
+        self.source=ReplayQBSource(connection_options,speed=REPLAY) if REPLAY else QBSource(connection_options)
 
     MAX_BROKER_BOOK = 100000
 
@@ -54,7 +55,7 @@ class QBMarket:
         return [public_row(r['latest'],r['static']) for r in rows],total
 
     def public_snapshot(self):
-        return self.db.transaction()
+        return self.db.snapshot()
 
     def query(self,f,statuses,*,before=0,before_uni=0,limit=50,codes=None,excluded=(),private_codes=()):
         if f['channel'] in ('qt','mm'):return [],0
@@ -64,7 +65,7 @@ class QBMarket:
         if private_codes:
             from .qt_market import page
         # 内部意向和公开行共同取页时，两个来源的计数必须来自同一缓存快照。
-        with self.db.transaction() if private_codes else nullcontext():
+        with self.db.snapshot() if private_codes else nullcontext():
             sources = {'private_codes': private_codes} if private_codes else {}
             rows, total = self.db.query_public(f, statuses, **page_args, **sources)
             public = [public_row(r['latest'], r['static']) for r in rows]
@@ -75,24 +76,23 @@ class QBMarket:
 
     def _query_broker(self,f,statuses,*,before,before_uni,limit,codes,excluded,private_codes=()):
         # Per-broker quotes live in QBSource's current-day book, not quote_latest.
-        # Hold its RLock while making a public snapshot; fail explicitly beyond
-        # capacity instead of returning an incomplete selection or stale bests.
+        # page_one_broker returns detached rows under its own lock. Private SQL and
+        # combined-page formatting can run without blocking the live book writer.
         from .market import matches
         private_codes=set(private_codes)
         try:broker_id=int(f['broker'])
         except ValueError:raise ValueError('经纪商编号无效') from None
-        with self.source._lock:
-            records,total,*_=self.source.page_one_broker(broker_id,0,0,self.MAX_BROKER_BOOK+1,['bond-all'])
-            if total>self.MAX_BROKER_BOOK:
-                raise ValueError('单经纪商行情超过查询容量，请缩小范围或扩容后重试')
-            clearings = self.db.requested_clearings(f) if records else None
-            sources=[public_row({**self.db.project_settlement(r['best'], clearings),
-                                 'flow_id':r['best']['issue_time']},r['static']) for r in records]
-            # Use complete broker membership, not only this page or its matches.
-            private,extra=(self.query_private(f,statuses,windcodes=private_codes,before=before,
-                before_uni=before_uni,limit=limit,codes=codes,
-                excluded=set(excluded)|{r['code'] for r in sources if r['code'] in private_codes})
-                if private_codes else ([],0))
+        records,total,*_=self.source.page_one_broker(broker_id,0,0,self.MAX_BROKER_BOOK+1,['bond-all'])
+        if total>self.MAX_BROKER_BOOK:
+            raise ValueError('单经纪商行情超过查询容量，请缩小范围或扩容后重试')
+        clearings = self.db.requested_clearings(f) if records else None
+        sources=[public_row({**self.db.project_settlement(r['best'], clearings),
+                             'flow_id':r['best']['issue_time']},r['static']) for r in records]
+        # Use complete broker membership, not only this page or its matches.
+        private,extra=(self.query_private(f,statuses,windcodes=private_codes,before=before,
+            before_uni=before_uni,limit=limit,codes=codes,
+            excluded=set(excluded)|{r['code'] for r in sources if r['code'] in private_codes})
+            if private_codes else ([],0))
         wanted=set(codes) if codes is not None else None
         omitted=set(excluded)
         rows=[r for r in sources if (wanted is None or r['code'] in wanted) and r['code'] not in omitted
@@ -164,10 +164,11 @@ class QBMarket:
         incoming=self.source.poll()
         # Includes valuation-only updates even when the best price did not move.
         self.valuation_changed=getattr(self.source,'last_id',0)!=before
+        statics={row['bond_uni_code']:row for row in self.db.static_by_codes([str(q['bond_uni_code']) for _,q in incoming])} if incoming else {}
         for fid,q in incoming:
-            u=str(q['bond_uni_code']);rows=self.db.static_by_codes([u])
-            if not rows:continue
-            static=rows[0];new=self.db.groups_of(static,q.get('clearing'))
+            u=str(q['bond_uni_code']);static=statics.get(u)
+            if static is None:continue
+            new=self.db.groups_of(static,q.get('clearing'))
             for variant in self.db.settlement_quotes(q.get('settlement_quotes')).values():
                 new |= self.db.groups_of(static,variant.get('clearing'))
             old=self.groups.get(u,new)

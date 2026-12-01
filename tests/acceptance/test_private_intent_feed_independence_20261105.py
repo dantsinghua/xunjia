@@ -30,6 +30,8 @@ EXPECTED={'a':('1.2345','111','3.4567','222'),'b':('4.1234','333','5.6789','444'
 @pytest.fixture
 def intent_desk(tmp_path,monkeypatch):
     monkeypatch.setattr(market_cache,'_conn',None)
+    # Shared quote connection changes are maintainer-only.
+    monkeypatch.setenv('XUNJIA_DIFY_MAINTAINERS','a')
     url='sqlite:///'+str(tmp_path/'owner-intents.sqlite')
     repo=ApplicationStore(url,initialize=True,clock=lambda:NOW)
     provider=QBMarket(str(tmp_path/'public-quotes.sqlite'))

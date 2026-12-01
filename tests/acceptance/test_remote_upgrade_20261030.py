@@ -565,10 +565,10 @@ def test_invalid_new_channel_leaves_no_partially_enabled_configuration(installat
     assert not target.exists(), 'Rejected channel must not leave persistent invalid configuration'
 
 
-@pytest.mark.parametrize('state', ['active', 'activating', 'deactivating'])
-def test_reconcile_refuses_worker_that_is_not_proven_stopped(installation, monkeypatch, state):
+@pytest.mark.parametrize('busy', ['xunjia-upgrade-', 'xunjia-upgrade-apply-'])
+def test_reconcile_refuses_worker_that_is_not_proven_stopped(installation, monkeypatch, busy):
     identity = job(installation, 'unknown', target=TARGET)
-    monkeypatch.setattr(admin.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0, stdout='ActiveState=' + state))
+    monkeypatch.setattr(admin, '_unit_quiescent', lambda prefix, unit: unit != busy + identity + '.service')
     with pytest.raises(ValueError, match='WORKER_NOT_PROVEN_STOPPED'):
         admin.reconcile(installation.prefix, identity, 'failed')
     assert installation.store.latest()['state'] == 'unknown'
@@ -598,7 +598,7 @@ def reconciliation_manager(installation, monkeypatch, events, *, unfinished=Fals
             assert liveness
             events.append('health')
     monkeypatch.setattr(manager, 'Manager', Manager)
-    monkeypatch.setattr(admin.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0, stdout='ActiveState=inactive'))
+    monkeypatch.setattr(admin, '_unit_quiescent', lambda prefix, unit: True)
 
 
 def test_reconcile_success_requires_running_target_and_health(installation, monkeypatch):
@@ -631,6 +631,8 @@ def test_reconcile_cannot_label_installed_target_as_failed(installation, monkeyp
 
 @pytest.fixture
 def api_client(installation, monkeypatch, tmp_path):
+    from deploy import upgrade_daemon
+    from server.auth import AuthService
     from fastapi.testclient import TestClient
     from server.app import create_app
     from server.auth import AuthConfig, AuthUser
@@ -639,7 +641,23 @@ def api_client(installation, monkeypatch, tmp_path):
                      auth_config=AuthConfig(sso_secret='synthetic-portal', session_secret='synthetic-session-secret-long-enough',
                                             clock=lambda: NOW))
     token = app.state.auth.issue_token(AuthUser('operator', 'Synthetic Operator'))
-    with TestClient(app) as client:
+    with TestClient(app) as business:
+        assert business.get('/api/system/upgrade', headers={'Authorization': 'Bearer ' + token}).status_code == 404
+    # The proxy forwards this URL to the independent control process.
+    secrets = app.state.auth.config
+    state_dir = installation.prefix / 'state'
+    env = installation.prefix / 'config/xunjia.env'
+    settings = env.read_text().splitlines() if env.is_file() else []
+    settings = [line for line in settings if not line.startswith(('XUNJIA_SSO_SECRET=', 'XUNJIA_AUTH_SECRET=', 'XUNJIA_STATE_DIR='))]
+    settings.extend(['XUNJIA_SSO_SECRET=' + secrets.sso_secret, 'XUNJIA_AUTH_SECRET=' + secrets.session_secret,
+                     'XUNJIA_STATE_DIR=' + str(state_dir)])
+    env.write_text('\n'.join(settings) + '\n')
+    env.chmod(0o600)
+    issuer = AuthService(AuthConfig(sso_secret=secrets.sso_secret, session_secret=secrets.session_secret,
+                                    state_dir=str(state_dir)))
+    token = issuer.issue_token(AuthUser('operator', 'Synthetic Operator'))
+    controller_app = upgrade_daemon.create_app(installation.prefix, background=False)
+    with TestClient(controller_app) as client:
         yield client, {'Authorization': 'Bearer ' + token}
 
 
@@ -658,7 +676,7 @@ def test_authenticated_api_reads_state_and_submits_without_arbitrary_command(api
     monkeypatch.setattr(control_module.subprocess, 'run', lambda command, **kwargs: (launched.append(command) or SimpleNamespace(returncode=0)))
     response = client.get('/api/system/upgrade', headers=headers)
     assert response.status_code == 200 and response.json()['data']['current_build'] == BASE
-    assert client.post('/api/system/upgrade', headers=headers, json={'command': 'arbitrary'}).status_code == 400
+    assert client.post('/api/system/upgrade', headers=headers, json={'command': 'arbitrary'}).status_code == 409
     assert not launched
     response = client.post('/api/system/upgrade', headers=headers, json={})
     assert response.status_code == 200 and response.json()['data']['job']['state'] == 'queued'

@@ -51,6 +51,49 @@ def _inline(path, available, imports, *, fragment=False):
     return output.lstrip('\n') if fragment else output
 
 
+def _top_level_names(node):
+    if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.Assign):
+        return [target.id for target in node.targets if isinstance(target, ast.Name)]
+    if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+        return [node.target.id]
+    return []
+
+
+def _closure_source(module, root, provided):
+    """模块内 root 传递依赖的顶层函数与常量，按源码顺序；provided 中的名字由节点另行给出。"""
+    source = inspect.getsource(module)
+    lines = source.splitlines(keepends=True)
+    statements = ast.parse(source).body
+    defined = {}
+    for node in statements:
+        for name in _top_level_names(node):
+            defined.setdefault(name, []).append(node)
+    needed, pending = set(), [root]
+    while pending:
+        name = pending.pop()
+        if name in needed or name in provided or name not in defined:
+            continue
+        needed.add(name)
+        pending.extend(n.id for node in defined[name] for n in ast.walk(node) if isinstance(n, ast.Name))
+    chosen = [node for node in statements if needed & set(_top_level_names(node))]
+    return '\n\n'.join(''.join(lines[min([node.lineno, *(d.lineno for d in getattr(node, 'decorator_list', ()))]) - 1:node.end_lineno])
+                       for node in chosen)
+
+
+def _require_unique_definitions(code, label):
+    """拼接后的节点共享一个命名空间，后定义的同名函数或常量会静默覆盖前者。"""
+    seen = set()
+    for node in ast.parse(code).body:
+        names = [] if isinstance(node, ast.AugAssign) else _top_level_names(node)
+        duplicate = seen.intersection(names)
+        if duplicate:
+            raise ValueError(f'{label}: duplicate top-level definition {sorted(duplicate)}')
+        seen.update(names)
+    return code
+
+
 def build(stage, *, version, provider, model):
     if stage not in ('analysis', 'reply') or version not in ('0.15.3', '1.17.1'):
         raise ValueError('Unsupported stage/version')
@@ -66,11 +109,21 @@ def build(stage, *, version, provider, model):
     source += '\n\ndef main(text: str, context_json: str) -> dict:\n'
     source += f"    result = decode_model_output(parse_object(text), parse_object(context_json), {stage!r})\n"
     source += "    return {'result': json.dumps(result, ensure_ascii=False, separators=(',', ':'))}\n"
-    projection_functions = (node_code.analysis_reference_maps, node_code.analysis_reference_metadata,
-                            node_code.compact_context)
-    projection = shared + '\nimport json\n' + '\n'.join(inspect.getsource(fn) for fn in projection_functions)
+    from dify.negotiation_v22 import context_projection, analysis_references
+    projection = shared + '\nimport json\n'
+    projection += _closure_source(analysis_references, 'analysis_reference_metadata', set()) + '\n\n'
+    # analysis_reference_maps is pulled in by the closure of analysis_reference_metadata when needed;
+    # keep an explicit include so both names remain available to compact_context callers.
+    if 'def analysis_reference_maps' not in projection:
+        projection += inspect.getsource(analysis_references.analysis_reference_maps) + '\n\n'
+    projection += _closure_source(context_projection, 'compact_context',
+                                  {'reply_requirements', 'public_information', 'collect_candidates',
+                                   'literal_member_hints', 'window_reference_gaps',
+                                   'validate_analysis_association_feedback',
+                                   'validate_output_contract_feedback',
+                                   'analysis_reference_metadata'})
     projection += '\n_SYSTEMS = '+repr({stage: prompts._SYSTEMS[stage]})+'\n'
-    projection += '\n'+inspect.getsource(prompts.select_system_prompt)
+    projection += '\n'+_closure_source(prompts, 'select_system_prompt', {'_SYSTEMS'})+'\n'
     projection += '\n\ndef main(context_json: str) -> dict:\n'
     projection += "    context = json.loads(context_json)\n"
     projection += f"    system = select_system_prompt(context, {stage!r})\n"
@@ -86,14 +139,14 @@ def build(stage, *, version, provider, model):
                       '只讨论和确认报价，不问或承诺成交、锁量、执行。')
     specs = [
         ('start', {'type':'start','variables':[{'variable':'context_json','label':'context_json','type':'paragraph','required':True,'default':'','max_length':1000000}]}),
-        ('context', {'type':'code','code_language':'python3','code':projection,
+        ('context', {'type':'code','code_language':'python3','code':_require_unique_definitions(projection,'context'),
                      'variables':[{'variable':'context_json','value_selector':['start','context_json']}],
                      'outputs':{'context':{'type':'string','children':None},'system_prompt':{'type':'string','children':None}}}),
         ('model', {'type':'llm','model':{'provider':provider,'name':model,'mode':'chat','completion_params':{'temperature':0}},
                    'context':{'enabled':False,'variable_selector':[]},'vision':{'enabled':False},'variables':[],
                    'prompt_template':[{'role':'system','text':'{{#context.system_prompt#}}'},
                                       {'role':'user','text':user_prompt}]}),
-        ('contract', {'type':'code','code_language':'python3','code':source,
+        ('contract', {'type':'code','code_language':'python3','code':_require_unique_definitions(source,'contract'),
                       'variables':[{'variable':'text','value_selector':['model','text']},{'variable':'context_json','value_selector':['start','context_json']}],
                       'outputs':{'result':{'type':'string','children':None}}}),
         ('answer', {'type':'answer','answer':'{{#contract.result#}}','variables':[],'outputs':{}}),
@@ -114,3 +167,26 @@ def build(stage, *, version, provider, model):
     if version=='1.17.1':
         document['dependencies']=[]  # Existing configured provider; no Agent/plugin installation required.
     return document
+
+
+PLACEHOLDER = {'provider': 'CONFIGURE_MODEL_PROVIDER', 'model': 'CONFIGURE_MODEL_NAME'}
+EXPORT_FOLDERS = (('0.15.3', 'chatflow_0153'), ('1.17.1', 'chatflow_1171'))
+
+
+def exports():
+    """Every checked-in A/B DSL rendered from this one contract: {relative path: YAML text}."""
+    import yaml
+    from dify.site_workflows.build import build as site_build
+    result = {}
+    for stage in ('analysis', 'reply'):
+        for version, folder in EXPORT_FOLDERS:
+            result[f'dify/{folder}/v22-{stage}.yml'] = build(stage, version=version, **PLACEHOLDER)
+        result[f'dify/site_workflows/{stage}.yml'] = site_build(stage)
+    return {path: yaml.safe_dump(doc, allow_unicode=True, sort_keys=False) for path, doc in result.items()}
+
+
+if __name__ == '__main__':
+    root = Path(__file__).resolve().parents[2]
+    for relative, text in exports().items():
+        (root / relative).write_text(text, encoding='utf8')
+        print('WROTE', relative)

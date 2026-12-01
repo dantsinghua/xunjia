@@ -12,6 +12,7 @@ from server.negotiation.prices import LimitPolicy
 from server.negotiation.settings import Aggregation
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from tests.negotiation_support import command_basis
 
 
 class Clock:
@@ -138,7 +139,7 @@ def test_delayed_reconfirmation(tmp_path, explicit, timing, question_timestamp):
     mid,tid=store.add_member('owner',gid,account_uid='account',peer_uid='peer')
     store.set_sending('owner',True)
     store.rollover('owner',gid,trade_day=today)
-    cmd=service.commands_core.propose('owner',mid,basis=service.commands_core.basis('owner',mid),request_id='reconfirm',proposal=dict(kind='RECONFIRM',text='Please confirm today'),validator=lambda body:body,expires_at=clock()+120)
+    cmd=service.commands_core.propose('owner',mid,basis=command_basis(service.commands_core, 'owner',mid),request_id='reconfirm',proposal=dict(kind='RECONFIRM',text='Please confirm today'),validator=lambda body:body,expires_at=clock()+120)
     cid=cmd['command_id'];assert service.commands_core.claim('owner',cid)
     sent_at=clock();receipt(service,cid,'SENT','real-synthetic-native-receipt','reconfirm-native',
         **({'occurred_at':clock()} if question_timestamp else {}))

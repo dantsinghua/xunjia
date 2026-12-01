@@ -36,12 +36,15 @@ def clear_workspace(tx, owner, *, clock=None):
     # Existing archived and control fields are the execution boundary. Audit
     # records identify projections retired by a workspace switch, separately
     # from ordinary user archives which remain visible in their workspace.
-    for row in tx.execute("SELECT group_id FROM xj2_group g WHERE owner_id=? AND NOT EXISTS (SELECT 1 FROM xj2_audit a WHERE a.owner_id=g.owner_id AND a.entity_id=g.group_id AND a.kind='workspace_group_retired')",(owner,)).fetchall():
-        tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES(?,?,?,?,?,?)',
-            (new_id(),owner,'workspace_group_retired',row['group_id'],now,encoded({'reason':'WORKSPACE_RETIRED'})))
-    for row in tx.execute('SELECT thread_id,ingest_revision FROM xj2_thread WHERE owner_id=?',(owner,)).fetchall():
-        tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES(?,?,?,?,?,?)',
-            (new_id(),owner,'workspace_thread_retired',row['thread_id'],now,encoded({'through_revision':row['ingest_revision']})))
+    audits=[(new_id(),owner,'workspace_group_retired',row['group_id'],now,encoded({'reason':'WORKSPACE_RETIRED'}))
+        for row in tx.execute("SELECT group_id FROM xj2_group g WHERE owner_id=? AND NOT EXISTS (SELECT 1 FROM xj2_audit a WHERE a.owner_id=g.owner_id AND a.entity_id=g.group_id AND a.kind='workspace_group_retired')",(owner,)).fetchall()]
+    audits+=[(new_id(),owner,'workspace_thread_retired',row['thread_id'],now,encoded({'through_revision':row['ingest_revision']}))
+        for row in tx.execute('SELECT thread_id,ingest_revision FROM xj2_thread WHERE owner_id=?',(owner,)).fetchall()]
+    # Multi-row inserts; 150 rows x 6 values stays under SQLite's 999-parameter limit.
+    for start in range(0,len(audits),150):
+        chunk=audits[start:start+150]
+        tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES '+','.join(['(?,?,?,?,?,?)']*len(chunk)),
+            [value for row in chunk for value in row])
     binding=tx.execute('SELECT version FROM xj2_binding WHERE owner_id=?',(owner,)).fetchone()
     tx.execute('INSERT INTO xj2_audit(audit_id,owner_id,kind,entity_id,created_at,data_json) VALUES(?,?,?,?,?,?)',
         (new_id(),owner,'workspace_retired',owner,now,encoded({'retained_counts':counts,'binding_version':binding['version'] if binding else 0})))

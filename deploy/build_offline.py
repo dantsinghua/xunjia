@@ -112,12 +112,14 @@ def input_files(root):
     for source in sorted((root/'web/dist').rglob('*')):
         if source.is_file():files['frontend/dist/'+source.relative_to(root/'web/dist').as_posix()]=source
     # The deployable regression suite intentionally does NOT need web/src, Node or esbuild.
-    for name in ('conftest.py','institution_test_support.py','tls_material.py'):
+    for name in ('conftest.py','institution_test_support.py','negotiation_support.py','tls_material.py'):
         files['tests/'+name]=root/'tests'/name
     for folder in ('release', 'cutover', 'negotiation', 'benchmarks'):
         for source in sorted((root / 'tests' / folder).glob('*.py')):
             files[source.relative_to(root).as_posix()] = source
-    for name in ('test_oceanbase_schema_sql_20261015.py',
+    fixture='tests/cutover/fixtures/bp_three_bonds_recorded.json'
+    files[fixture]=root/fixture
+    for name in ('test_qtrade_native_port_20261014.py','test_oceanbase_schema_sql_20261015.py',
                  'test_public_market_tools_20261016.py'):
         files['tests/acceptance/'+name]=root/'tests/acceptance'/name
     return files
@@ -209,9 +211,7 @@ def production_wheels(directory:Path, lock:Path):
     if any(len(paths)!=1 for paths in found.values()):raise DeployError('PRODUCTION_WHEEL_MISSING_OR_DUPLICATE')
     return [found[name][0] for name in sorted(found)]
 
-def collector_files(root: Path, wheel: Path | None, *, require_current=False):
-    """Return the verified runtime artifacts used by both release builders."""
-    from scripts.build_collector_runtime import FILES, VERSION
+def _collector_evidence(wheel: Path | None):
     if wheel is None or wheel.is_symlink() or not wheel.is_file():
         raise DeployError('COLLECTOR_RUNTIME_WHEEL_MISSING')
     manifest = wheel.with_name('collector-runtime-manifest.json')
@@ -223,6 +223,48 @@ def collector_files(root: Path, wheel: Path | None, *, require_current=False):
     hashes = evidence.get('source_hashes')
     if not isinstance(hashes, dict):
         raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT')
+    return manifest, hashes
+
+
+def _collector_declarations(archive, marker, hashes):
+    try:
+        declarations = {n.targets[0].id: ast.literal_eval(n.value)
+                        for n in ast.parse(archive.read(marker)).body if isinstance(n, ast.Assign)
+                        and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)}
+    except (ValueError, TypeError, SyntaxError) as exc:
+        raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT', marker) from exc
+    if declarations.get('SOURCE_HASHES') != hashes:
+        raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT', marker)
+    return declarations
+
+
+def _collector_metadata_current(archive, names, declarations, version):
+    current = False
+    for name in names:
+        if name.endswith('.dist-info/METADATA'):
+            meta = BytesParser().parsebytes(archive.read(name), headersonly=True)
+            if (meta.get('Name') or '').replace('_','-').lower() == 'xunjia-collector-runtime':
+                current = current or meta.get('Version') == version
+                if declarations is not None and meta.get('Version') != declarations.get('VERSION'):
+                    raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT', name)
+    return current
+
+
+def _verify_collector_sources(root, archive, hashes):
+    for name, expected in hashes.items():
+        if Path(name).is_absolute() or '..' in Path(name).parts:
+            raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT')
+        source = root / name
+        if source.is_symlink() or not source.is_file() or sha256(source) != expected:
+            raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT', name)
+        if hashlib.sha256(archive.read(name)).hexdigest() != expected:
+            raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT', name)
+
+
+def collector_files(root: Path, wheel: Path | None, *, require_current=False):
+    """Return the verified runtime artifacts used by both release builders."""
+    from scripts.build_collector_runtime import FILES, VERSION
+    manifest, hashes = _collector_evidence(wheel)
     try:
         with zipfile.ZipFile(wheel) as archive:
             names = archive.namelist()
@@ -232,49 +274,29 @@ def collector_files(root: Path, wheel: Path | None, *, require_current=False):
             current = (require_current or wheel.name.startswith(f'xunjia_collector_runtime-{VERSION}-')
                        or all((root / name).is_file() for name in FILES))
             # 旧清单可省略 wheel 名。正式 runtime 的自述元数据必须与外清单及归档一致。
+            declarations = None
             if marker in names:
-                try:
-                    declarations = {n.targets[0].id: ast.literal_eval(n.value)
-                                    for n in ast.parse(archive.read(marker)).body if isinstance(n, ast.Assign)
-                                    and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)}
-                except (ValueError, TypeError, SyntaxError) as exc:
-                    raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT', marker) from exc
+                declarations = _collector_declarations(archive, marker, hashes)
                 current = current or declarations.get('VERSION') == VERSION
-                if declarations.get('SOURCE_HASHES') != hashes:
-                    raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT', marker)
-            for name in names:
-                if name.endswith('.dist-info/METADATA'):
-                    meta = BytesParser().parsebytes(archive.read(name), headersonly=True)
-                    if (meta.get('Name') or '').replace('_','-').lower() == 'xunjia-collector-runtime':
-                        current = current or meta.get('Version') == VERSION
-                        if marker in names and meta.get('Version') != declarations.get('VERSION'):
-                            raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT', name)
+            current = _collector_metadata_current(archive, names, declarations, VERSION) or current
             if current and set(hashes) != set(FILES):
                 raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT')
             if members != set(hashes) or (current and marker not in names):
                 raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT')
-            for name, expected in hashes.items():
-                if Path(name).is_absolute() or '..' in Path(name).parts:
-                    raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT')
-                source = root / name
-                if source.is_symlink() or not source.is_file() or sha256(source) != expected:
-                    raise DeployError('COLLECTOR_RUNTIME_SOURCE_DRIFT', name)
-                if hashlib.sha256(archive.read(name)).hexdigest() != expected:
-                    raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT', name)
+            _verify_collector_sources(root, archive, hashes)
     except (KeyError, zipfile.BadZipFile) as exc:
         raise DeployError('COLLECTOR_RUNTIME_PAYLOAD_DRIFT', wheel.name) from exc
     return {'collector-runtime/' + member.name: member for member in (wheel, manifest)}
 
 
-def render_package(output:Path,wheels:Path,arm_runtime:Path|None=None,collector_wheel:Path|None=None,*,minimal_aarch64=False,bootstrap_tools:Path|None=None):
+def _check_render_inputs(output:Path):
     if output.exists() or output.with_name(output.name+'.sha256').exists():raise DeployError('OUTPUT_ALREADY_EXISTS')
     template_is_clean(ROOT/'config/xunjia.env.example')
     validate_auth_template(ROOT/'config/institution-auth.example.yaml')
     if not (ROOT/'web/dist/index.html').is_file():raise DeployError('FRONTEND_BUILD_MISSING')
-    sys.path.insert(0,str(ROOT))
-    from deploy.frontend_build import verify_frontend_build
-    from scripts.export_oceanbase_schema import render,SQL_FILE
-    if SQL_FILE.read_text(encoding='utf8')!=render():raise DeployError('SQL_SOURCE_DRIFT')
+
+
+def _selected_files(arm_runtime, minimal_aarch64, bootstrap_tools):
     files=input_files(ROOT)
     if minimal_aarch64:
         validate_arm_runtime(arm_runtime)
@@ -283,8 +305,10 @@ def render_package(output:Path,wheels:Path,arm_runtime:Path|None=None,collector_
         files['app/requirements.lock']=ROOT/'requirements.lock'
     if bootstrap_tools is not None:files.update(bootstrap_tool_files(bootstrap_tools))
     validate_quote_runtime(files)
-    frontend=verify_frontend_build(ROOT/'web')
-    files.update(collector_files(ROOT, collector_wheel))
+    return files
+
+
+def _add_wheels(files, wheels:Path, arm_runtime, minimal_aarch64):
     for arch in (('aarch64','common') if minimal_aarch64 else ('x86_64','aarch64','common')):
         candidates=(production_wheels(wheels/arch,ROOT/'requirements.lock') if minimal_aarch64 and arch=='aarch64'
                     else sorted((wheels/arch).glob('pip-*-py3-none-any.whl' if minimal_aarch64 else '*.whl')))
@@ -294,14 +318,19 @@ def render_package(output:Path,wheels:Path,arm_runtime:Path|None=None,collector_
     if arm_runtime:
         if not arm_runtime.is_file():raise DeployError('ARM_RUNTIME_MISSING')
         files['runtime/python-runtime-aarch64.tar.gz']=arm_runtime
+
+
+def _snapshot(files):
     snapshot={}
     for rel,source in files.items():
         if source.is_symlink() or not source.is_file():raise DeployError('INPUT_FILE_INVALID',rel)
         if rel.endswith('.py'):ast.parse(source.read_text(encoding='utf-8-sig'),filename=rel)
         snapshot[rel]=sha256(source)
-    build_id=hashlib.sha256(canonical(snapshot)).hexdigest()
-    git_commit=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
-    name='xunjia-agent-batch1-'+build_id[:16]
+    return snapshot
+
+
+def _version_metadata(build_id, git_commit, frontend, collector_wheel:Path, minimal_aarch64, bootstrap_tools,
+                      rollback_compatible_builds):
     version={'deployment_layout':2,'build_id':build_id,'source_commit':git_commit,
              'frontend_build':{'version':frontend['version'],'source_hash':frontend['source_hash']},
              'source_worktree_included':True,'created_utc':datetime.now(timezone.utc).isoformat(),
@@ -322,47 +351,90 @@ def render_package(output:Path,wheels:Path,arm_runtime:Path|None=None,collector_
                        archive_tests='Not included; deploy/06-check-runtime.sh verifies the installed runtime offline',
                        database_deployment='Explicit fresh-install clears only xunjia_business and recreates current schema')
     version['system_tar_required_for_bootstrap']=bootstrap_tools is None
+    if rollback_compatible_builds is not None:
+        # Manager.rollback refuses any other previous build: schema and QA data are not rolled back.
+        version['rollback_compatible_builds']=sorted(set(rollback_compatible_builds))
+    return version
+
+
+def _stage_payload(stage:Path, files, snapshot, version, frontend, verify_frontend_build):
+    for rel,source in files.items():
+        target=stage/rel;target.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copyfile(source,target)
+        target.chmod(0o755 if source.suffix=='.sh' or rel=='runtime/tools/busybox-aarch64' else 0o644)
+        if sha256(target)!=snapshot[rel]:raise DeployError('SOURCE_CHANGED_DURING_BUILD',rel)
+    collector_files(stage / 'app', stage / version['collector_runtime'])
+    if verify_frontend_build(ROOT/'web',stage/'frontend/dist')!=frontend:
+        raise DeployError('FRONTEND_CHANGED_DURING_BUILD')
+    # Never read, change, or upload root/config/xunjia.env. It may contain real secrets.
+    shutil.copyfile(stage/'config/xunjia.env.example',stage/'config/xunjia.env')
+    (stage/'config/xunjia.env').chmod(0o600)
+    (stage/'VERSION.json').write_text(json.dumps(version,ensure_ascii=False,indent=2)+'\n',encoding='utf8')
+    (stage/'SOURCE-HASHES.json').write_bytes(canonical(snapshot)+b'\n')
+    with (stage/'SHA256SUMS.txt').open('w',encoding='utf8') as stream:
+        for p in sorted(stage.rglob('*')):
+            if p.is_file() and p.name!='SHA256SUMS.txt' and p!=stage/'config/xunjia.env':
+                stream.write(sha256(p)+'  '+p.relative_to(stage).as_posix()+'\n')
+    # Manifests must stay world-readable even if a prior CLI entrypoint tightened umask.
+    for name in ('VERSION.json', 'SOURCE-HASHES.json', 'SHA256SUMS.txt'):
+        (stage / name).chmod(0o644)
+
+
+def _verify_stage_unchanged(stage:Path, files, snapshot, frontend, verify_frontend_build):
+    for rel,source in files.items():
+        if sha256(source)!=snapshot[rel]:raise DeployError('SOURCE_CHANGED_DURING_BUILD',rel)
+    if verify_frontend_build(ROOT/'web')!=frontend:raise DeployError('FRONTEND_CHANGED_DURING_BUILD')
+    for p in stage.rglob('*'):
+        if p.is_file() and ('__pycache__' in p.parts or p.suffix in ('.pyc','.pyo','.db','.sqlite','.log','.key','.pem')):
+            raise DeployError('DIRTY_BUILD_PAYLOAD',p.name)
+
+
+def _write_archive(stage:Path, output:Path):
+    output.parent.mkdir(parents=True,exist_ok=True)
+    temp=output.with_name(output.name+'.incomplete')
+    if temp.exists():raise DeployError('INCOMPLETE_OUTPUT_EXISTS')
+    try:
+        with temp.open('xb') as raw, gzip.GzipFile(fileobj=raw,mode='wb',filename='',mtime=0) as zipped:
+            with tarfile.open(fileobj=zipped,mode='w',format=tarfile.PAX_FORMAT) as archive:
+                for p in [stage]+sorted(stage.rglob('*')):
+                    info=archive.gettarinfo(str(p),arcname=p.relative_to(stage.parent).as_posix())
+                    info.uid=info.gid=0;info.uname=info.gname='root';info.mtime=0
+                    if info.isfile():
+                        with p.open('rb') as data:archive.addfile(info,data)
+                    elif info.isdir():archive.addfile(info)
+                    else:raise DeployError('BUILD_LINK_FORBIDDEN')
+        temp.replace(output)
+    except BaseException:
+        temp.unlink(missing_ok=True);raise
+
+
+def render_package(output:Path,wheels:Path,arm_runtime:Path|None=None,collector_wheel:Path|None=None,*,minimal_aarch64=False,bootstrap_tools:Path|None=None,
+                   signing_key:Path|None=None,rollback_compatible_builds=None):
+    _check_render_inputs(output)
+    sys.path.insert(0,str(ROOT))
+    from deploy.frontend_build import verify_frontend_build
+    from scripts.export_oceanbase_schema import render,SQL_FILE
+    if SQL_FILE.read_text(encoding='utf8')!=render():raise DeployError('SQL_SOURCE_DRIFT')
+    files=_selected_files(arm_runtime,minimal_aarch64,bootstrap_tools)
+    frontend=verify_frontend_build(ROOT/'web')
+    files.update(collector_files(ROOT, collector_wheel))
+    _add_wheels(files,wheels,arm_runtime,minimal_aarch64)
+    snapshot=_snapshot(files)
+    build_id=hashlib.sha256(canonical(snapshot)).hexdigest()
+    git_commit=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+    name='xunjia-agent-batch1-'+build_id[:16]
+    version=_version_metadata(build_id,git_commit,frontend,collector_wheel,minimal_aarch64,bootstrap_tools,
+                              rollback_compatible_builds)
     with tempfile.TemporaryDirectory(prefix='xunjia-build-batch1-') as tmp:
         stage=Path(tmp)/name;stage.mkdir()
-        for rel,source in files.items():
-            target=stage/rel;target.parent.mkdir(parents=True,exist_ok=True)
-            shutil.copyfile(source,target)
-            target.chmod(0o755 if source.suffix=='.sh' or rel=='runtime/tools/busybox-aarch64' else 0o644)
-            if sha256(target)!=snapshot[rel]:raise DeployError('SOURCE_CHANGED_DURING_BUILD',rel)
-        collector_files(stage / 'app', stage / version['collector_runtime'])
-        if verify_frontend_build(ROOT/'web',stage/'frontend/dist')!=frontend:
-            raise DeployError('FRONTEND_CHANGED_DURING_BUILD')
-        # Never read, change, or upload root/config/xunjia.env. It may contain real secrets.
-        shutil.copyfile(stage/'config/xunjia.env.example',stage/'config/xunjia.env')
-        (stage/'config/xunjia.env').chmod(0o600)
-        (stage/'VERSION.json').write_text(json.dumps(version,ensure_ascii=False,indent=2)+'\n',encoding='utf8')
-        (stage/'SOURCE-HASHES.json').write_bytes(canonical(snapshot)+b'\n')
-        with (stage/'SHA256SUMS.txt').open('w',encoding='utf8') as stream:
-            for p in sorted(stage.rglob('*')):
-                if p.is_file() and p.name!='SHA256SUMS.txt' and p!=stage/'config/xunjia.env':
-                    stream.write(sha256(p)+'  '+p.relative_to(stage).as_posix()+'\n')
-        for rel,source in files.items():
-            if sha256(source)!=snapshot[rel]:raise DeployError('SOURCE_CHANGED_DURING_BUILD',rel)
-        if verify_frontend_build(ROOT/'web')!=frontend:raise DeployError('FRONTEND_CHANGED_DURING_BUILD')
-        for p in stage.rglob('*'):
-            if p.is_file() and ('__pycache__' in p.parts or p.suffix in ('.pyc','.pyo','.db','.sqlite','.log','.key','.pem')):
-                raise DeployError('DIRTY_BUILD_PAYLOAD',p.name)
-        output.parent.mkdir(parents=True,exist_ok=True)
-        temp=output.with_name(output.name+'.incomplete')
-        if temp.exists():raise DeployError('INCOMPLETE_OUTPUT_EXISTS')
-        try:
-            with temp.open('xb') as raw, gzip.GzipFile(fileobj=raw,mode='wb',filename='',mtime=0) as zipped:
-                with tarfile.open(fileobj=zipped,mode='w',format=tarfile.PAX_FORMAT) as archive:
-                    for p in [stage]+sorted(stage.rglob('*')):
-                        info=archive.gettarinfo(str(p),arcname=p.relative_to(stage.parent).as_posix())
-                        info.uid=info.gid=0;info.uname=info.gname='root';info.mtime=0
-                        if info.isfile():
-                            with p.open('rb') as data:archive.addfile(info,data)
-                        elif info.isdir():archive.addfile(info)
-                        else:raise DeployError('BUILD_LINK_FORBIDDEN')
-            temp.replace(output)
-        except BaseException:
-            temp.unlink(missing_ok=True);raise
+        _stage_payload(stage,files,snapshot,version,frontend,verify_frontend_build)
+        if signing_key is not None:
+            from release_signature import sign_bundle
+            from relay.upgrade_package import signing_passphrase
+            pem=signing_key.read_bytes()
+            sign_bundle(stage,pem,password=signing_passphrase(pem))
+        _verify_stage_unchanged(stage,files,snapshot,frontend,verify_frontend_build)
+        _write_archive(stage,output)
     digest=sha256(output)
     output.with_name(output.name+'.sha256').write_text(digest+'  '+output.name+'\n',encoding='ascii')
     print(json.dumps({'archive':str(output),'sha256':digest,'bytes':output.stat().st_size,
@@ -374,5 +446,9 @@ def main():
     p.add_argument('--collector-wheel',type=Path,required=True)
     p.add_argument('--minimal-aarch64',action='store_true',help='ARM runtime and production dependencies only; no development tests')
     p.add_argument('--bootstrap-tools',type=Path,help='Verified static ARM extraction tool and corresponding source/license directory')
-    args=p.parse_args();render_package(args.output,args.wheels,args.arm_runtime,args.collector_wheel,minimal_aarch64=args.minimal_aarch64,bootstrap_tools=args.bootstrap_tools)
+    p.add_argument('--signing-key',type=Path,help='Ed25519 PEM; writes config/RELEASE-SIGNATURE.json over SHA256SUMS.txt')
+    p.add_argument('--rollback-compatible-build',action='append',dest='rollback_builds',
+                   help='Previous build_id this release may roll back to after its migrations (repeatable)')
+    args=p.parse_args();render_package(args.output,args.wheels,args.arm_runtime,args.collector_wheel,minimal_aarch64=args.minimal_aarch64,bootstrap_tools=args.bootstrap_tools,
+                                       signing_key=args.signing_key,rollback_compatible_builds=args.rollback_builds)
 if __name__=='__main__':main()

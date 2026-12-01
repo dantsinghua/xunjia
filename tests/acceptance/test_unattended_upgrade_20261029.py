@@ -78,8 +78,19 @@ def test_materialized_target_cannot_reuse_tampered_runtime(unattended):
     assert not (old.parent / 'xunjia-update-reviewed-new').exists()
 
 
-def installed_case(unattended):
+def installed_case(unattended, *, verified_rollback=False):
     old, new, script = unattended
+    if verified_rollback:
+        from hashlib import sha256
+        import re
+        metadata = json.loads((new / 'VERSION.json').read_bytes())
+        metadata['rollback_compatible_builds'] = [json.loads((old / 'VERSION.json').read_bytes())['build_id']]
+        (new / 'VERSION.json').write_text(json.dumps(metadata))
+        sums = new / 'SHA256SUMS.txt'
+        digest = sha256((new / 'VERSION.json').read_bytes()).hexdigest()
+        lines, matched = re.subn(r'(?m)^[a-f0-9]{64}  VERSION\.json$', digest + '  VERSION.json', sums.read_text())
+        assert matched == 1
+        sums.write_text(lines)
     builder.build([old], new, script, automatic_reply_migration=True)
     capsule = load(script)
     bundle = capsule.materialize(old)
@@ -181,7 +192,7 @@ def test_installed_code_drift_blocks_before_database_or_service(unattended, dama
 
 @pytest.mark.parametrize('recovery_error', [False, True])
 def test_database_failure_recovers_original_service_without_switch(unattended, recovery_error):
-    capsule, bundle, prefix, config = installed_case(unattended)
+    capsule, bundle, prefix, config = installed_case(unattended, verified_rollback=True)
     events = []
     ctl = Controller(prefix, events, recovery_error=recovery_error)
     def migrate(*_, apply):
@@ -202,7 +213,7 @@ def test_database_failure_recovers_original_service_without_switch(unattended, r
 
 
 def test_failed_stop_response_preserves_recovery_boundary_without_restart(unattended):
-    capsule, bundle, prefix, config = installed_case(unattended)
+    capsule, bundle, prefix, config = installed_case(unattended, verified_rollback=True)
     events = []
     ctl = Controller(prefix, events, stop_error=True)
     def migrate(*_, apply):

@@ -5,6 +5,7 @@ import pytest
 from server.negotiation.commands import Commands
 from server.negotiation.prices import InvalidFact, Price
 from server.negotiation.store import Store
+from tests.negotiation_support import command_basis, store_group
 def test_bad_reply_never_rolls_back_good_counterparty_facts(world):
     g,m,t=world.make()
     world.quote(m,t,price='2.20',volume='5000')
@@ -41,8 +42,8 @@ def test_unrelated_bond_does_not_permanently_cancel_this_bond_reply(world):
 def test_other_counterparty_price_is_independent_but_shared_amount_dependency_invalidates(world):
     g,a,ta=world.make()
     b,tb=world.store.add_member(world.owner,g,account_uid='synthetic-account',peer_uid='peer-02')
-    basis_independent=world.commands.basis(world.owner,a)
-    basis_dependent=world.commands.basis(world.owner,a,depends_on_group_volume=True)
+    basis_independent=command_basis(world.commands, world.owner,a)
+    basis_dependent=command_basis(world.commands, world.owner,a,depends_on_group_volume=True)
     world.quote(b,tb,volume='500')
     denied=world.queue(a,kind='ASK_VOLUME',basis=basis_dependent)
     assert denied['state']=='REJECTED' and denied['error']['reason']=='STALE_BASIS'
@@ -53,7 +54,7 @@ def test_at_most_one_parallel_claim_gets_the_native_execution_envelope(world):
     g,m,t=world.make()
     cid=world.queue(m)['command_id']
     def claim(_):
-        return Commands(Store(world.url,clock=world.clock)).claim(world.owner,cid)
+        return Commands(Store(world.url,clock=world.clock,allow_unbound_threads=True)).claim(world.owner,cid)
     with ThreadPoolExecutor(max_workers=5) as pool:
         values=list(pool.map(claim,range(5)))
     assert sum(v is not None for v in values)==1
@@ -108,7 +109,7 @@ def test_late_success_records_our_actual_sent_price_without_resuming_automation(
     member=world.member(m)
     assert json.loads(member['our_quote_json'])['price']['value']=='3.14'
     assert member['pending_command_id'] is None
-    assert world.store.group(world.owner,g)['send_allowed']==0
+    assert store_group(world.store, world.owner,g)['send_allowed']==0
     assert world.store.context(world.owner,m)[0]['native_id']=='native-synthetic-1'
     raw=world.store.messages(world.owner,t)[0]
     echo=world.store.ingest(world.owner,t,event_id='native-echo-event',source_seq=10,

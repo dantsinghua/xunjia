@@ -70,7 +70,8 @@ def test_slow_rest_preserves_newer_real_websocket_quote(ui):
     page.clock.run_for(1600)
     expect(page.locator('.mkt-row')).to_contain_text('2.0000')
     park=True
-    page.clock.run_for(4000)
+    # Live push keeps REST as a 15 s fallback poll.
+    page.clock.run_for(16000)
     assert len(held)==1 and subscribed
     subscribed[-1].send(json.dumps({'op':'batch','group':'bond-all','items':[{'u':'uni-test','f':30,'t':1000,'bb':3.3}]}))
     page.clock.run_for(600)

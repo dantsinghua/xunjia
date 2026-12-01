@@ -7,12 +7,16 @@ from __future__ import annotations
 
 import math
 
-from relay.protocol import Codec, ProtocolError, digest, token
+from relay.protocol import (
+    Codec, EnvelopeNotReady, EnvelopeRejected, ProtocolError, digest, result, token, validate_command,
+)
 from server.receiver_ledger import ReceiverLedger
 from server.transports import TransportUnavailable
 from server.file_gateway_transport import (
     FileGatewayTransport, publication_network_error, CollectorNotReady, require_collector_ready,
 )
+
+DOWNLINK_ORDER = {'session_reset': -1, 'cancel': 0, 'query': 1, 'command': 2}
 
 
 class CollectorBridge:
@@ -62,6 +66,8 @@ class CollectorBridge:
                 self._require_ready()
             except CollectorNotReady:
                 raise
+            except EnvelopeNotReady:
+                errors.append('ENVELOPE_TIME_AHEAD');return []
             except Exception:
                 errors.append('FILE_GATEWAY_DOWNLINK_UNAVAILABLE');return []
             self.last_poll_at=self.ledger.clock()
@@ -100,8 +106,36 @@ class CollectorBridge:
             progress['errors'].append('NATIVE_INTAKE_NOT_READY')
             return progress
 
+    def _ready(self, call, *args, **kwargs):
+        """Every durable step re-checks native readiness immediately before it runs."""
+        self._require_ready()
+        return call(*args, **kwargs)
+
     def _run_ready(self, limit, progress):
-        processed=0;errors=progress['errors']
+        errors=progress['errors']
+        degraded=self._settle_pending(limit, errors)
+        if degraded is not None:
+            return degraded
+        inputs=self._oss_inputs(limit,errors)
+        for item in sorted(inputs,key=lambda item:DOWNLINK_ORDER.get(item[0].get('kind'),3)):
+            env,source,fingerprint,adapter,source_token=item
+            ack=(lambda:adapter.ack(source_token)) if adapter else (lambda:None)
+            try:
+                if self._handle_input(env,source,fingerprint,ack,errors):
+                    progress['processed']+=1
+            except CollectorNotReady:
+                raise
+            except EnvelopeNotReady:
+                # Authenticated but ahead of the local clock: keep the source for a later tick.
+                errors.append('ENVELOPE_TIME_AHEAD')
+            except ProtocolError:
+                self._reject_input(env,source,fingerprint,ack,errors)
+            except Exception:
+                errors.append('COMMAND_OR_RECEIPT_PERSISTENCE_UNAVAILABLE')
+        self._flush_uplinks(limit, errors)
+        return {'processed':progress['processed'],'errors':errors}
+
+    def _settle_pending(self, limit, errors):
         try:self.flush_deferred()
         except CollectorNotReady:
             raise
@@ -119,81 +153,87 @@ class CollectorBridge:
             result = self.receive_only(limit=limit)
             result['errors'] = errors + ['SESSION_RESET_PROGRESS_PENDING'] + result['errors']
             return result
-        inputs=self._oss_inputs(limit,errors)
-        order={'session_reset':-1,'cancel':0,'query':1,'command':2}
-        for env,source,fingerprint,adapter,source_token in sorted(inputs,key=lambda item:order.get(item[0].get('kind'),3)):
-            try:
-                self._require_ready()
-                if self.ledger.source_done(source,fingerprint):
-                    self._require_ready()
-                    if adapter:adapter.ack(source_token)
-                    continue
-                # File intake authenticated the envelope; revalidate current
-                # identity/expiry immediately before entering the execution ledger.
-                # A cancellation admitted before its envelope deadline remains
-                # effective when recovered from the local authenticated ledger.
-                self.codec._validate(env, allow_expired=env['kind']=='cancel' and isinstance(adapter,FileGatewayTransport))
-                kind=env['kind'];command=env['payload']
-                if kind not in order:
-                    self._require_ready()
-                    self.ledger.mark_source(source,fingerprint,reason='unsupported-downlink-kind')
-                    self._require_ready()
-                    if adapter:adapter.ack(source_token)
-                    errors.append('UNSUPPORTED_DOWNLINK_KIND');continue
-                reply=self.adapters.get(command.get('transport'))
-                if reply is None:raise TransportUnavailable('NOT_CONFIGURED: ORIGINAL_REPLY_TRANSPORT')
-                if kind=='session_reset':
-                    self._require_ready()
-                    ack=self.ledger.session_reset(command,native_quiescent=self.native_quiescent,
-                        published_source_highwater=reply.store.source_highwater)
-                    self._require_ready()
-                    reply.queue_session_reset_ack(ack)
-                    self._require_ready()
-                    self.ledger.mark_source(source,fingerprint,reason='session-reset-ack-queued')
-                    self._require_ready()
-                    if adapter:adapter.ack(source_token)
-                    processed+=1
-                    progress['processed']=processed
-                    continue
-                if kind=='cancel':
-                    self._require_ready()
-                    outcome=self.ledger.cancel(command)
-                    if outcome.get('status')=='unknown':
-                        # Expiry cannot undo a native send. Read exact late
-                        # execution evidence; never re-execute the command.
-                        self._require_ready()
-                        outcome=self.ledger.reconcile(command,self.native_reconcile)
-                elif kind=='query':
-                    self._require_ready()
-                    outcome=self.ledger.reconcile(command,self.native_reconcile)
-                else:
-                    self._require_ready()
-                    outcome=self.ledger.execute(command,self.native_send)
-                self._require_ready()
-                self.flush_deferred()
-                # A held command has never entered native execution. Keep the
-                # original source unacked so clearing an echo hold can retry it.
-                if outcome.get('evidence') in ('native-echo-classification-held','local-control-awaiting-application'):continue
-                # Persist the outcome and receipt queue before acknowledging input.
-                # Network failure later does not require repeating the native action.
-                self._require_ready()
-                reply.queue_receipt(command,outcome)
-                self._require_ready()
-                self.ledger.mark_source(source,fingerprint)
-                self._require_ready()
-                if adapter:adapter.ack(source_token)
-                processed+=1
-                progress['processed']=processed
-            except CollectorNotReady:
-                raise
-            except ProtocolError:
-                self._require_ready()
-                self.ledger.mark_source(source,fingerprint,reason='command-validation-rejected')
-                self._require_ready()
-                if adapter:adapter.ack(source_token)
-                errors.append('COMMAND_VALIDATION_REJECTED')
-            except Exception:
-                errors.append('COMMAND_OR_RECEIPT_PERSISTENCE_UNAVAILABLE')
+        return None
+
+    def _handle_input(self, env, source, fingerprint, ack, errors):
+        """Return True when the input was fully settled and acknowledged."""
+        if self._ready(self.ledger.source_done,source,fingerprint):
+            self._ready(ack)
+            return False
+        # File intake authenticated the envelope; revalidate current identity
+        # immediately before entering the execution ledger. Expired command,
+        # query and cancel inputs still enter the ledger: it settles them from
+        # durable evidence (never executing an expired command) so the service
+        # receives a terminal receipt instead of silence.
+        kind=env.get('kind')
+        self.codec._validate(env, allow_expired=kind in ('command','query','cancel'))
+        command=env['payload']
+        if kind not in DOWNLINK_ORDER:
+            self._ready(self.ledger.mark_source,source,fingerprint,reason='unsupported-downlink-kind')
+            self._ready(ack)
+            errors.append('UNSUPPORTED_DOWNLINK_KIND')
+            return False
+        reply=self.adapters.get(command.get('transport'))
+        if reply is None:
+            raise EnvelopeRejected('COMMAND_REPLY_TRANSPORT_UNAVAILABLE')
+        if kind=='session_reset':
+            state=self._ready(self.ledger.session_reset,command,native_quiescent=self.native_quiescent,
+                published_source_highwater=reply.store.source_highwater)
+            self._ready(reply.queue_session_reset_ack,state)
+            self._ready(self.ledger.mark_source,source,fingerprint,reason='session-reset-ack-queued')
+            self._ready(ack)
+            return True
+        if kind=='cancel':
+            outcome=self._ready(self.ledger.cancel,command)
+            if outcome.get('status')=='unknown':
+                # Expiry cannot undo a native send. Read exact late
+                # execution evidence; never re-execute the command.
+                outcome=self._ready(self.ledger.reconcile,command,self.native_reconcile)
+        elif kind=='query':
+            outcome=self._ready(self.ledger.reconcile,command,self.native_reconcile)
+        else:
+            outcome=self._ready(self.ledger.execute,command,self.native_send)
+        self._ready(self.flush_deferred)
+        # A held command has never entered native execution. Keep the
+        # original source unacked so clearing an echo hold can retry it.
+        if outcome.get('evidence') in ('native-echo-classification-held','local-control-awaiting-application'):
+            return False
+        # Persist the outcome and receipt queue before acknowledging input.
+        # Network failure later does not require repeating the native action.
+        self._ready(reply.queue_receipt,command,outcome)
+        self._ready(self.ledger.mark_source,source,fingerprint)
+        self._ready(ack)
+        return True
+
+    def _reject_input(self, env, source, fingerprint, ack, errors):
+        try:
+            self._ready(self._reject_unroutable,env)
+        except CollectorNotReady:
+            raise
+        except Exception:
+            # Keep the input until its failure receipt is durable.
+            errors.append('COMMAND_OR_RECEIPT_PERSISTENCE_UNAVAILABLE')
+            return
+        self._ready(self.ledger.mark_source,source,fingerprint,reason='command-validation-rejected')
+        self._ready(ack)
+        errors.append('COMMAND_VALIDATION_REJECTED')
+
+    def _reject_unroutable(self, env):
+        """A command naming a retired reply route was never executed: report it failed on the live route."""
+        command=env.get('payload') if isinstance(env,dict) else None
+        if env.get('kind')!='command' or not isinstance(command,dict) or command.get('transport') in self.adapters:
+            return
+        route=next(iter(self.adapters))
+        routed={**command,'transport':route}
+        try:
+            validate_command(routed,self.binding)
+            if any(env.get(key)!=routed.get(key) for key in ('command_id','peer_id','content_hash','control_version')):
+                return
+        except ProtocolError:
+            return
+        self.adapters[route].queue_receipt(routed,result(routed,'failed','collector-reply-transport-unavailable'))
+
+    def _flush_uplinks(self, limit, errors):
         for adapter in self.adapters.values():
             self._require_ready()
             try:adapter.flush_publications(limit=limit)
@@ -206,7 +246,6 @@ class CollectorBridge:
             except CollectorNotReady:
                 raise
             except Exception:errors.append(route+':EVENT_PUBLICATION_PENDING')
-        return {'processed':processed,'errors':errors}
 
     def progress_session_resets(self):
         """Resume a durable barrier after restart without re-executing a command."""

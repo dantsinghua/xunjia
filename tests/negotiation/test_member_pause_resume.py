@@ -1,5 +1,6 @@
 """Peer/bond-only pauses keep previous negotiations, facts and unknown receipts."""
 import pytest
+from tests.negotiation_support import store_group
 
 
 @pytest.mark.parametrize('state',['QUEUED','PENDING','UNKNOWN'])
@@ -17,9 +18,9 @@ def test_pause_resume_never_replays_old_command_or_changes_other_peer(world,stat
     paused=world.commands.get(world.owner,cid)
     assert paused['state']==('CANCELLED' if state=='QUEUED' else state)
     if state!='QUEUED':assert paused['cancel_requested']==1
-    assert world.store.group(world.owner,group)['send_allowed']==1
+    assert store_group(world.store, world.owner,group)['send_allowed']==1
     assert world.member(other)['send_allowed']==1 and world.member(member_b)['send_allowed']==1
-    assert world.store.group(world.owner,group_b)['send_allowed']==1
+    assert store_group(world.store, world.owner,group_b)['send_allowed']==1
     world.store.set_sending(world.owner,True,member_id=member)
     resumed=world.commands.get(world.owner,cid)
     assert resumed['state']==paused['state'] and resumed['cancel_requested']==paused['cancel_requested']

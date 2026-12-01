@@ -87,7 +87,8 @@ def require_execution_environment(meta):
     if sys.version_info[:2] != (3, 12):
         raise IncrementalError('UPGRADE_EXECUTION_PYTHON312_REQUIRED')
     if any(meta.get(key) for key in ('automatic_reply_migration', 'automatic_qa_history_migration',
-                                    'automatic_physical_index_migration')):
+                                    'automatic_physical_index_migration', 'automatic_review_schema_migration',
+                                    'automatic_quote_index_migration')):
         try:
             importlib.import_module('pymysql')
         except ImportError:
@@ -113,11 +114,22 @@ def require_trusted_tree(root):
                 or info.st_uid not in owners or info.st_mode & 0o022):
             raise IncrementalError('UPGRADE_INPUT_OWNER_OR_PERMISSIONS_UNTRUSTED')
 
+_DIGESTS = {}
+
+
 def digest(path):
+    # Repeated tree checks in one run reuse hashes of unchanged (inode, mtime, size) files.
+    info = Path(path).stat()
+    key = (str(path), info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    if key in _DIGESTS:
+        return _DIGESTS[key]
     value = hashlib.sha256()
     with Path(path).open('rb') as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             value.update(block)
+    after = Path(path).stat()
+    if (after.st_ino, after.st_mtime_ns, after.st_size) == (info.st_ino, info.st_mtime_ns, info.st_size):
+        _DIGESTS[key] = value.hexdigest()
     return value.hexdigest()
 
 def relative(name):
@@ -201,6 +213,18 @@ def decode_payload(name):
         raise IncrementalError('PAYLOAD_INTEGRITY_FAILED')
     return raw
 
+def write_bundle_signature(root):
+    """Restore the target bundle's detached signature carried inside this capsule."""
+    record = CAPSULE.get('bundle_signature')
+    path = Path(root) / 'config/RELEASE-SIGNATURE.json'
+    if record is None or path.exists():
+        return
+    if (not isinstance(record, dict) or record.get('sha256sums_sha256') != CAPSULE['manifest_sha256']):
+        raise IncrementalError('BUNDLE_SIGNATURE_INVALID')
+    path.write_text(json.dumps(record, sort_keys=True) + '\n', encoding='ascii')
+    path.chmod(0o644)
+
+
 def materialize(base, destination=None):
     meta = checked_capsule()
     source = supported_base(base)
@@ -210,6 +234,7 @@ def materialize(base, destination=None):
         raise IncrementalError('UNSAFE_TARGET_PATH')
     if target.exists():
         verify_tree(target, meta['build_id'], meta['manifest_sha256'])
+        write_bundle_signature(target)
         return target
     required = sum(meta['sizes'].values()) + 64 * 1024 * 1024
     if shutil.disk_usage(target.parent).free < required:
@@ -234,6 +259,7 @@ def materialize(base, destination=None):
         envfile = stage / 'config/xunjia.env'
         shutil.copyfile(stage / 'config/xunjia.env.example', envfile)
         envfile.chmod(0o600)
+        write_bundle_signature(stage)
         verify_tree(stage, meta['build_id'], meta['manifest_sha256'])
         supported_base(source)
         os.rename(stage, target)
@@ -364,8 +390,195 @@ def verify_installed_files(prefix, build):
     if not expected or common.snapshot_payload(Path(prefix) / 'app') != expected:
         raise IncrementalError('INSTALLED_FILES_DO_NOT_MATCH_REVIEWED_BASELINE')
 
+MIGRATION_FLAGS = (('database', 'automatic_reply_migration'), ('qa_history', 'automatic_qa_history_migration'),
+                   ('physical_index', 'automatic_physical_index_migration'),
+                   ('review_schema', 'automatic_review_schema_migration'),
+                   ('quote_index', 'automatic_quote_index_migration'))
+
+
+def existing_build(prefix, meta):
+    cfg = prefix / 'config'
+    if not (cfg / 'xunjia.env').is_file() or not (prefix / 'app/server/app.py').is_file():
+        raise IncrementalError('EXISTING_INSTALL_REQUIRED_NO_FRESH_INSTALL')
+    installed = prefix / 'app/VERSION.json'
+    if not installed.is_file():
+        raise IncrementalError('INSTALLED_BUILD_UNPROVEN')
+    current_build = json.loads(installed.read_text())['build_id']
+    if current_build not in set(meta['baselines'].values()) | {meta['build_id']}:
+        raise IncrementalError('INSTALLED_BUILD_NOT_SUPPORTED')
+    return current_build
+
+
+def preflight_install(ctl, meta, bundle, prefix, current_build, migrating, nginx_config, common, mount_xunjia):
+    plan = ctl.preflight()
+    runtime_values = common.effective_env(common.read_env(prefix/'config'/'xunjia.env'), prefix, prefix/'app')
+    check_institution_transaction(runtime_values)
+    if migrating:
+        current = ctl.current()
+        if current is None or ctl.validate_release(current).get('build_id') != current_build:
+            raise IncrementalError('INSTALLED_RELEASE_METADATA_MISMATCH')
+        ctl.verify_installed(liveness=True)
+    config_root = Path('/etc/nginx') if nginx_config is None else Path(nginx_config)
+    mount_xunjia.plan(config_root, Path(bundle) / 'deploy', backend=mount_xunjia.backend_url(runtime_values),backup_root=prefix/'state/nginx-mount')
+    if meta.get('independent_upgrade_control'):
+        from control_contract import check_installed
+        try:
+            control_plan = check_installed(bundle, prefix, installing=True,
+                                           authorization=meta.get('control_authorization'))
+        except ValueError as exc:
+            raise IncrementalError(str(exc)) from None
+    else:
+        control_plan = None
+    return plan, config_root, control_plan
+
+
+def default_migration(name):
+    if name == 'database':
+        from incremental_database import run as migrate
+    elif name == 'qa_history':
+        from qa_history_migration import run as migrate
+    elif name == 'physical_index':
+        from physical_thread_migration import run as migrate
+    elif name == 'review_schema':
+        from physical_thread_migration import run_review as migrate
+    else:
+        from physical_thread_migration import run_quote_indexes as migrate
+    return migrate
+
+
+def check_migrations(prefix, report, enabled, functions):
+    resolved = {}
+    for name in enabled:
+        default = default_migration(name)
+        resolved[name] = functions[name] or default
+        report[name] = resolved[name](prefix, apply=False)
+    return resolved
+
+
+def migrate_reply_column(ctl, prefix, current_build, before, database_function, report, common):
+    with ctl.lock():
+        ctl.ensure_idle()
+        verify_installed_files(prefix, current_build)
+        if common.config_fingerprint(prefix / 'config') != before:
+            raise IncrementalError('CONFIG_CHANGED_DURING_CHECK')
+        ctl.service.validate()
+        if not ctl.service.active():
+            raise IncrementalError('SERVICE_CHANGED_BEFORE_MIGRATION')
+        needs_ddl = database_function(prefix, apply=False)['status'] == 'MIGRATION_REQUIRED'
+        stopped = False
+        try:
+            if needs_ddl:
+                ctl.service.stop()
+                if ctl.service.active():
+                    raise IncrementalError('SERVICE_NOT_STOPPED_FOR_MIGRATION')
+                stopped = True
+            report['database'] = database_function(prefix, apply=True)
+            report['database_ddl_executed'] = report['database']['ddl_executed']
+        finally:
+            if needs_ddl and stopped:
+                ctl.recover_quote_credentials()
+                ctl.service.start()
+
+
+def migrate_stopped(prefix, report, stopped_migrations):
+    for name, migrate in stopped_migrations:
+        report[name] = migrate(prefix, apply=True)
+        report['database_ddl_executed'] |= report[name]['ddl_executed']
+
+
+def migrate_installed_release(ctl, prefix, report, stopped_migrations):
+    if any(report[name]['status'] not in ('ALREADY_APPLIED', 'NOT_APPLICABLE') for name, _ in stopped_migrations):
+        with ctl.lock():
+            ctl.ensure_idle()
+            ctl.service.stop()
+            try:
+                if ctl.service.active():raise IncrementalError('SERVICE_NOT_STOPPED_FOR_QA_MIGRATION')
+                migrate_stopped(prefix, report, stopped_migrations)
+            finally:
+                ctl.recover_quote_credentials()
+                ctl.service.start()
+    ctl.verify_installed()
+
+
+def stop_boundary_migration(ctl, prefix, before, report, stopped_migrations, attempted, common):
+    # Manager owns stop/switch/recovery. Run the migration at its
+    # actual stop boundary so the old SQLite writer cannot run
+    # again between the copy and the current-pointer switch.
+    def migrate_after_stop():
+        if attempted:return
+        attempted.append(True)
+        if ctl.service.active():raise IncrementalError('SERVICE_NOT_STOPPED_FOR_QA_MIGRATION')
+        if common.config_fingerprint(prefix / 'config')!=before:raise IncrementalError('CONFIG_CHANGED_BEFORE_QA_MIGRATION')
+        migrate_stopped(prefix, report, stopped_migrations)
+    return migrate_after_stop
+
+
+def mount_release(mount_function, bundle, prefix, config_root):
+    if mount_function is not None:
+        return mount_function()
+    command = [sys.executable, '-B', str(Path(bundle) / 'deploy/mount_xunjia.py'), '--apply', '--prefix', str(prefix),'--config-dir',str(config_root)]
+    child = subprocess.run(command, capture_output=True, text=True, timeout=180)
+    if child.returncode:
+        raise IncrementalError('NGINX_MOUNT_FAILED')
+    return json.loads(child.stdout)
+
+
+def apply_locked(ctl, meta, bundle, prefix, current_build, before, config_root, report, migrations,
+                 mount_function, common):
+    cfg = prefix / 'config'
+    if common.config_fingerprint(cfg) != before:
+        raise IncrementalError('CONFIG_CHANGED_DURING_CHECK')
+    if json.loads((prefix / 'app/VERSION.json').read_text())['build_id'] != current_build:
+        raise IncrementalError('INSTALLED_RELEASE_CHANGED_DURING_CHECK')
+    result = None
+    try:
+        if meta.get('independent_upgrade_control'):
+            from install_upgrade_control import install as install_control
+            report['control'] = install_control(Path(bundle), prefix, config_dir=config_root,
+                                                authorization=meta.get('control_authorization'))
+            if common.config_fingerprint(cfg) != before:
+                raise IncrementalError('CONFIG_CHANGED_BEFORE_MIGRATION')
+        # A standalone reply-column migration may restart the current executable.
+        # For an explicitly compatible baseline preserve this shorter, established path.
+        early_database = False
+        if 'database' in migrations:
+            allowed = json.loads((Path(bundle)/'VERSION.json').read_text()).get('rollback_compatible_builds')
+            early_database = current_build == meta['build_id'] or isinstance(allowed,list) and current_build in allowed
+        if early_database:
+            migrate_reply_column(ctl, prefix, current_build, before, migrations['database'], report, common)
+        # On version changes, all DDL uses Manager's journaled stop boundary.
+        # Restarting the old service between DDL and the switch would evade that proof.
+        stopped_migrations = [(name, migrate) for name, migrate in migrations.items()
+                              if name != 'database' or not early_database]
+        if current_build == meta['build_id']:
+            migrate_installed_release(ctl, prefix, report, stopped_migrations)
+        elif stopped_migrations:
+            attempted = []
+            result = ctl.install(on_stopped=stop_boundary_migration(ctl, prefix, before, report, stopped_migrations,
+                                                                    attempted, common))
+            if not attempted:raise IncrementalError('QA_HISTORY_MIGRATION_STOP_BOUNDARY_NOT_REACHED')
+        else:
+            result = ctl.install()
+        after=common.config_fingerprint(cfg)
+        if after != before:
+            configuration_changed('CONFIG_CHANGED_DURING_UPGRADE',before,after)
+        mounted = mount_release(mount_function, bundle, prefix, config_root)
+        return {**report, 'status': 'UPGRADE_APPLIED_LOCAL_CHECKS_PASSED', 'application': result,
+                'nginx': mounted, 'already_installed': result is None}
+    except BaseException:
+        # mount_xunjia restores its exact original files on its own failure.
+        # Restore only the app release switched by this invocation.
+        if result is not None:
+            current = ctl.current()
+            if current is None or current.name != result['release_id']:
+                raise IncrementalError('CONCURRENT_RELEASE_CHANGED_MANUAL_RECOVERY_REQUIRED') from None
+            ctl.rollback()
+        raise
+
+
 def deploy(bundle, prefix, *, apply=False, manager_factory=None, mount_function=None, nginx_config=None,
-           database_function=None, qa_history_function=None, physical_index_function=None):
+           database_function=None, qa_history_function=None, physical_index_function=None,
+           review_schema_function=None, quote_index_function=None):
     meta = checked_capsule()
     require_execution_environment(meta)
     require_trusted_tree(bundle)
@@ -377,56 +590,24 @@ def deploy(bundle, prefix, *, apply=False, manager_factory=None, mount_function=
     import mount_xunjia
     prefix = common.safe_prefix(prefix)
     cfg = prefix / 'config'
-    if not (cfg / 'xunjia.env').is_file() or not (prefix / 'app/server/app.py').is_file():
-        raise IncrementalError('EXISTING_INSTALL_REQUIRED_NO_FRESH_INSTALL')
-    installed = prefix / 'app/VERSION.json'
-    if not installed.is_file():
-        raise IncrementalError('INSTALLED_BUILD_UNPROVEN')
-    current_build = json.loads(installed.read_text())['build_id']
-    if current_build not in set(meta['baselines'].values()) | {meta['build_id']}:
-        raise IncrementalError('INSTALLED_BUILD_NOT_SUPPORTED')
-    automatic = meta.get('automatic_reply_migration', False)
-    qa_history = meta.get('automatic_qa_history_migration', False)
-    physical_index = meta.get('automatic_physical_index_migration', False)
-    if automatic or qa_history or physical_index:
+    current_build = existing_build(prefix, meta)
+    enabled = [name for name, key in MIGRATION_FLAGS if meta.get(key, False)]
+    if enabled:
         verify_installed_files(prefix, current_build)
     factory = manager_factory or manager.Manager
     ctl = factory(Path(bundle), prefix)
-    plan = ctl.preflight()
-    check_institution_transaction(common.effective_env(common.read_env(cfg/'xunjia.env'),prefix,prefix/'app'))
-    if automatic or qa_history or physical_index:
-        current = ctl.current()
-        if current is None or ctl.validate_release(current).get('build_id') != current_build:
-            raise IncrementalError('INSTALLED_RELEASE_METADATA_MISMATCH')
-        ctl.verify_installed(liveness=True)
-    config_root = Path('/etc/nginx') if nginx_config is None else Path(nginx_config)
-    mount_xunjia.plan(config_root, Path(bundle) / 'deploy')
-    if meta.get('independent_upgrade_control'):
-        from control_contract import check_installed
-        try:
-            control_plan = check_installed(bundle, prefix)
-        except ValueError as exc:
-            raise IncrementalError(str(exc)) from None
-    else:
-        control_plan = None
+    plan, config_root, control_plan = preflight_install(ctl, meta, bundle, prefix, current_build, bool(enabled),
+                                                        nginx_config, common, mount_xunjia)
     before = common.config_fingerprint(cfg)
     report = {'build_id': meta['build_id'], 'preflight': plan, 'database_ddl_executed': False,
               'config_preserved': True, 'dify_publish_required': True, 'external_live_acceptance': 'NOT_PERFORMED',
               'optional_database_migrations': meta.get('optional_database_migrations', [])}
     if control_plan is not None:
         report['control_compatibility'] = control_plan
-    if automatic:
-        from incremental_database import run as migrate_database
-        database_function = database_function or migrate_database
-        report['database'] = database_function(prefix, apply=False)
-    if qa_history:
-        from qa_history_migration import run as migrate_qa_history
-        qa_history_function = qa_history_function or migrate_qa_history
-        report['qa_history'] = qa_history_function(prefix, apply=False)
-    if physical_index:
-        from physical_thread_migration import run as migrate_physical_index
-        physical_index_function = physical_index_function or migrate_physical_index
-        report['physical_index'] = physical_index_function(prefix, apply=False)
+    migrations = check_migrations(prefix, report, enabled, {
+        'database': database_function, 'qa_history': qa_history_function,
+        'physical_index': physical_index_function, 'review_schema': review_schema_function,
+        'quote_index': quote_index_function})
     if not apply:
         return {**report, 'status': 'CHECK_PASSED_NO_SERVICE_CHANGES'}
     if not ctl.service.active():
@@ -438,103 +619,8 @@ def deploy(bundle, prefix, *, apply=False, manager_factory=None, mount_function=
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise IncrementalError('INCREMENTAL_ALREADY_RUNNING') from None
-        if common.config_fingerprint(cfg) != before:
-            raise IncrementalError('CONFIG_CHANGED_DURING_CHECK')
-        if json.loads(installed.read_text())['build_id'] != current_build:
-            raise IncrementalError('INSTALLED_RELEASE_CHANGED_DURING_CHECK')
-        result = None
-        try:
-            if meta.get('independent_upgrade_control'):
-                from install_upgrade_control import install as install_control
-                report['control'] = install_control(Path(bundle), prefix, config_dir=config_root)
-                if common.config_fingerprint(cfg) != before:
-                    raise IncrementalError('CONFIG_CHANGED_BEFORE_MIGRATION')
-            if automatic:
-                with ctl.lock():
-                    ctl.ensure_idle()
-                    verify_installed_files(prefix, current_build)
-                    if common.config_fingerprint(cfg) != before:
-                        raise IncrementalError('CONFIG_CHANGED_DURING_CHECK')
-                    ctl.service.validate()
-                    if not ctl.service.active():
-                        raise IncrementalError('SERVICE_CHANGED_BEFORE_MIGRATION')
-                    needs_ddl = database_function(prefix, apply=False)['status'] == 'MIGRATION_REQUIRED'
-                    stopped = False
-                    try:
-                        if needs_ddl:
-                            ctl.service.stop()
-                            if ctl.service.active():
-                                raise IncrementalError('SERVICE_NOT_STOPPED_FOR_MIGRATION')
-                            stopped = True
-                        report['database'] = database_function(prefix, apply=True)
-                        report['database_ddl_executed'] = report['database']['ddl_executed']
-                    finally:
-                        if needs_ddl and stopped:
-                            ctl.recover_quote_credentials()
-                            ctl.service.start()
-            stopped_migrations = []
-            if qa_history:stopped_migrations.append(('qa_history', qa_history_function))
-            if physical_index:stopped_migrations.append(('physical_index', physical_index_function))
-            def migrate_stopped():
-                for name, migrate in stopped_migrations:
-                    report[name] = migrate(prefix, apply=True)
-                    report['database_ddl_executed'] |= report[name]['ddl_executed']
-            if current_build == meta['build_id']:
-                if any(report[name]['status']!='ALREADY_APPLIED' for name, _ in stopped_migrations):
-                    with ctl.lock():
-                        ctl.ensure_idle()
-                        ctl.service.stop()
-                        try:
-                            if ctl.service.active():raise IncrementalError('SERVICE_NOT_STOPPED_FOR_QA_MIGRATION')
-                            migrate_stopped()
-                        finally:
-                            ctl.recover_quote_credentials()
-                            ctl.service.start()
-                ctl.verify_installed()
-            else:
-                if stopped_migrations:
-                    # Manager owns stop/switch/recovery. Run the migration at its
-                    # actual stop boundary so the old SQLite writer cannot run
-                    # again between the copy and the current-pointer switch.
-                    stop = ctl.service.stop
-                    attempted = False
-                    def migrate_after_stop():
-                        nonlocal attempted
-                        stop()
-                        if attempted:return
-                        attempted = True
-                        if ctl.service.active():raise IncrementalError('SERVICE_NOT_STOPPED_FOR_QA_MIGRATION')
-                        if common.config_fingerprint(cfg)!=before:raise IncrementalError('CONFIG_CHANGED_BEFORE_QA_MIGRATION')
-                        migrate_stopped()
-                    ctl.service.stop = migrate_after_stop
-                    try:
-                        result = ctl.install()
-                        if not attempted:raise IncrementalError('QA_HISTORY_MIGRATION_STOP_BOUNDARY_NOT_REACHED')
-                    finally:ctl.service.stop = stop
-                else:
-                    result = ctl.install()
-            after=common.config_fingerprint(cfg)
-            if after != before:
-                configuration_changed('CONFIG_CHANGED_DURING_UPGRADE',before,after)
-            if mount_function is not None:
-                mounted = mount_function()
-            else:
-                command = [sys.executable, '-B', str(Path(bundle) / 'deploy/mount_xunjia.py'), '--apply']
-                child = subprocess.run(command, capture_output=True, text=True, timeout=180)
-                if child.returncode:
-                    raise IncrementalError('NGINX_MOUNT_FAILED')
-                mounted = json.loads(child.stdout)
-            return {**report, 'status': 'UPGRADE_APPLIED_LOCAL_CHECKS_PASSED', 'application': result,
-                    'nginx': mounted, 'already_installed': result is None}
-        except BaseException:
-            # mount_xunjia restores its exact original files on its own failure.
-            # Restore only the app release switched by this invocation.
-            if result is not None:
-                current = ctl.current()
-                if current is None or current.name != result['release_id']:
-                    raise IncrementalError('CONCURRENT_RELEASE_CHANGED_MANUAL_RECOVERY_REQUIRED') from None
-                ctl.rollback()
-            raise
+        return apply_locked(ctl, meta, bundle, prefix, current_build, before, config_root, report, migrations,
+                            mount_function, common)
     finally:
         os.close(fd)
 
@@ -566,7 +652,16 @@ def main():
             try:
                 from upgrade_log_return import arm as arm_log_return
                 arm_log_return(args.prefix,target,job_id)
-            except Exception:pass  # Diagnostic delivery cannot stop a business upgrade.
+            except Exception as exc:
+                # Diagnostic delivery cannot stop a business upgrade; the control daemon retries it.
+                try:
+                    from server.upgrade_control import UpgradeStore
+                    from server.upgrade_diagnostics import record_exception
+                    record_exception(UpgradeStore(Path(args.prefix)/'state/upgrade'),job_id,'installing',
+                                     'UPGRADE_LOG_RETURN_ARM_FAILED',exc)
+                except Exception:
+                    print(json.dumps({'code':'UPGRADE_LOG_RETURN_ARM_FAILED','error_type':type(exc).__name__}),
+                          file=sys.stderr,flush=True)
         if (args.apply and not os.environ.get('XUNJIA_UPGRADE_JOB_ID') and re.fullmatch('[0-9a-f]{32}',job_id)
                 and Path(__file__).absolute().parent == expected_stage):
             sys.path[:0] = [str(target/'app'),str(target/'deploy')]
@@ -605,8 +700,8 @@ if __name__ == '__main__':
             module = sys.modules.get(name)
             if type(exc) is getattr(module, 'MigrationError', None) and len(exc.args) == 1:
                 candidate = exc.args[0]
-                if type(candidate) is str and candidate in module.PUBLIC_ERROR_CODES:
-                    raw_code = candidate
+                if type(candidate) is str and candidate.partition(':')[0] in module.PUBLIC_ERROR_CODES:
+                    raw_code = candidate.partition(':')[0]
                 break
         code = raw_code if isinstance(raw_code, str) and re.fullmatch('[A-Z][A-Z0-9_]{1,100}', raw_code) else 'INCREMENTAL_FAILED_' + kind.upper()
         print(json.dumps({'code':code,'error_type':kind,

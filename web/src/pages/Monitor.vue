@@ -3,8 +3,6 @@ import ModalShell from '../components/ModalShell.vue'
 import ModalClose from '../components/ModalClose.vue'
 import MonitorMessage from '../components/MonitorMessage.vue'
 import MonitorCounterpartyCard from '../components/MonitorCounterpartyCard.vue'
-import { newRequestId } from '../lib/requestId'
-import { authUserId } from '../lib/http'
 /** 屏2 · 机器人监控:开关+统计条 / 左对手×券卡片(同对手多券标「同一线程⚠」) /
  *  中聊天流(bot·对方·人工·系统气泡,券锚高亮,意图标签,点消息看链路追踪) /
  *  同页人工发送框 / 右侧在聊债券(三步进度+价格+操作) / 询价明细·导出弹窗。
@@ -19,20 +17,29 @@ import BondModal from '../components/BondModal.vue'
 import TraceModal from '../components/TraceModal.vue'
 import ImLinkBar from '../components/ImLinkBar.vue'
 import ReconcileModal from '../components/ReconcileModal.vue'
-import { imCurrent, imBoundAccount, imFeedError, imIdentity } from '../lib/imLink'
+import ManualReviewModal from '../components/ManualReviewModal.vue'
+import { imCurrent, imFeedError, imIdentity } from '../lib/imLink'
 import { useBodyScrollLock } from '../lib/useModal'
 import { monitorTradeDay, isCurrentInquiry, canResumeInquiry } from '../lib/monitorBonds'
+import { shanghaiDate } from '../lib/format'
+import { accountScopeKey, saveBlob } from '../lib/scope'
+import { botToggleConfirm, confirmAction, handoffConfirm, isImeComposing, isNearBottom, sameJsonList, shouldFollowChat, stableRowKeys, withdrawConfirm } from '../lib/uiGuards'
+import { useManualSend } from '../lib/useManualSend'
+import { useDeskPolling } from '../lib/useDeskPolling'
+import { pageHidden } from '../lib/polling'
 
-const { message } = App.useApp()
+const { message, modal } = App.useApp()
 const route = useRoute()
 const reconcileOpen=ref(false)
+const reviewOpen=ref(false)
 
 const botOn = ref(false)
 const serverBotStatus = ref('未知')
 const botStarting = ref(false)
 const stats = ref<{ k: string; v: string; d: string }[]>([])
 const cps = ref<Counterparty[]>([])
-const selCpId = ref('gl')
+// 未选定时落到第一位对手;服务端返回后按路由 ?cp= 或首位对手确定。
+const selCpId = ref('')
 const activeBond = ref('')
 const messageBondFocus = ref('')
 const tradingDay = ref(monitorTradeDay())
@@ -41,8 +48,6 @@ function expandBond(code?: string) {
   for (const current of Object.keys(openBonds)) delete openBonds[current]
   if (code !== undefined) openBonds[code] = true
 }
-const sendPhase = ref<'' | 'submitted' | 'unknown' | 'delivered' | 'failed'>('')
-const sendFail = ref('')
 const traceMsg = ref<(ChatMsg & { idx: number; cp: string }) | null>(null)
 const detailOpen = ref(false)
 const exportOpen = ref(false)
@@ -51,18 +56,15 @@ const detailRows = ref<DetailRow[]>([])
 const detailPeer = ref<Pick<Counterparty, 'id' | 'name' | 'org'> | null>(null)
 let detailRequest = 0
 const modalBond = ref<string | null>(null)
-function localDate(d:Date){return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`}
-const expFrom = ref(localDate(new Date(Date.now()-6*86400000)))
-const expTo = ref(localDate(new Date()))
+const DAY_MS = 86400000
+const expFrom = ref(shanghaiDate(new Date(Date.now()-6*DAY_MS)))
+const expTo = ref(shanghaiDate())
 const exportAllPeers=ref(false)
 const expQuick = ref<number | string | null>(7)
 
-onMounted(async () => {
-  void connectUpdates()
-  await reloadDesk()
-  if (disposed) return
-  deskTimer = setInterval(() => void reloadDesk(), 3000)
-  rawTimer = setInterval(() => void loadChat(), 1000)
+onMounted(() => {
+  startPolling()
+  if (!pageHidden()) { void connectUpdates(); void reloadDesk() }
 })
 
 const selCp = computed(() => cps.value.find(c => c.id === selCpId.value) || cps.value[0])
@@ -81,14 +83,14 @@ watch(currentBonds, syncActiveBond, { flush: 'sync' })
 const botStatus = computed(() => botStarting.value ? '启动中' : serverBotStatus.value)
 const botDot = computed(() => botStarting.value ? '#E0A030' : botOn.value ? '#3DA65E' : '#B0A69B')
 
-
-onScopeDispose(() => { if (deskTimer) clearInterval(deskTimer);if(rawTimer)clearInterval(rawTimer) })
-
 async function toggleBot() {
   if (botStarting.value) return
+  const target = !botOn.value, account = accountScope()
+  if (!await confirmAction(modal, botToggleConfirm(target))) return
+  if (disposed || botStarting.value || account !== accountScope() || botOn.value === target) return
   botStarting.value = true
   try {
-    const r = await api.botToggle(!botOn.value)
+    const r = await api.botToggle(target)
     if (!r.ok) { message.error(r.hint || '机器人状态没有修改'); return }
     await reloadDesk()
   } finally { botStarting.value = false }
@@ -190,10 +192,6 @@ const deskTitle = computed(() => {
   if (link.workbench_id) return '工作台 ' + link.workbench_id
   return link.name || '采集端'
 })
-const sendLabel = computed(() => unknownPending.value ? '待核对' : sendPhase.value === 'delivered' ? '已发送' : sendPhase.value === 'submitted' ? '已提交' : '发 送')
-
-let deskTimer: ReturnType<typeof setInterval> | null = null
-let rawTimer: ReturnType<typeof setInterval> | null = null
 let deskBusy = false
 let deskQueued=false
 let deskGeneration = 0
@@ -203,59 +201,18 @@ let counterpartiesRevision=0
 let summaryRevision=0
 const chatRevisions:Record<string,number>={}
 let lastEventRevision=0
-let updatesController:AbortController|null=null
-let updatesTimer:ReturnType<typeof setTimeout>|null=null
-const updatesState=ref('连接中')
-function stopUpdates(){
-  updatesController?.abort();updatesController=null
-  if(updatesTimer)clearTimeout(updatesTimer)
-  updatesTimer=null
-}
-async function connectUpdates(){
-  stopUpdates()
-  if(disposed)return
-  const controller=new AbortController();updatesController=controller
-  const account=accountScope()
-  try {
-    await api.negotiationUpdates(lastEventRevision,controller.signal,revision=>{
-      if(account!==accountScope()||disposed)return
-      lastEventRevision=revision;void reloadDesk()
-    },()=>{updatesState.value='实时连接';void reloadDesk()})
-  } catch(error){
-    if(!controller.signal.aborted)updatesState.value='连接中断，正在补拉'
-  } finally {
-    if(!disposed&&!controller.signal.aborted&&account===accountScope()){
-      updatesState.value='连接中断，正在补拉'
-      updatesTimer=setTimeout(()=>void connectUpdates(),1500)
-    }
-  }
-}
-function accountScope() {
-  const binding = imBoundAccount.value
-  return JSON.stringify([authUserId(), binding?.account_uid, binding?.workbench_id, binding?.version, binding?.context_id])
-}
-interface PeerDraft { text: string; revision: number; busy: boolean; attempt: { fingerprint: string; id: string } | null }
-// 草稿和幂等请求归属当前账号的对手；切换卡片只切换编辑对象。
-const drafts = reactive(new Map<string, PeerDraft>())
-const currentDraft = computed(() => drafts.get(selCp.value?.id || ''))
-const chatInput = computed({
-  get: () => currentDraft.value?.text || '',
-  set(text: string) {
-    const cp = selCp.value?.id
-    if (!cp) return
-    const draft = currentDraft.value
-    if (draft) { draft.text = text; draft.revision++ }
-    else if (text) drafts.set(cp, { text, revision: 1, busy: false, attempt: null })
-  },
-})
-const sendBusy = computed(() => !!currentDraft.value?.busy)
-watch(accountScope, () => drafts.clear(), {flush: 'sync'})
+function accountScope() { return accountScopeKey() }
+const { updatesState, connectUpdates, stopUpdates, resetUpdates, startPolling } = useDeskPolling({ reloadDesk, loadChat, accountScope,
+  disposed: () => disposed, revision: { get: () => lastEventRevision, set: value => { lastEventRevision = value } } })
+const { sendPhase, sendFail, currentDraft, chatInput, sendBusy, pendingReceipts, unknownPending, sendLabel, pollReceipts, sendChat } =
+  useManualSend({ selCp, activeBond, accountScope, disposed: () => disposed, catalogStale: () => !!imCurrent.value?.catalog_stale, loadChat, message })
+function onSendKey(event: KeyboardEvent) { if (!isImeComposing(event)) void sendChat() }
 const chatPageCursor=reactive<Record<string,string>>({})
 const chatNextCursor=reactive<Record<string,string>>({})
 async function olderChat(){const cp=selCp.value?.id;if(cp&&chatNextCursor[cp]){chatPageCursor[cp]=chatNextCursor[cp];await loadChat()}}
-async function latestChat(){const cp=selCp.value?.id;if(cp){chatPageCursor[cp]='';await loadChat()}}
-let chatInFlight:{key:string;promise:Promise<void>}|null=null
-function loadChat():Promise<void> {
+async function latestChat(){const cp=selCp.value?.id;if(cp){chatPageCursor[cp]='';chatNearBottom.value=true;await loadChat()}}
+let chatInFlight:{key:string;promise:Promise<void|false>}|null=null
+function loadChat():Promise<void|false> {
   const cp=selCp.value?.id
   if(!cp)return Promise.resolve()
   const key=JSON.stringify([cp,chatPageCursor[cp]||'',accountScope()])
@@ -274,11 +231,13 @@ async function fetchChat() {
   if (r.ok) {
     if(r.revision!=null && r.revision<(chatRevisions[cp]||0))return
     const previous=new Map((rawChatCache[cp]||[]).filter(m=>m.id).map(m=>[m.id,m]))
-    rawChatCache[cp]=r.data.map(m=>{const old=m.id?previous.get(m.id):undefined;return old && (old.revision??0)>(m.revision??0)?old:m})
+    const next=r.data.map(m=>{const old=m.id?previous.get(m.id):undefined;return old && (old.revision??0)>(m.revision??0)?old:m})
+    // 每秒轮询多数时候内容不变:保留原数组,不触发重算与滚动。
+    if(!sameJsonList(rawChatCache[cp],next))rawChatCache[cp]=next
     if(r.revision!=null)chatRevisions[cp]=r.revision
     chatNextCursor[cp]=r.nextCursor||''; imFeedError.value = ''
   }
-  else imFeedError.value = r.hint || '消息拉取失败，保留上次成功内容'
+  else { imFeedError.value = r.hint || '消息拉取失败，保留上次成功内容'; return false as const }
 }
 async function reloadDesk() {
   if (disposed)return
@@ -314,8 +273,8 @@ async function reloadDesk() {
     }
     await Promise.all([chatRequest,receiptsRequest])
     if(selCp.value?.id!==initialCp)await loadChat()
-    if (!s.ok || !c.ok) imFeedError.value = s.hint || c.hint || '刷新失败，保留上次成功内容'
-  } catch (e) { imFeedError.value = e instanceof Error ? e.message : '刷新失败' }
+    if (!s.ok || !c.ok) { imFeedError.value = s.hint || c.hint || '刷新失败，保留上次成功内容'; return false }
+  } catch (e) { imFeedError.value = e instanceof Error ? e.message : '刷新失败'; return false }
   finally { deskBusy = false;if(deskQueued&&!disposed){deskQueued=false;void reloadDesk()} }
 }
 watch([accountScope, () => selCp.value?.id], () => {
@@ -329,7 +288,7 @@ watch(accountScope, () => {
   accountGeneration++; bondRequests.clear(); pendingBondControls.clear()
   deskGeneration++; chatGeneration++
   counterpartiesRevision=0;summaryRevision=0
-  lastEventRevision=0;stopUpdates()
+  resetUpdates()
   for (const key of Object.keys(chatRevisions)) delete chatRevisions[key]
   for (const pages of [chatPageCursor, chatNextCursor, rawChatCache])
     for (const key of Object.keys(pages)) delete pages[key]
@@ -340,105 +299,21 @@ watch(accountScope, () => {
   void connectUpdates()
 })
 onScopeDispose(() => { disposed = true; deskGeneration++; chatGeneration++;stopUpdates() })
-watch(chatMsgs, async () => {
+// 只有用户本来停在底部附近、且最后一条消息变了才跟随;翻看更早消息时不打扰。
+const chatNearBottom = ref(true)
+let chatFollow = { cp: '', lastId: '' }
+function onChatScroll() { const box = chatFlow.value; if (box) chatNearBottom.value = isNearBottom(box) }
+watch(chatMsgs, async msgs => {
+  const cp = selCp.value?.id || '', last = msgs[msgs.length - 1]
+  const lastId = last ? last.id || `${last.idx}:${last.time}:${last.text}` : ''
+  const follow = shouldFollowChat({ cpChanged: cp !== chatFollow.cp, browsingOlder: !!chatPageCursor[cp],
+    nearBottom: chatNearBottom.value, previousLastId: chatFollow.lastId, nextLastId: lastId })
+  chatFollow = { cp, lastId }
+  if (!follow) return
   await nextTick()
   const box = chatFlow.value
-  if (box) box.scrollTop = box.scrollHeight
+  if (box) { box.scrollTop = box.scrollHeight; chatNearBottom.value = true }
 })
-
-watch(chatInput, (val) => {
-  if (!val) return
-  if (sendPhase.value === 'delivered' || sendPhase.value === 'failed') {
-    sendPhase.value = ''
-    sendFail.value = ''
-  }
-})
-
-interface SendOrigin { cp:string; bond:string; account:string; draft:string; revision:number; requestId:string; status?:string }
-const pendingReceipts = reactive(new Map<string, SendOrigin>())
-const unknownPending=computed(()=>selCp.value?.bonds.some(b=>b.commandState==='UNKNOWN')||[...pendingReceipts.values()].some(origin=>origin.account===accountScope()&&origin.cp===selCp.value?.id&&origin.status==='unknown'))
-let receiptBusy = false
-async function pollReceipts() {
-  if (receiptBusy || disposed) return
-  receiptBusy = true
-  try {
-    for (const [cmdId, origin] of pendingReceipts) {
-      if (origin.account !== accountScope()) { pendingReceipts.delete(cmdId); continue }
-      const draft = drafts.get(origin.cp)
-      const ownsAttempt = () => origin.account === accountScope() && draft?.attempt?.id === origin.requestId
-      const current = () => !disposed && ownsAttempt() && origin.cp === selCp.value?.id
-      try {
-        const rec = await api.imReceipt(cmdId)
-        if (disposed || origin.account !== accountScope()) return
-        if (!rec.ok || (rec.data.cmd_id && rec.data.cmd_id !== cmdId)) {
-          if (current()) { sendPhase.value = 'submitted'; sendFail.value = rec.hint || '回执暂不可读，等待确认' }
-          continue
-        }
-        origin.status=rec.data.status
-        if (rec.data.status === 'delivered' || rec.data.status === 'sent') {
-          pendingReceipts.delete(cmdId)
-          const visible = current()
-          if (draft && ownsAttempt()) {
-            draft.attempt = null
-            if (draft.revision === origin.revision && draft.text === origin.draft) draft.text = ''
-          }
-          if (visible) { sendPhase.value = 'delivered'; sendFail.value = ''; await loadChat() }
-        } else if (['failed','cancelled','expired'].includes(rec.data.status)) {
-          pendingReceipts.delete(cmdId)
-          if (current()) { sendPhase.value = 'failed'; sendFail.value = rec.data.reason || '发送被拒绝、取消或过期' }
-          if (draft && ownsAttempt()) draft.attempt = null
-        } else if(rec.data.status==='unknown') {
-          if(current()){sendPhase.value='unknown';sendFail.value='结果未知，请核对未决指令；不会自动重发'}
-        } else if (current()) { sendPhase.value = 'submitted'; sendFail.value = '已提交，还没有采集端回执' }
-      } catch (e) {
-        if (current()) { sendPhase.value = 'submitted'; sendFail.value = e instanceof Error ? e.message : '回执读取失败，等待确认' }
-      }
-    }
-  } finally { receiptBusy = false }
-}
-async function sendChat() {
-  const draft = currentDraft.value, cp = selCp.value?.id
-  const t = draft?.text.trim()
-  if (!draft || !cp || !t || draft.busy || unknownPending.value || imCurrent.value?.catalog_stale) return
-  const origin = { cp, bond:activeBond.value, account:accountScope(), draft:draft.text, revision:draft.revision, requestId:'' }
-  const stillCurrent = () => !disposed && origin.account === accountScope() && draft === currentDraft.value
-  const fingerprint = JSON.stringify([origin.cp, origin.bond, origin.account, t])
-  draft.busy = true
-  sendFail.value = ''
-  try {
-    if (draft.attempt?.fingerprint !== fingerprint) draft.attempt = { fingerprint, id:newRequestId() }
-    const requestId = draft.attempt.id
-    origin.requestId=requestId
-    const r = await api.monitorSend(origin.cp, origin.bond, t, requestId)
-    if (!disposed && origin.account === accountScope() && drafts.get(cp) === draft && r.ok && r.data?.cmd_id) pendingReceipts.set(r.data.cmd_id, origin)
-    if (!stillCurrent()) return
-    const blocked = !!r.blocked || !!r.data?.blocked
-    const localHit = /成交|按这个价做|我们要了|\bdone\b/i.test(t)
-    if (blocked || (localHit && r.ok && !r.data?.cmd_id)) {
-      message.warning('触发成交词 · 红线闸拦截,消息未发送(本系统仅询价，不支持成交)')
-      sendPhase.value = ''
-      return
-    }
-    if (!r.ok) {
-      message.error(r.hint || '未发送')
-      return
-    }
-    if (r.data?.cmd_id) {
-      sendPhase.value = 'submitted'
-      await pollReceipts()
-      return
-    }
-    message.error('没有发出去')
-    sendPhase.value = 'failed'
-    sendFail.value = '没有发出去'
-  } catch (e) {
-    if (!stillCurrent()) return
-    sendPhase.value = 'failed'
-    sendFail.value = e instanceof Error ? e.message : '失败'
-  } finally {
-    draft.busy = false
-  }
-}
 
 function pauseSession(memberId?: string) { return changeHandoff('pause', memberId) }
 function resumeSession(memberId?: string) { return changeHandoff('resume', memberId) }
@@ -451,8 +326,31 @@ async function changeHandoff(action: 'pause' | 'resume', memberId?: string) {
   message.success(pause ? '已接管该券子会话；接收与分析继续' : '已恢复本券对手发送；旧候选不补发，由最新事实重新判断')
   await reloadDesk()
 }
-async function widenFloor(code: string) {
+function explainFloorChange(code: string) {
   message.info(`${code} 请先停止本轮并完成对账，再到意向询价页调整底价、重新预览确认。`)
+}
+function handoffScope(memberId?: string) {
+  const bonds = selCp.value?.bonds || []
+  const bond = memberId ? bonds.find(b => b.sessionId === memberId) : bonds.find(b => b.code === activeBond.value)
+  const peer = selCp.value?.name || '当前对手'
+  return bond ? `与「${peer}」的「${bond.name}」单券子会话` : `与「${peer}」当前选中债券的单券子会话`
+}
+async function confirmPause(memberId?: string) {
+  const account = accountScope(), peer = selCp.value?.id, code = activeBond.value
+  const id = memberId || selCp.value?.bonds.find(b => b.code === code)?.sessionId
+  if (!id) { message.warning('请先选择需要接管的单券子会话'); return }
+  if (!await confirmAction(modal, handoffConfirm(handoffScope(id)))) return
+  if (disposed || account !== accountScope() || peer !== selCp.value?.id || (!memberId && code !== activeBond.value)
+    || !selCp.value?.bonds.some(b => b.sessionId === id)) return
+  await pauseSession(id)
+}
+async function confirmWithdraw(b: CpBond) {
+  const account = accountScope(), peer = selCp.value?.id
+  const { code, groupId } = b
+  if (!code || !await confirmAction(modal, withdrawConfirm(b.name))) return
+  if (disposed || account !== accountScope() || peer !== selCp.value?.id
+    || !selCp.value?.bonds.some(bond => bond.code === code && bond.groupId === groupId)) return
+  await markBond(code, '已撤价', groupId)
 }
 async function markBond(code: string, status: string,groupId?:string) {
   const gid=groupId||selCp.value?.bonds.find(b=>b.code===code)?.groupId
@@ -476,6 +374,7 @@ function openTrace(m: ChatMsg & { idx: number; cp: string }) { traceMsg.value = 
 
 /* ---- 右:在聊债券 ---- */
 const STEPS = ['待询价', '询价中', '转人工']
+const STEP_COLORS = ['#8F6412', '#1E5FB4', '#B01C24']
 function toggleBond(name: string) {
   messageBondFocus.value = ''
   expandBond(activeBond.value === name && openBonds[name] ? undefined : name)
@@ -497,14 +396,15 @@ async function openDetail() {
   detailRows.value = r.data
   detailOpen.value = true
 }
+const detailKeys = computed(() => stableRowKeys(detailRows.value.map(d => [d.date, d.code, d.dir].join('|'))))
 const DETAIL_COLS = ['剩余期限', '我方交易方向', '中债估值', '对方最终报价', '对方报量(万)', '我方底价', '我方报量(万)', '距底价价差', '我方交易员', '投资经理']
 const EXP_QUICK = [['近 7 天', 7], ['近 30 天', 30], ['本月', 'month'], ['全部', 'all']] as [string, number | string][]
 function setExpRange(k: number | string) {
-  const to = new Date(), from = new Date()
-  if (k === 'month') from.setDate(1)
-  else if (k === 'all') from.setFullYear(from.getFullYear() - 1)
-  else from.setDate(from.getDate() - (k as number) + 1)
-  expQuick.value = k; expFrom.value = localDate(from); expTo.value = localDate(to)
+  const to = shanghaiDate()
+  const from = k === 'month' ? to.slice(0, 8) + '01'
+    : k === 'all' ? String(Number(to.slice(0, 4)) - 1) + to.slice(4)
+    : shanghaiDate(new Date(Date.now() - ((k as number) - 1) * DAY_MS))
+  expQuick.value = k; expFrom.value = from; expTo.value = to
 }
 async function doExport() {
   try {
@@ -513,8 +413,7 @@ async function doExport() {
     if (!target) { message.warning('请选择对手或明确勾选全部对手'); return }
     const file=await api.exportMonitor(expFrom.value, expTo.value, target)
     if (disposed || !exportOpen.value || scope !== accountScope() || (target.scope === 'single' && target.peer !== selCp.value?.id)) return
-    const url=URL.createObjectURL(file.blob);const link=document.createElement('a')
-    link.href=url;link.download=file.filename;document.body.appendChild(link);link.click();link.remove();URL.revokeObjectURL(url)
+    saveBlob(file.blob,file.filename)
     message.success('已导出本人记录')
   } catch(e) {message.error(e instanceof Error ? e.message : '导出失败')}
 }
@@ -533,6 +432,7 @@ function onJump(cpId: string, bondName: string) {
   <main class="monitor fade-up">
     <ImLinkBar :show-address-book-details="false" />
     <ReconcileModal :open="reconcileOpen" @close="reconcileOpen=false" @resolved="reloadDesk" />
+    <ManualReviewModal :open="reviewOpen" @close="reviewOpen=false" @resolved="reloadDesk" />
     <!-- 统计条 -->
     <section class="hero">
       <div class="hero-glow" />
@@ -543,7 +443,7 @@ function onJump(cpId: string, bondName: string) {
         </div>
         <div class="hero-line">
           <span class="desk">{{ deskTitle }}</span>
-          <div class="bot-sw" :class="{ on: botOn }" @click="toggleBot"><span class="knob" /></div>
+          <button type="button" role="switch" class="bot-sw" :class="{ on: botOn }" :aria-checked="botOn" aria-label="机器人自动发送总开关" :disabled="botStarting" @click="toggleBot"><span class="knob" /></button>
         </div>
         <div class="hero-note">授权内询价 · 停止发送仍继续接收与分析 · 不支持成交 · {{ updatesState }}</div>
       </div>
@@ -575,9 +475,10 @@ function onJump(cpId: string, bondName: string) {
           <button class="hd-btn primary" @click="openDetail">询价明细</button>
           <button class="hd-btn" @click="exportAllPeers = false; exportOpen = true">导出记录</button>
           <button class="hd-btn" @click="reconcileOpen = true">核对未决指令</button>
+          <button class="hd-btn" data-testid="manual-review-open" title="解析失败待人工、隔离与暂存入站" @click="reviewOpen = true">人工处理</button>
         </div>
         <div class="chat-tip">原文收到后立即显示，识券与价量随后更新。切换右侧债券可聚焦对应消息；尚未识别或涉及其他券的原文仍保留。</div>
-        <div ref="chatFlow" class="chat-flow">
+        <div ref="chatFlow" class="chat-flow" @scroll.passive="onChatScroll">
           <div class="chat-pages"><button class="hd-btn" :disabled="!chatNextCursor[selCpId]" @click="olderChat">更早50条</button><button v-if="chatPageCursor[selCpId]" class="hd-btn" @click="latestChat">回到最新消息</button></div>
           <MonitorMessage v-for="m in chatMsgs" :key="m.id || m.idx" :m="m" :text="shownText(m.text)"
             :focused-bond="messageBondFocus || activeBond" @trace="openTrace(m)" @focus="focusBond" />
@@ -608,8 +509,8 @@ function onJump(cpId: string, bondName: string) {
               <div class="steps">
                 <div class="steps-line" />
                 <div v-for="(sname, i) in STEPS" :key="i" class="step-node">
-                  <span class="sdot" :style="{ background: i <= b.step ? ['#8F6412','#1E5FB4','#B01C24'][i] : 'rgba(176, 28, 36,.15)', boxShadow: i === b.step ? '0 0 10px ' + ['#8F6412','#1E5FB4','#B01C24'][i] : 'none' }" />
-                  <span class="slabel" :style="{ color: i <= b.step ? ['#8F6412','#1E5FB4','#B01C24'][i] : '#A89C90', fontWeight: i === b.step ? 700 : 400 }">{{ sname }}</span>
+                  <span class="sdot" :style="{ background: i <= b.step ? STEP_COLORS[i] : 'rgba(176, 28, 36,.15)', boxShadow: i === b.step ? '0 0 10px ' + STEP_COLORS[i] : 'none' }" />
+                  <span class="slabel" :style="{ color: i <= b.step ? STEP_COLORS[i] : '#A89C90', fontWeight: i === b.step ? 700 : 400 }">{{ sname }}</span>
                 </div>
               </div>
               <div class="rb-grid" data-testid="trade-board">
@@ -627,10 +528,10 @@ function onJump(cpId: string, bondName: string) {
                 <div class="rb-cap"><span>{{ b.used == null ? '让价空间使用情况未知' : `让价空间已用 ${b.used}%` }}</span><span>底价不入对话</span></div>
               </div>
               <div class="rb-actions">
-                <button class="rba primary" :disabled="!b.sessionId" @click="pauseSession(b.sessionId)">人工介入</button>
+                <button class="rba primary" :disabled="!b.sessionId" @click="confirmPause(b.sessionId)">人工介入</button>
                 <button class="rba" :disabled="!b.sessionId" @click="resumeSession(b.sessionId)">交回机器</button>
-                <button class="rba"  :disabled="!b.code" @click="widenFloor(b.code || '')">重新确认底价</button>
-                <button class="rba"  :disabled="!b.code" title="停止该券组后续发送；此操作不会向对手发送撤价消息" @click="markBond(b.code || '', '已撤价',b.groupId)">主动撤价</button>
+                <button class="rba"  :disabled="!b.code" title="说明底价调整流程；不会修改底价" @click="explainFloorChange(b.code || '')">如何调整底价</button>
+                <button class="rba"  :disabled="!b.code" title="停止该券组后续发送；此操作不会向对手发送撤价消息" @click="confirmWithdraw(b)">主动撤价</button>
                 <button class="rba" data-testid="bond-negotiation-toggle"
                   :disabled="!b.sessionId || b.memberSendAllowed == null || bondControlBusy(b) || (b.memberSendAllowed === false && b.groupState === 'HANDOFF')"
                   :title="b.memberSendAllowed === false ? '沿用本券原会话、报价及谈价进度；不重发旧指令' : '只暂停与当前对手的本券谈价，其他债券和对手不受影响'"
@@ -662,7 +563,7 @@ function onJump(cpId: string, bondName: string) {
               <th class="dm-sr">最终状态</th>
             </tr></thead>
             <tbody>
-              <tr v-for="(d, i) in detailRows" :key="i">
+              <tr v-for="(d, i) in detailRows" :key="detailKeys[i]">
                 <td class="dm-sl0 mono muted">{{ d.date }}</td>
                 <td class="dm-sl1"><span class="dm-name" @click="openBondModal(d.code)">{{ d.name }}</span></td>
                 <td class="muted">{{ d.term }}</td>
@@ -713,8 +614,8 @@ function onJump(cpId: string, bondName: string) {
        不能放回 .monitor 里——.monitor 带 fade-up 动画留下 transform,
        会给 position:fixed 造包含块,浮条就不再相对视口定位了。 -->
   <div class="manual-dock">
-    <button type="button" class="manual-tag" @click="pauseSession()">人工介入</button>
-    <input v-model="chatInput" class="send-input" placeholder="人工回复将接管该对手线程所有券；本系统不支持成交" :disabled="!selCp || !!imCurrent?.catalog_stale" @keydown.enter="sendChat" />
+    <button type="button" class="manual-tag" @click="confirmPause()">人工介入</button>
+    <input v-model="chatInput" class="send-input" placeholder="人工回复将接管该对手线程所有券；本系统不支持成交" :disabled="!selCp || !!imCurrent?.catalog_stale" @keydown.enter="onSendKey" />
     <button class="btn-primary send-btn" :disabled="!chatInput.trim() || sendBusy || unknownPending || !!imCurrent?.catalog_stale" @click="sendChat">{{ sendLabel }}</button>
     <span v-if="sendFail" class="send-fail">{{ sendFail }}</span>
   </div>
@@ -736,7 +637,9 @@ function onJump(cpId: string, bondName: string) {
 .bot-status .dot { width: 9px; height: 9px; border-radius: 50%; }
 .bot-status .dot.pulse { animation: dotPulse 2s ease-out infinite; }
 .desk { font-weight: 700; font-size: 16px; }
-.bot-sw { cursor: pointer; width: 34px; height: 18px; border-radius: 999px; position: relative; transition: all .3s; background: rgba(255,255,255,.3); }
+.bot-sw { cursor: pointer; width: 34px; height: 18px; border: 0; padding: 0; border-radius: 999px; position: relative; transition: all .3s; background: rgba(255,255,255,.3); }
+.bot-sw:disabled { cursor: progress; opacity: .7; }
+.bot-sw:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 .bot-sw.on { background: #3DA65E; box-shadow: 0 0 14px rgba(61,166,94,.7); }
 .bot-sw .knob { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: left .3s; box-shadow: 0 1px 4px rgba(0,0,0,.3); }
 .bot-sw.on .knob { left: 18px; }

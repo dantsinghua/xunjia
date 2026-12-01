@@ -43,10 +43,11 @@ def test_channel_enable_migrates_only_legacy_missing_schedule_once(installation,
         for key in ('site_id', 'queue', 'public_key', 'operators')}))
     monkeypatch.setattr(enable, 'current_bundle', lambda prefix, current: Path(case.config['base_bundle']))
     enable.enable(case.prefix, channel)
+    # Automatic upgrades are opt-in: a missing choice becomes disabled, explicit choices are kept.
     assert schedule(case.store)['enabled'] is (True if explicit is None else explicit)
     assert case.store.get('schedule')['enabled'] is (True if explicit is None else explicit)
     if explicit is None:
-        assert case.store.get('migration:schedule-default-v1')['applied'] is True
+        assert case.store.get('migration:schedule-default-v3')['applied'] is True
     case.store.set('schedule', dict(enabled=False, owner='operator'))
     enable.enable(case.prefix, channel)
     assert schedule(case.store)['enabled'] is False, 'Repeated enable cannot override explicit opt-out'
@@ -105,7 +106,7 @@ def test_download_only_unknown_closes_only_after_both_executors_are_proven_gone(
 
 @pytest.mark.parametrize('failure', [False, True])
 def test_fresh_install_requires_control_install_and_health_before_success(tmp_path, monkeypatch, failure):
-    from tests.developer.test_fresh_install_impl import fixture
+    from tests.developer.test_fresh_install_impl import fixture, apply
     import install_upgrade_control
     from deploy import install_upgrade_control as packaged
     from common import DeployError
@@ -123,10 +124,10 @@ def test_fresh_install_requires_control_install_and_health_before_success(tmp_pa
     monkeypatch.setattr(packaged, 'install', install)
     if failure:
         with pytest.raises(DeployError):
-            fresh.run_fresh_install(manager, apply=True)
+            apply(fresh, manager)
         assert not manager.service.active(), 'Failed fresh control setup must not report a completed install'
     else:
-        result = fresh.run_fresh_install(manager, apply=True)
+        result = apply(fresh, manager)
         assert result['status'] == 'fresh_running_verified'
     assert len(calls) == 1, 'Full installation completion must include the standalone control service'
 

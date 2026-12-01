@@ -11,6 +11,7 @@ from deploy import fresh_install as fresh
 
 
 DSN = 'oceanbase://synthetic:synthetic-only@127.0.0.1:2881/xunjia_business'
+CONFIRM = 'xunjia_business@127.0.0.1'
 
 
 class DatabaseDouble:
@@ -21,6 +22,7 @@ class DatabaseDouble:
         self.closed = False
         self.timeout = timeout
         self.qa_created_at = None
+        self.populated = set()
 
     def cursor(self):
         connection = self
@@ -53,6 +55,8 @@ class DatabaseDouble:
                 elif 'information_schema.TABLES' in sql:
                     self.rows = [{'TABLE_NAME': name, 'TABLE_TYPE': kind}
                                  for name, kind in sorted(connection.objects.items())]
+                elif sql.startswith('SELECT 1 AS present FROM '):
+                    self.rows = [{'present': 1}] if sql.split('`')[-2] in connection.populated else []
                 elif sql.startswith('SELECT @@SESSION.FOREIGN_KEY_CHECKS'):
                     self.rows = [{'enabled': 1}]
                 elif sql.startswith('DROP TABLE'):
@@ -130,15 +134,15 @@ def test_apply_drops_all_nine_old_tables_and_creates_core_and_qa_tables(tmp_path
     monkeypatch.setattr(database, 'require_service_stopped', stopped.append)
     monkeypatch.setattr(database, 'schema_health', lambda repository: {'ready': True})
     result = database.run_fresh({'XUNJIA_DATABASE_URL': DSN}, tmp_path / 'apply', apply=True,
-                               connect=lambda **_: connection)
+                               connect=lambda **_: connection, confirm_drop=CONFIRM)
     assert len(stopped) == 2
     assert result['status'] == 'FRESH_SCHEMA_VERIFIED'
     assert result['history_preserved'] is False
-    assert len(database.TABLES) == 16
+    assert len(database.TABLES) == 17
     assert set(connection.objects) == set(database.TABLES) | {'xj2_qa_session','xj2_qa_turn','xj2_qa_meta','xj2_qa_import'}
     assert connection.qa_created_at is not None
     ddl = [sql for sql, _ in connection.sql if sql.startswith(('DROP ', 'CREATE '))]
-    assert len(ddl) == 29
+    assert len(ddl) == 30
     assert all('`xunjia_business`.' in sql for sql in ddl)
     assert all('deposit' not in sql.lower() for sql, _ in connection.sql)
 
@@ -148,7 +152,8 @@ def test_timeout_persists_unknown_without_retry_and_blocks_new_evidence(tmp_path
     monkeypatch.setattr(database, 'require_service_stopped', lambda _: None)
     evidence = tmp_path / 'failed'
     with pytest.raises(database.UpgradeError, match='DDL_OUTCOME_UNKNOWN'):
-        database.run_fresh({'XUNJIA_DATABASE_URL': DSN}, evidence, apply=True, connect=lambda **_: connection)
+        database.run_fresh({'XUNJIA_DATABASE_URL': DSN}, evidence, apply=True, connect=lambda **_: connection,
+                           confirm_drop=CONFIRM)
     journal = json.loads((evidence / 'ddl-journal.json').read_text())
     assert journal['status'] == 'UNKNOWN' and journal['steps'][0]['status'] == 'UNKNOWN'
     assert len([sql for sql, _ in connection.sql if sql.startswith('DROP ')]) == 1
@@ -187,11 +192,12 @@ def test_database_check_and_apply_use_distinct_evidence_and_common_replay_fence(
         assert script == 'database_upgrade.py'
         target = Path(arguments[arguments.index('--evidence') + 1])
         calls.append(target)
+        confirm = arguments[arguments.index('--confirm-drop') + 1] if '--confirm-drop' in arguments else None
         database.run_fresh({'XUNJIA_DATABASE_URL': DSN}, target, apply='--apply' in arguments,
-                           connect=lambda **_: DatabaseDouble())
+                           connect=lambda **_: DatabaseDouble(), confirm_drop=confirm)
     monkeypatch.setattr(fresh, 'child_step', child)
     fresh.database_step(manager, tmp_path, False)
-    fresh.database_step(manager, tmp_path, True)
+    fresh.database_step(manager, tmp_path, True, {'confirm_drop': CONFIRM, 'backup_proof': None})
     assert calls[0] != calls[1] and calls[0].parent == calls[1].parent
 
 
@@ -205,12 +211,14 @@ def test_separate_fresh_invocations_share_unknown_database_fence(tmp_path, monke
         def connect(**kwargs):
             connected.append(True)
             return DatabaseDouble(timeout=True)
-        database.run_fresh({'XUNJIA_DATABASE_URL': DSN}, target, apply=True, connect=connect)
+        database.run_fresh({'XUNJIA_DATABASE_URL': DSN}, target, apply=True, connect=connect,
+                           confirm_drop=arguments[arguments.index('--confirm-drop') + 1])
     monkeypatch.setattr(fresh, 'child_step', child)
+    consent = {'confirm_drop': CONFIRM, 'backup_proof': None}
     with pytest.raises(database.UpgradeError, match='DDL_OUTCOME_UNKNOWN'):
-        fresh.database_step(manager, tmp_path / 'first-operation', True)
+        fresh.database_step(manager, tmp_path / 'first-operation', True, consent)
     with pytest.raises(database.UpgradeError, match='PREVIOUS_DDL_REQUIRES_READONLY_RECONCILIATION'):
-        fresh.database_step(manager, tmp_path / 'second-operation', True)
+        fresh.database_step(manager, tmp_path / 'second-operation', True, consent)
     assert len(connected) == 1
     assert calls[0] != calls[1] and calls[0].parent == calls[1].parent
 
@@ -312,7 +320,7 @@ def test_fresh_runtime_step_requires_local_new_site_config_validation(tmp_path, 
 
 
 @pytest.mark.parametrize('database_timeout', [False, True])
-def test_fresh_apply_order_and_no_old_restart_after_uncertain_database(tmp_path, monkeypatch, database_timeout):
+def test_fresh_apply_order_and_no_old_restart_after_uncertain_database(tmp_path, monkeypatch, request, database_timeout):
     prefix = tmp_path / 'site'
     prefix.mkdir()
     (prefix / 'old-state').write_text('old synthetic state')
@@ -345,14 +353,23 @@ def test_fresh_apply_order_and_no_old_restart_after_uncertain_database(tmp_path,
         def check_health(self, current, values): events.append('health')
     manager = Manager()
     manager.prefix, manager.bundle = prefix, bundle
-    monkeypatch.setattr(fresh, 'plan', lambda _: ({'build_id': 'synthetic'}, {}, original, 'fingerprint'))
-    monkeypatch.setattr(fresh, 'config_fingerprint', lambda _: 'fingerprint')
+    monkeypatch.setattr(fresh, 'plan', lambda _: ({'build_id': 'synthetic'}, {'XUNJIA_DATABASE_URL': DSN},
+                                                  original, {}))
+    monkeypatch.setattr(fresh, 'config_fingerprint', lambda _: {})
+    proof = tmp_path / 'operator-backup.sql.gz'
+    proof.write_bytes(b'synthetic verified backup artifact')
+    from tests.developer.test_fresh_install_impl import _fixture_restore_receipt
+    receipt = _fixture_restore_receipt(proof, CONFIRM)
+    request.addfinalizer(receipt.stop)
+    receipt.start()
     monkeypatch.setattr(fresh, 'require_system', lambda: None)
     monkeypatch.setattr(fresh, 'verify_port', lambda *args: None)
     monkeypatch.setattr(fresh, 'runtime_check', lambda *args: events.append('runtime'))
     monkeypatch.setattr(fresh, 'verify_service', lambda _: events.append('service-identity'))
-    def database_step(manager, evidence, apply):
+    def database_step(manager, evidence, apply, consent=None):
         assert not manager.service.running
+        if apply:
+            assert consent['confirm_drop'] == CONFIRM and consent['backup_proof']['path'] == str(proof)
         events.append('database-apply' if apply else 'database-check')
         if apply and database_timeout:
             raise fresh.DeployError('FRESH_CHILD_FAILED', 'database-apply')
@@ -377,7 +394,7 @@ def test_fresh_apply_order_and_no_old_restart_after_uncertain_database(tmp_path,
     monkeypatch.setattr(install_upgrade_control, 'install', control_ready)
     if database_timeout:
         with pytest.raises(fresh.DeployError, match='FRESH_INSTALL_FAILED'):
-            fresh.run_fresh_install(manager, apply=True)
+            fresh.run_fresh_install(manager, apply=True, confirm_drop=CONFIRM, backup_proof=proof)
         assert events == ['stop', 'install', 'runtime', 'database-check', 'database-apply', 'stop']
         assert not manager.service.running
         assert (prefix / 'new-state').is_file() and not (prefix / 'old-state').exists()
@@ -386,7 +403,9 @@ def test_fresh_apply_order_and_no_old_restart_after_uncertain_database(tmp_path,
         report = json.loads(next(tmp_path.glob('.xunjia-fresh-evidence-*/result.json')).read_text())
         assert report['phase'] == 'FAILED_STOPPED' and report['database_started'] is True
     else:
-        result = fresh.run_fresh_install(manager, apply=True)
+        result = fresh.run_fresh_install(manager, apply=True, confirm_drop=CONFIRM, backup_proof=proof)
         assert events == ['stop', 'install', 'runtime', 'database-check', 'database-apply', 'control-ready', 'service-identity', 'unit', 'start', 'health', 'enable']
-        assert result['old_prefix_removed'] is True and manager.service.running
+        assert result['old_prefix_removed'] is False and manager.service.running
         assert not list(tmp_path.glob('.xunjia-old-*'))
+        kept = Path(result['old_prefix_quarantined'])
+        assert kept.parent == prefix / 'state/quarantine' and (kept / 'old-state').is_file()

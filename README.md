@@ -2,7 +2,7 @@
 
 面向企业内网的五人询价工作台：一人一个企点账号，业务数据本人可见，公共行情共享。机器人在交易员确认批次、方向、量和策略后询价谈价；达到目标或触发停止条件转人工，不执行成交。
 
-正式后端为 `server.app:create_app`，固定使用 `server/negotiation` V2.2核心及15张 `xj2_*` 表；前端为 `web/`。原文先显示，A解析事实与B生成回复分阶段执行。旧 mock 服务及造数种子已删除。测试使用注入的合成数据和隔离服务，生产代码不补造行情、余额、授信或issuer资料。
+正式后端为 `server.app:create_app`，固定使用 `server/negotiation` V2.2核心及 `server/negotiation/schema.py` 中 `TABLES` 列出的17张 `xj2_*` 表（权威来源；`sql/oceanbase/001_xunjia_schema_mysql.sql` 由 `scripts/export_oceanbase_schema.py --write` 生成，已有库由增量升级在停服边界按 006/007 迁移与行情索引幂等升级，见 [deploy/INSTALL.md](deploy/INSTALL.md)）；前端为 `web/`。原文先显示，A解析事实与B生成回复分阶段执行。旧 mock 服务及造数种子已删除。测试使用注入的合成数据和隔离服务，生产代码不补造行情、余额、授信或issuer资料。
 
 - [当前部署与配置](docs/implementation/deployment.md)
 - [麒麟aarch64离线包安装、更新及回滚](deploy/INSTALL.md)

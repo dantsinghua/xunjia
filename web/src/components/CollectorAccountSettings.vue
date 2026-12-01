@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, type CollectorCatalog, type CollectorContacts, type CollectorSelection } from '../api'
 import { applyCollectorSelection, clearImAccount, buildOrgTree, imBoundAccount, imTarget, orgReadNotice, selectImTarget } from '../lib/imLink'
 import OrgTree from './OrgTree.vue'
+import { shanghaiStamp } from '../lib/format'
 
 const props = withDefaults(defineProps<{ autoLoad?: boolean }>(), { autoLoad: true })
 const emit = defineEmits<{ saved: []; availability: [boolean]; institution: [boolean] }>()
@@ -33,7 +34,7 @@ const orgTree = computed(() => buildOrgTree(preview.value?.org))
 function samePair(a: { workbench_id: string; account_uid: string } | null | undefined, b: typeof a): boolean {
   return !!a && !!b && a.workbench_id === b.workbench_id && a.account_uid === b.account_uid
 }
-function when(value?: number | null) { return value ? new Date(value * 1000).toLocaleString() : '未提供更新时间' }
+function when(value?: number | null) { return shanghaiStamp(value, '未提供更新时间') }
 function changedWorkbench() { accountUid.value = ''; changedAccount() }
 function changedAccount() { actionRequest++; syncPending.value = false; preview.value = null; notice.value = ''; error.value = '' }
 async function load(refresh = false, silent = false) {

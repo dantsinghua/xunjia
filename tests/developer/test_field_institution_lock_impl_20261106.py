@@ -109,7 +109,7 @@ def test_changed_settings_candidate_uses_separate_state_lock_and_retires_binding
     runtime = InstitutionRuntime(store, TransportRouter({}), config, state)
     runtime.background_enabled = False
     result = runtime.settings_save('owner', {'base_url': 'https://changed.invalid',
-        'expected_revision': hashlib.sha256(config.read_bytes()).hexdigest()})
+        'expected_revision': hashlib.sha256(config.read_bytes()).hexdigest(), 'config_yaml':json.dumps({'key':runtime.auth.key,'sm4_key':runtime.auth.sm4_key.decode('utf8')})})
     assert result['saved'] is True
     assert runtime.config['base_url'] == 'https://changed.invalid'
     assert store.binding_for('owner') is None

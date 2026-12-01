@@ -72,8 +72,10 @@ def test_invalid_config_or_revision_is_rejected_without_partial_writes(mq,change
     assert files(mq)==before and 'synthetic-secret' not in response.text and 'private@' not in response.text
 
 def test_signed_in_workspace_can_replace_shared_connection_with_explicit_reset(mq):
+    # Replacing the shared connection is maintainer-only; another maintainer's save resets every workspace.
+    mq['monkeypatch'].setenv('XUNJIA_DIFY_MAINTAINERS',OWNER+',other-owner')
     token=mq['app'].state.auth.issue_token(AuthUser('other-owner','other-owner'));headers={'Authorization':'Bearer '+token}
-    response=mq['api'].put('/api/im/mq-config',headers=headers,json=body(mq,base_url='https://other.invalid'))
+    response=mq['api'].put('/api/im/mq-config',headers=headers,json=body(mq,base_url='https://other.invalid', config_yaml=json.dumps({'key':AUTH.key,'sm4_key':AUTH.sm4_key.decode('utf8')})))
     assert response.status_code==200,response.text
     assert response.json()['data']['reset'] and response.json()['data']['base_url']=='https://other.invalid'
     assert mq['repository'].binding_for(OWNER) is None
@@ -163,7 +165,7 @@ def test_existing_unknown_is_retained_and_adapter_retired_on_explicit_connection
     with adapter.store.db() as db:
         seq=db.execute("INSERT INTO fg_download(scope,state,name,blob,code) VALUES(?,'UNKNOWN','original.bin',?,'FILE_GATEWAY_HTTP_ERROR')",(adapter.store.scope,blob)).lastrowid
         before=tuple(db.execute('SELECT * FROM fg_download WHERE seq=?',(seq,)).fetchone())
-    request=body(mq,base_url='https://new.invalid')
+    request=body(mq,base_url='https://new.invalid', config_yaml=json.dumps({'key':AUTH.key,'sm4_key':AUTH.sm4_key.decode('utf8')}))
     if change_key:
         new=GatewayAuth('changed-synthetic-key',AUTH.sm4_key);mq['wire'].accepted_auth.append(new)
         request=body(mq,config_yaml='key: '+new.key+'\nsm4_key: '+SM4+'\n')
@@ -179,12 +181,13 @@ def test_existing_unknown_is_retained_and_adapter_retired_on_explicit_connection
     assert mq['runtime'].config['base_url']==(BASE if change_key else 'https://new.invalid')
 
 
-def test_sm4_rotation_starts_fresh_without_old_binding_or_credential_disclosure(mq):
+def test_sm4_rotation_preserves_binding_without_credential_disclosure(mq):
+    previous_binding = mq['repository'].binding_for(OWNER)
     revision=status(mq)['revision'];new=GatewayAuth(KEY,b'fedcba9876543210');mq['wire'].accepted_auth.append(new)
     response=mq['api'].put('/api/im/mq-config',json=body(mq,config_yaml='key: '+KEY+'\nsm4_key: fedcba9876543210\n'))
     assert response.status_code==200,response.text
-    assert response.json()['data']['reset'] and status(mq)['revision']!=revision
-    assert mq['runtime'].auth==new and mq['repository'].binding_for(OWNER) is None
+    assert response.json()['data']['reset'] is False and status(mq)['revision']!=revision
+    assert mq['runtime'].auth==new and mq['repository'].binding_for(OWNER) == previous_binding and previous_binding is not None
     assert 'fedcba9876543210' not in response.text and KEY not in response.text
 
 

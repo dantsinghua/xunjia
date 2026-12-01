@@ -20,5 +20,5 @@ def test_failed_inbox_is_visible_only_to_owner_without_exception_secrets(tmp_pat
         assert a['data']['components'][0]['failures']==1
         assert b['data']['components']==[]
         assert 'SHOULD-NOT-LEAK' not in str(a)+str(b)+caplog.text
-        health=client.get('/api/health').json()['data']
+        health=client.get('/api/health',headers={'Authorization':'Bearer '+app.state.auth.issue_token(AuthUser('a','A'))}).json()['data']
         assert health['database_ready'] and not health['automation_configured']

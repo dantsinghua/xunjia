@@ -7,7 +7,7 @@ defineProps<{ busy: boolean; error: string; portalFailure: boolean }>()
 const emit = defineEmits<{ login: [proof: SsoProof, path: string]; retry: []; reset: [] }>()
 const booting = ref(true), devLogin = ref(false), configError = ref(""), formError = ref("")
 const userName = ref(""), nickName = ref(""), secret = ref(""), menu = ref("/quote")
-const menus = [{ path: "/quote", name: "意向询价" }, { path: "/monitor", name: "机器人监控" }, { path: "/chat", name: "智能问答" }, { path: "/link", name: "采集通道" }]
+const menus = [{ path: "/quote", name: "意向询价" }, { path: "/monitor", name: "机器人监控" }, { path: "/chat", name: "智能问答" }, { path: "/link", name: "系统设置" }]
 async function loadConfig() {
   booting.value = true; devLogin.value = false; configError.value = ""
   try {

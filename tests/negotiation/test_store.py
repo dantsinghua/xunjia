@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from server.negotiation.prices import InvalidFact, LimitPolicy, Price, StaleDecision, Valuation
 from server.negotiation.store import Store
+from tests.negotiation_support import store_group
 def test_raw_immediate_and_analysis_runs_with_all_send_controls_paused(world):
     g,m,t=world.make(enabled=False)
     world.store.set_sending(world.owner,False)
@@ -14,7 +15,7 @@ def test_raw_immediate_and_analysis_runs_with_all_send_controls_paused(world):
     result=world.analyze(t,{raw:[m]},[world.observation(m,raw,changes)])
     assert len(result['accepted'])==1
     assert world.store.quote(world.owner,m,'ofr').volume_wan=='5000'
-    assert world.store.group(world.owner,g)['send_allowed']==0
+    assert store_group(world.store, world.owner,g)['send_allowed']==0
 def test_same_thread_two_bonds_bid_ofr_and_two_counterparties_do_not_mix(world):
     ga,a,t=world.make('SYN-A')
     gb,b,t2=world.make('SYN-B')
@@ -50,14 +51,14 @@ def test_price_first_quantity_later_is_partial_update_not_a_global_stop(world):
     quote=world.store.quote(world.owner,m,'ofr')
     assert quote.price.value=='2.20' and quote.volume_wan=='5000'
     assert quote.evidence['price']==[p] and quote.evidence['volume_wan']==[v]
-    assert world.store.group(world.owner,g)['state']=='OPEN'
+    assert store_group(world.store, world.owner,g)['state']=='OPEN'
 def test_lease_recovery_preserves_snapshot_and_rejects_late_worker(world):
     g,m,t=world.make()
     first=world.message(t)
     job=world.store.claim_analysis(world.owner,t,force=True,lease_seconds=5)
     later=world.message(t,'later quote')
     world.clock.tick(6)
-    recovery=Store(world.url,clock=world.clock)
+    recovery=Store(world.url,clock=world.clock,allow_unbound_threads=True)
     job2=recovery.claim_analysis(world.owner,t,force=True)
     assert job2['analysis_id']==job['analysis_id'] and job2['lease_token']!=job['lease_token']
     assert [x['message_id'] for x in job2['snapshot']['messages']]==[first]
@@ -81,7 +82,7 @@ def test_two_workers_cannot_claim_the_same_live_lease(world):
     g,m,t=world.make()
     world.message(t)
     def claim(_):
-        return Store(world.url,clock=world.clock).claim_analysis(world.owner,t,force=True)
+        return Store(world.url,clock=world.clock,allow_unbound_threads=True).claim_analysis(world.owner,t,force=True)
     with ThreadPoolExecutor(max_workers=5) as pool:
         jobs=list(pool.map(claim,range(5)))
     assert sum(x is not None for x in jobs)==1
@@ -99,15 +100,15 @@ def test_whole_lot_goal_pauses_only_target_group_analysis_still_updates(world):
     ga,a,t=world.make('SYN-A',target='1000')
     gb,b,_=world.make('SYN-B',target='1000')
     world.quote(a,t,price='3.14',volume='1000',finality='FINAL')
-    assert world.store.group(world.owner,ga)['state']=='HANDOFF'
-    assert world.store.group(world.owner,ga)['send_allowed']==0
-    assert world.store.group(world.owner,gb)['state']=='OPEN'
+    assert store_group(world.store, world.owner,ga)['state']=='HANDOFF'
+    assert store_group(world.store, world.owner,ga)['send_allowed']==0
+    assert store_group(world.store, world.owner,gb)['state']=='OPEN'
     raw=world.message(t,'A withdrawn, B remains')
     world.analyze(t,{raw:[a]},[world.observation(a,raw,{'validity':'WITHDRAWN'})])
-    group=world.store.group(world.owner,ga)
+    group=store_group(world.store, world.owner,ga)
     assert group['state']=='HANDOFF' and group['review_needed']==1
     assert group['summary']['final_confirmed_volume_wan']=='0'
-    assert world.store.group(world.owner,gb)['send_allowed']==1
+    assert store_group(world.store, world.owner,gb)['send_allowed']==1
 def test_old_source_message_cannot_replace_newer_field_value(world):
     g,m,t=world.make()
     world.quote(m,t,price='3.10')
@@ -120,7 +121,7 @@ def test_all_rollovers_require_asking_same_peer_before_confirmation(world):
     g,m,t=world.make(limit='3.12')
     world.quote(m,t,price='3.10')
     world.store.rollover(world.owner,g,trade_day='2026-10-19')
-    assert json.loads(world.store.group(world.owner,g)['boundary_json'])['value']=='3.12'
+    assert json.loads(store_group(world.store, world.owner,g)['boundary_json'])['value']=='3.12'
     assert world.store.quote(world.owner,m,'ofr').confirmed_day is None
     raw=world.message(t,day='2026-10-19')
     result=world.analyze(t,{raw:[m]},[world.observation(m,raw,{'confirmed_day':'2026-10-19','validity':'ACTIVE'})])

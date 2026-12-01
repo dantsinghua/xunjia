@@ -2,15 +2,16 @@
 from __future__ import annotations
 import uuid
 import asyncio
-from contextlib import contextmanager
 import hashlib
-import json
+import logging
 import re
 from pathlib import Path
-import sqlite3
 import threading
 import time
-from .xunjia_v22 import XunjiaV22Host
+from .xunjia_v22 import XunjiaV22Host, error_code
+
+log=logging.getLogger("qtrade.ossbox.institution")
+STOP_TIMEOUT_SECONDS=125
 
 def publication_error(exc):
     """Expose fixed error codes/status, never upstream bodies or credentials."""
@@ -34,16 +35,12 @@ class SnapshotPublisher:
             if "generation" not in columns:
                 db.execute("ALTER TABLE sync_request ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
         self.path.chmod(0o600)
-    @contextmanager
     def db(self):
-        db=sqlite3.connect(self.path,timeout=10); db.row_factory=sqlite3.Row
-        db.execute("PRAGMA synchronous=FULL")
-        try:
-            with db: yield db
-        finally: db.close()
+        from relay.gateway_paths import state_db
+        return state_db(self.path,timeout=10)
     def publish(self, kind, uid, operation, path, payload, *, channel="qidian"):
         from relay.gateway_paths import CONTRACT,HISTORY_SECONDS
-        from relay.protocol import Codec,envelope,canonical,digest
+        from relay.protocol import Codec,envelope,digest
         key=operation+":"+self.account_key(uid,channel)
         with self.lock:
             with self.db() as db:
@@ -173,9 +170,14 @@ class InstitutionCollectorHost:
         if p.get("contract")==CONTRACT and p.get("op")=="activate_context":
             host=next((h for pair,h in self.hosts.items() if pair[1]==uid and h.ledger.binding.channel==channel),None)
             if host is None:raise ProtocolError("CONTEXT_ACCOUNT_NOT_READY")
+            challenge=p.get("renewal_challenge")
+            if "renewal_challenge" in p and (not isinstance(challenge,str) or not re.fullmatch("[0-9a-f]{32}",challenge)):
+                from server.receiver_ledger import ContextShapeError
+                raise ContextShapeError("CONTEXT_RENEWAL_CHALLENGE_INVALID")
             adapter=host.bridge.adapters["oss"]
             state=host.ledger.activate_context(p.get("context_id"),p.get("context_version"),
                 published_source_highwater=adapter.store.source_highwater)
+            if challenge:state={**state,"renewal_challenge":challenge}
             adapter.publish_manifest({"contract":CONTRACT,"op":"context_ready",**state})
             self.publisher.request_sync(SnapshotPublisher.account_key(uid,channel),False)
             self.loop.call_soon_threadsafe(self._contacts_wake.set)
@@ -191,7 +193,15 @@ class InstitutionCollectorHost:
                 host=self.hosts.pop(pair); await host.stop()
                 self.histories.pop(pair,None)
         for pair,row in wanted.items():
-            if pair in self.hosts or not self.online(*pair):continue
+            host=self.hosts.get(pair)
+            if host is not None:
+                # A worker that ended on its own is restarted; its durable state is reused.
+                worker=getattr(host,"_worker",None)
+                if getattr(host,"_active",False) and (worker is None or worker.done()) and self.online(*pair):
+                    try:await host.start()
+                    except Exception as exc:self.errors[pair[0]]=type(exc).__name__
+                continue
+            if not self.online(*pair):continue
             try:
                 host=self._make_host(row); await host.start(); self.hosts[pair]=host
                 self.publisher.request_sync(SnapshotPublisher.account_key(pair[1],row["channel"]),False); self.errors.pop(pair[0],None)
@@ -204,10 +214,17 @@ class InstitutionCollectorHost:
         for (channel,uid),rows in sorted(groups.items()):
             row=sorted(rows,key=lambda r:r["id"])[0];host=self.hosts.get((row["id"],uid))
             online=bool(len(rows)==1 and self.online(row["id"],uid) and host and host._active and host._intake_ok)
-            result.append({"account_id":row["id"],"account_uid":uid,"channel":channel,
+            item={"account_id":row["id"],"account_uid":uid,"channel":channel,
                 "account_nick":row.get("self_nick") or row.get("label") or uid,"online":online,
                 "capabilities":["negotiation-v22-watermark","negotiation-v22-session-reset","negotiation-v22-fresh-context"] if online else [],
-                "paths":account_paths(self.workbench,uid,channel=channel)})
+                "paths":account_paths(self.workbench,uid,channel=channel)}
+            if callable(getattr(host,"status",None)):
+                # Optional field: older services ignore it; current ones sanitize it.
+                status=host.status()
+                item["collector_status"]={"state":status["state"],"checked_at":status["checked_at"],
+                    "errors":[*status["errors"],*([status["exception"]] if status["exception"] else []),
+                              *(["NATIVE_MEDIA_FAILED:"+status["last_media_error"]] if status["last_media_error"] else [])][:20]}
+            result.append(item)
         return result
     def observe(self, **event):
         if event.get("channel") in ("qidian","wechat") and event.get("event")=="message":
@@ -233,6 +250,7 @@ class InstitutionCollectorHost:
                 "heartbeat_published_at":self.last_directory_at or None,
                 "heartbeat_fresh":bool(self.last_directory_at and 0<=now-self.last_directory_at<OFFLINE_SECONDS),
                 "intake_ready":bool(host._active and host._intake_ok),
+                "collector":host.status() if callable(getattr(host,"status",None)) else None,
                 "errors":{k:v for k,v in self.errors.items() if k in relevant}}
             return {**data,"channel_status":channel}
         return None
@@ -371,20 +389,33 @@ class InstitutionCollectorHost:
             await self.stop();raise
     async def stop(self):
         self.active=False;self._wake.set();self._contacts_wake.set();self._history_wake.set();self._presence_wake.set()
+        unfinished=None
         if self._tasks:
-            await asyncio.wait_for(asyncio.shield(asyncio.gather(*self._tasks)),timeout=125)
+            gathered=asyncio.gather(*self._tasks,return_exceptions=True)
+            try:await asyncio.wait_for(asyncio.shield(gathered),timeout=STOP_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                unfinished=gathered;self.errors["shutdown"]="COLLECTOR_STOP_TIMEOUT"
+                log.error("Institution collector loops still finishing; shutdown continues")
             self._tasks=[]
-        for host in list(self.hosts.values()):await host.stop()
+        for host in list(self.hosts.values()):
+            try:await host.stop()
+            except Exception as exc:self.errors["shutdown"]=error_code(exc)
         self.hosts.clear()
         try:await asyncio.to_thread(self.publisher.directory,self.directory_rows())
         except Exception:self.errors["directory_shutdown"]="OFFLINE_SNAPSHOT_NOT_UPLOADED"
-        if self._lease:self._lease.__exit__(None,None,None);self._lease=None
+        lease,self._lease=self._lease,None
+        if lease is not None:
+            if unfinished is None:lease.__exit__(None,None,None)
+            # A second worker may take the account lease only after the old loops end.
+            else:unfinished.add_done_callback(lambda _:lease.__exit__(None,None,None))
         self.settings.state="stopped"
     def status(self):
         channels = {row["id"]: row["channel"] for row in self.rows()}
         return {"contract":self.config["contract"],"active":self.active,"workbench_id":self.workbench,
                 "applied_revision":self.applied_revision,"last_directory_at":self.last_directory_at,
                 "account_workers":len(self.hosts),"errors":dict(self.errors),
+                "accounts":{SnapshotPublisher.account_key(uid,channels.get(aid,"qidian")):host.status()
+                    for (aid,uid),host in self.hosts.items() if callable(getattr(host,"status",None))},
                 "history":{uid:h.status() for (_,uid),h in self.histories.items()},
                 "native_presence":{SnapshotPublisher.account_key(uid,channels.get(aid,"qidian")):
                     {**value,"channel":channels.get(aid,"qidian"),"account_uid":uid}

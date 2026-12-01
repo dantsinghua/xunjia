@@ -1,4 +1,4 @@
-"""QB 行情入库(MySQL bondtrade_test.qb_live_*) —— 采集器与 mock 后端共用同一张真值表。"""
+"""QB 行情入库(MySQL qb_live_*) —— 托管采集会话写入、行情服务读取的同一张真值表。"""
 from __future__ import annotations
 
 import datetime as dt
@@ -8,14 +8,19 @@ import pathlib
 import re
 import threading
 
-DB = dict(
-    host=os.environ.get("QB_MYSQL_HOST", "127.0.0.1"),
-    port=int(os.environ.get("QB_MYSQL_PORT", "3306")),
-    user=os.environ.get("QB_MYSQL_USER", "bondtrade"),
-    password=os.environ.get("QB_MYSQL_PASSWORD", ""),
-    database=os.environ.get("QB_MYSQL_DB", "bondtrade_test"),
-    charset="utf8mb4", autocommit=True,
-)
+
+
+def database_options():
+    """Explicit deployment connection only; never fall back to a test schema or empty password."""
+    database = os.environ.get("QB_MYSQL_DB", "")
+    if not database or "QB_MYSQL_PASSWORD" not in os.environ:
+        raise RuntimeError("行情库未配置：须显式设置 QB_MYSQL_DB 与 QB_MYSQL_PASSWORD")
+    return dict(host=os.environ.get("QB_MYSQL_HOST", "127.0.0.1"),
+                port=int(os.environ.get("QB_MYSQL_PORT", "3306")),
+                user=os.environ.get("QB_MYSQL_USER", "bondtrade"),
+                password=os.environ["QB_MYSQL_PASSWORD"], database=database,
+                charset="utf8mb4", autocommit=True)
+
 _DDL = pathlib.Path(__file__).with_name("schema_qb_live.sql")
 
 BEST_QUOTES = "/api/best/quotes/list"
@@ -33,13 +38,22 @@ T_COLS = ["capture_time", "trade_key", "trade_uuid", "seq_ns", "bond_uni_code", 
           "day_low", "day_count", "raw_json"]
 
 
+def _connection_lost(exc):
+    try:
+        import pymysql
+    except ImportError:
+        return False
+    return isinstance(exc, (pymysql.err.OperationalError, pymysql.err.InterfaceError))
+
+
 class Store:
     def __init__(self, use_db: bool = True):
         self._lock = threading.RLock()
         self.conn = None
+        self._verify_connection = False
         if use_db:
             import pymysql
-            self.conn = pymysql.connect(**DB)
+            self.conn = pymysql.connect(**database_options())
             ddl = _DDL.read_text(encoding="utf-8")
             with self.conn.cursor() as c:
                 for s in re.sub(r"^--.*$", "", ddl, flags=re.M).split(";"):
@@ -59,17 +73,33 @@ class Store:
         if not self.conn or not rows:
             return 0
         sql = f"INSERT IGNORE INTO {table} ({','.join(cols)}) VALUES ({','.join(['%s'] * len(cols))})"
+        values = [[r.get(k) for k in cols] for r in rows]
         with self._lock:
-            self.conn.ping(reconnect=True)
-            self.conn.begin()
             try:
-                with self.conn.cursor() as c:
-                    count = c.executemany(sql, [[r.get(k) for k in cols] for r in rows])
-                self.conn.commit()
-                return count
-            except BaseException:
+                return self._transaction(sql, values)
+            except Exception as exc:
+                if not _connection_lost(exc):
+                    raise
+            # INSERT IGNORE makes one retry on a fresh connection idempotent.
+            return self._transaction(sql, values)
+
+    def _transaction(self, sql, values):
+        if self._verify_connection:
+            self.conn.ping(reconnect=True)
+            self._verify_connection = False
+        self.conn.begin()
+        try:
+            with self.conn.cursor() as c:
+                count = c.executemany(sql, values)
+            self.conn.commit()
+            return count
+        except BaseException:
+            self._verify_connection = True
+            try:
                 self.conn.rollback()
-                raise
+            except Exception:
+                pass
+            raise
 
     def save(self, path: str, rows: list[dict]) -> int:
         now = dt.datetime.now()

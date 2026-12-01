@@ -2,8 +2,7 @@
 import {computed,onBeforeUnmount,ref,watch} from 'vue'
 import {App} from 'ant-design-vue'
 import {api,type UnknownCommand} from '../api'
-import {imBoundAccount} from '../lib/imLink'
-import {authUserId} from '../lib/http'
+import {accountScopeKey} from '../lib/scope'
 const props=defineProps<{open:boolean}>()
 const emit=defineEmits<{close:[];resolved:[]}>()
 const {message}=App.useApp()
@@ -19,10 +18,7 @@ const loadError=ref('')
 const saveError=ref('')
 let generation=0
 let loadController:AbortController|undefined
-const accountScope=()=>{
-  const binding=imBoundAccount.value
-  return JSON.stringify([authUserId(),binding?.account_uid,binding?.workbench_id,binding?.context_id,binding?.version])
-}
+const accountScope=()=>accountScopeKey()
 const canSave=computed(()=>!!selected.value?.expected_result_hash && ['sent','failed','cancelled'].includes(result.value)
   && evidence.value.trim().length>=8 && evidence.value.length<=1000 && confirmed.value && !busy.value && !loading.value
   && (result.value!=='sent' || (!!nativeId.value.trim() && nativeId.value.length<=160 && !nativeId.value.includes('\0'))))

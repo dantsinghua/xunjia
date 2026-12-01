@@ -1,18 +1,16 @@
-﻿"""Seven-day account archive and bounded binary chunks, not negotiation input."""
+"""Seven-day account archive and bounded binary chunks, not negotiation input."""
 from __future__ import annotations
 import base64
-from contextlib import closing, contextmanager
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
-import sqlite3
 import tempfile
 import time
-from .gateway_paths import CONTRACT,HISTORY_SECONDS,MAX_FILE_BYTES,CHUNK_BYTES
-from .protocol import ProtocolError,canonical,digest,token
+from .gateway_paths import CONTRACT,HISTORY_SECONDS,MAX_FILE_BYTES,CHUNK_BYTES,state_db
+from .protocol import WECHAT_PEER_PREFIX,ProtocolError,canonical,digest,token
 
 class MediaIntegrityError(LookupError):
     """An authenticated media reference exists but assembled content is corrupt."""
@@ -25,14 +23,28 @@ class InstitutionArchive:
             db.executescript("CREATE TABLE IF NOT EXISTS ip_archive(id INTEGER PRIMARY KEY AUTOINCREMENT,workbench TEXT,account TEXT,native TEXT,peer TEXT,direction TEXT,stamp REAL,fingerprint TEXT,body TEXT,UNIQUE(workbench,account,native,direction)); CREATE INDEX IF NOT EXISTS ix_ip_archive_scope ON ip_archive(workbench,account,stamp); CREATE TABLE IF NOT EXISTS ip_media(workbench TEXT,account TEXT,hash TEXT,size INTEGER,chunks INTEGER,received_at REAL,state TEXT,PRIMARY KEY(workbench,account,hash)); CREATE TABLE IF NOT EXISTS ip_chunk(workbench TEXT,account TEXT,hash TEXT,position INTEGER,data BLOB,fingerprint TEXT,PRIMARY KEY(workbench,account,hash,position));")
         with self.db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS ip_native_media_ref(workbench TEXT,account TEXT,event TEXT,peer TEXT,name TEXT,hash TEXT,size INTEGER,stamp REAL,PRIMARY KEY(workbench,account,event,name))")
+        self._index_existing_media()
         self.path.chmod(0o600)
 
-    @contextmanager
     def db(self):
-        db=sqlite3.connect(self.path,timeout=20);db.row_factory=sqlite3.Row;db.execute("PRAGMA synchronous=FULL")
-        try:
-            with db:yield db
-        finally:db.close()
+        return state_db(self.path,timeout=20)
+
+    def _index_existing_media(self):
+        """Archives written before the media index existed are indexed once, atomically."""
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS ip_archive_meta(key TEXT PRIMARY KEY,value TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS ip_archive_media(workbench TEXT,account TEXT,hash TEXT,archive_id INTEGER,stamp REAL,PRIMARY KEY(workbench,account,hash,archive_id))")
+            db.execute("CREATE INDEX IF NOT EXISTS ix_ip_archive_media_row ON ip_archive_media(archive_id)")
+            if db.execute("SELECT 1 FROM ip_archive_meta WHERE key='media_index'").fetchone():return
+            db.execute("INSERT OR IGNORE INTO ip_archive_media SELECT a.workbench,a.account,json_extract(j.value,'$.sha256'),a.id,a.stamp FROM ip_archive a,json_each(a.body,'$.media') j WHERE json_extract(j.value,'$.sha256') IS NOT NULL")
+            db.execute("INSERT INTO ip_archive_meta VALUES('media_index','1')")
+
+    @staticmethod
+    def _index_media(db, archive_id, wb, uid, stamp, media):
+        db.execute("DELETE FROM ip_archive_media WHERE archive_id=?",(archive_id,))
+        db.executemany("INSERT OR IGNORE INTO ip_archive_media VALUES(?,?,?,?,?)",
+                       [(wb,uid,item["sha256"],archive_id,stamp) for item in media if item.get("sha256")])
 
     @staticmethod
     def _scope(data):
@@ -52,7 +64,7 @@ class InstitutionArchive:
         native=token(row.get("native_id"));peer=token(row.get("peer_id"));stamp=row.get("occurred_at")
         if type(stamp) not in (int,float) or not math.isfinite(stamp) or stamp>self.clock()+60:raise ProtocolError("ARCHIVE_MESSAGE_TIME_INVALID")
         if row.get("direction") not in ("in","out") or row.get("session_kind") not in ("private","group") or row.get("type") not in ("text","image","file"):raise ProtocolError("ARCHIVE_MESSAGE_TYPE_INVALID")
-        if row["session_kind"]=="group" and not peer.startswith("wxpeer-" if channel=="wechat" else "g_"):raise ProtocolError("ARCHIVE_GROUP_ID_INVALID")
+        if row["session_kind"]=="group" and not peer.startswith(WECHAT_PEER_PREFIX if channel=="wechat" else "g_"):raise ProtocolError("ARCHIVE_GROUP_ID_INVALID")
         text=row.get("text","")
         if not isinstance(text,str) or len(text.encode("utf8"))>131072:raise ProtocolError("ARCHIVE_TEXT_INVALID")
         media=row.get("media",[])
@@ -91,6 +103,9 @@ class InstitutionArchive:
                             raise ProtocolError("ARCHIVE_NATIVE_MEDIA_CONFLICT")
                     db.execute("UPDATE ip_archive SET fingerprint=?,body=? WHERE workbench=? AND account=? AND native=? AND direction=?",(fp,canonical(row).decode(),*args))
                 db.execute("INSERT OR IGNORE INTO ip_archive(workbench,account,native,peer,direction,stamp,fingerprint,body) VALUES(?,?,?,?,?,?,?,?)",(wb,uid,row["native_id"],row["peer_id"],row["direction"],row["occurred_at"],fp,canonical(row).decode()))
+                if not old or old["fingerprint"]!=fp:
+                    stored=db.execute("SELECT id,stamp FROM ip_archive WHERE workbench=? AND account=? AND native=? AND direction=?",args).fetchone()
+                    self._index_media(db,stored["id"],wb,uid,stored["stamp"],row["media"])
         return len(checked)
 
     def _native_media(self, wb, uid, payload):
@@ -171,9 +186,7 @@ class InstitutionArchive:
         token(wb);token(uid)
         if not isinstance(h,str) or re.fullmatch(r"[a-f0-9]{64}",h) is None:raise ValueError("附件标识无效")
         with self.db() as db:
-            # 匹配到较早的历史行时就结束读取；调用方可能立即用另一个连接恢复文件缓存。
-            with closing(db.execute("SELECT body FROM ip_archive WHERE workbench=? AND account=? AND stamp>=?",(wb,uid,self.clock()-HISTORY_SECONDS))) as rows:
-                referenced=any(any(v.get("sha256")==h for v in json.loads(row[0]).get("media",[])) for row in rows)
+            referenced=db.execute("SELECT 1 FROM ip_archive_media WHERE workbench=? AND account=? AND hash=? AND stamp>=? LIMIT 1",(wb,uid,h,self.clock()-HISTORY_SECONDS)).fetchone() is not None
             reference=db.execute("SELECT size FROM ip_native_media_ref WHERE workbench=? AND account=? AND hash=? AND stamp>=? LIMIT 1",(wb,uid,h,self.clock()-HISTORY_SECONDS)).fetchone()
             state=db.execute("SELECT size,state FROM ip_media WHERE workbench=? AND account=? AND hash=?",(wb,uid,h)).fetchone()
         p=self._media_path(wb,uid,h)
@@ -195,12 +208,14 @@ class InstitutionArchive:
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("DELETE FROM ip_native_media_ref WHERE rowid IN (SELECT rowid FROM ip_native_media_ref WHERE stamp<? ORDER BY rowid LIMIT ?)",(cutoff,limit))
-            count=db.execute("DELETE FROM ip_archive WHERE id IN (SELECT id FROM ip_archive WHERE stamp<? ORDER BY id LIMIT ?)",(cutoff,limit)).rowcount
-            media=db.execute("SELECT m.workbench,m.account,m.hash FROM ip_media m WHERE m.received_at<? AND NOT EXISTS (SELECT 1 FROM ip_archive a,json_each(a.body,'$.media') j WHERE a.workbench=m.workbench AND a.account=m.account AND a.stamp>=? AND json_extract(j.value,'$.sha256')=m.hash) AND NOT EXISTS (SELECT 1 FROM ip_native_media_ref r WHERE r.workbench=m.workbench AND r.account=m.account AND r.hash=m.hash AND r.stamp>=?) ORDER BY m.received_at LIMIT ?",(cutoff,cutoff,cutoff,min(limit,50))).fetchall()
+            expired="SELECT id FROM ip_archive WHERE stamp<? ORDER BY id LIMIT ?"
+            db.execute("DELETE FROM ip_archive_media WHERE archive_id IN ("+expired+")",(cutoff,limit))
+            count=db.execute("DELETE FROM ip_archive WHERE id IN ("+expired+")",(cutoff,limit)).rowcount
+            media=db.execute("SELECT m.workbench,m.account,m.hash FROM ip_media m WHERE m.received_at<? AND NOT EXISTS (SELECT 1 FROM ip_archive_media x WHERE x.workbench=m.workbench AND x.account=m.account AND x.hash=m.hash AND x.stamp>=?) AND NOT EXISTS (SELECT 1 FROM ip_native_media_ref r WHERE r.workbench=m.workbench AND r.account=m.account AND r.hash=m.hash AND r.stamp>=?) ORDER BY m.received_at LIMIT ?",(cutoff,cutoff,cutoff,min(limit,50))).fetchall()
             for row in media:
                 wb,uid,h=row["workbench"],row["account"],row["hash"]
                 if not re.fullmatch(r"[a-f0-9]{64}",h):raise ProtocolError("ARCHIVE_STORED_HASH_INVALID")
-                referenced=db.execute("SELECT 1 FROM ip_archive a,json_each(a.body,'$.media') m WHERE a.workbench=? AND a.account=? AND a.stamp>=? AND json_extract(m.value,'$.sha256')=? LIMIT 1",(wb,uid,cutoff,h)).fetchone()
+                referenced=db.execute("SELECT 1 FROM ip_archive_media WHERE workbench=? AND account=? AND hash=? AND stamp>=? LIMIT 1",(wb,uid,h,cutoff)).fetchone()
                 referenced=referenced or db.execute("SELECT 1 FROM ip_native_media_ref WHERE workbench=? AND account=? AND hash=? AND stamp>=? LIMIT 1",(wb,uid,h,cutoff)).fetchone()
                 if referenced:continue
                 target=self._media_path(wb,uid,h)

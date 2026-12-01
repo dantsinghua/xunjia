@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ from fastapi import FastAPI, Request, Body
 from fastapi.responses import HTMLResponse, JSONResponse
 from server.auth import AuthConfig, AuthService, AuthError
 from server.upgrade_control import UpgradeControl, upgrade_router
-from deploy.common import read_env, safe_prefix
+from deploy.common import read_env, effective_env, safe_prefix
 
 
 def create_app(prefix, *, background=True):
@@ -25,7 +26,6 @@ def create_app(prefix, *, background=True):
     control = UpgradeControl(prefix)
 
     async def supervise():
-        last_maintenance = 0
         schedule_migrated = False
         while True:
             if not schedule_migrated:
@@ -36,53 +36,74 @@ def create_app(prefix, *, background=True):
                     app.state.errors.pop('schedule_migration', None)
                 except Exception as exc:
                     app.state.errors['schedule_migration'] = type(exc).__name__
-            for name, operation in (('recovery', control.resume), ('schedule', control.tick)):
-                if name == 'schedule' and not schedule_migrated:
-                    continue
-                try:
-                    await asyncio.to_thread(operation)
-                    app.state.errors.pop(name, None)
-                except Exception as exc:
-                    app.state.errors[name] = type(exc).__name__
-                    if name == 'recovery':
-                        from server.upgrade_diagnostics import event
-                        try:
-                            store = control.store()
-                            with store.lock():
-                                job = store.latest()
-                                if job and job['state'] in ('queued', 'downloading', 'verifying', 'installing', 'unknown'):
-                                    store.detail(job['id'], phase='recovery', code='UPGRADE_RECOVERY_UNCONFIRMED', health='unverified')
-                                    event(store, job['id'], 'recovery', 'UPGRADE_RECOVERY_UNCONFIRMED')
-                        except Exception:
-                            pass  # Never hide the HTTP recovery surface on a disk/lock error.
-            if time.monotonic() - last_maintenance >= 3600:
-                try:
-                    await asyncio.to_thread(control.maintain)
-                    app.state.errors.pop('retention', None)
-                except Exception as exc:
-                    app.state.errors['retention'] = type(exc).__name__
-                last_maintenance = time.monotonic()
+            if schedule_migrated:
+                await execute('schedule', control.tick)
             await asyncio.sleep(15)
+
+    async def execute(name, operation):
+        try:
+            await asyncio.to_thread(operation)
+            app.state.errors.pop(name, None)
+        except Exception as exc:
+            app.state.errors[name] = type(exc).__name__
+            if name == 'recovery':
+                from server.upgrade_diagnostics import event
+                try:
+                    store = control.store()
+                    with store.lock():
+                        job = store.latest()
+                        if job and job['state'] in ('queued', 'downloading', 'verifying', 'installing', 'unknown'):
+                            store.detail(job['id'], phase='recovery', code='UPGRADE_RECOVERY_UNCONFIRMED', health='unverified')
+                            event(store, job['id'], 'recovery', 'UPGRADE_RECOVERY_UNCONFIRMED')
+                except Exception:
+                    pass  # Never hide the HTTP recovery surface on a disk/lock error.
+
+    async def recover_and_report():
+        from server.upgrade_automation import scan_logs
+        while True:
+            await execute('recovery',control.resume)
+            await execute('log_delivery',lambda:scan_logs(control))
+            await asyncio.sleep(15)
+
+    async def maintain():
+        from datetime import datetime
+        from server.upgrade_schedule import ZONE
+        while True:
+            local=datetime.fromtimestamp(time.time(),ZONE)
+            # Defer a new sweep close to midnight. Already-running scans have a separate task.
+            if (local.hour==23 and local.minute>=50) or (local.hour==0 and local.minute<10):
+                await asyncio.sleep(60)
+                continue
+            await execute('retention',control.maintain)
+            await asyncio.sleep(3600)
 
     @asynccontextmanager
     async def lifespan(app):
-        task = asyncio.create_task(supervise()) if background else None
+        tasks = [asyncio.create_task(fn()) for fn in (supervise,recover_and_report,maintain)] if background else []
+        guard = None
         try:
+            if background and (prefix/'.business').is_dir():
+                from deploy.business_guard import GuardBroker
+                guard=GuardBroker(prefix)
             yield
         finally:
-            if task:
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
+            if guard is not None:guard.close()
+            for task in tasks:task.cancel()
+            if tasks:await asyncio.gather(*tasks,return_exceptions=True)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.errors = {}
     app.state.upgrade_control = control
 
+    cached_auth = lru_cache(maxsize=1)(AuthService)
+
     def load_auth():
         env = read_env(prefix / 'config/xunjia.env')
-        return AuthService(AuthConfig(sso_secret=env.get('XUNJIA_SSO_SECRET', ''),
-                                     session_secret=env.get('XUNJIA_AUTH_SECRET', '')))
+        # Login remains available when unrelated business/quote configuration is broken.
+        paths = effective_env({'XUNJIA_STATE_DIR':env.get('XUNJIA_STATE_DIR','')},prefix,prefix/'app')
+        return cached_auth(AuthConfig(sso_secret=env.get('XUNJIA_SSO_SECRET', ''),
+                                     session_secret=env.get('XUNJIA_AUTH_SECRET', ''),
+                                     state_dir=paths['XUNJIA_STATE_DIR']))
 
     @app.middleware('http')
     async def authenticate(request: Request, call_next):

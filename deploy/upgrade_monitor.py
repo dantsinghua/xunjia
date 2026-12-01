@@ -77,7 +77,9 @@ def monitor(prefix,bundle,job_id,timeout=900):
         try:
             from server.upgrade_automation import upload_log
             upload_log(prefix,job_id)
-        except Exception:pass
+        except Exception as exc:
+            from server.upgrade_diagnostics import record_exception
+            record_exception(store,job_id,'checking','UPGRADE_LOG_DELIVERY_DEFERRED',exc)
 
 
 if __name__=='__main__':

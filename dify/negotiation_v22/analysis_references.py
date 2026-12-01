@@ -5,9 +5,6 @@ import hashlib
 from server.negotiation.slots import window_reference_gaps
 
 
-from server.negotiation.model_feedback import OUTPUT_CONTRACT_MARKER, validate_analysis_association_feedback
-
-
 class AnalysisAssociationError(ValueError):
     """Only the strict top-level analysis membership gate emits this type."""
 

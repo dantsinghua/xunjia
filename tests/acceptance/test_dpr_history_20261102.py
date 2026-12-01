@@ -31,6 +31,7 @@ def migration_pair(tmp_path, monkeypatch):
         return [dict(row) for row in cursor.fetchall()]
     monkeypatch.setattr(migration, 'query', query)
     monkeypatch.setattr(migration, 'write', lambda connection, statement, args=(): target.execute(sql(statement), args))
+    monkeypatch.setattr(migration, 'write_many', lambda connection, statement, rows: target.executemany(sql(statement), rows))
     def transfer(apply=True):
         with target:
             with migration.sqlite_source(history.path) as source:

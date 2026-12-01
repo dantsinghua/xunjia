@@ -34,7 +34,7 @@ class ReplicaExpired(ProtocolError):
 
 
 @contextmanager
-def _ledger_transaction(path):
+def ledger_transaction(path):
     """接收和传输账本都在正常退出时提交，中断时回滚并释放连接。"""
     db = sqlite3.connect(path, timeout=30)
     db.row_factory = sqlite3.Row
@@ -53,7 +53,7 @@ _replica_locks = threading.local()
 
 
 @dataclass(frozen=True)
-class _ReplicaIdentity:
+class ReplicaIdentity:
     """Public local-ledger identity, with no signing or decryption capability."""
     owner_user_id: str
     workbench_id: str
@@ -61,7 +61,7 @@ class _ReplicaIdentity:
     channel: str
 
 
-def _replica_locked(method):
+def replica_locked(method):
     @wraps(method)
     def call(self, *args, **kwargs):
         with self._replicas.lock():
@@ -69,7 +69,7 @@ def _replica_locked(method):
     return call
 
 
-class _ReplicaBodies:
+class ReplicaBodies:
     """Fixed-ledger deadline evidence; no discovery, scheduling or default TTL."""
     def __init__(self, path, binding, scope):
         self.path, self.binding, self.scope = Path(path).absolute(), binding, scope
@@ -374,7 +374,7 @@ class _ReplicaBodies:
     @staticmethod
     def media_stub(data):
         value = dict(data)
-        if isinstance(value.get('payload'),dict):value['payload']=_ReplicaBodies.media_stub(value['payload'])
+        if isinstance(value.get('payload'),dict):value['payload']=ReplicaBodies.media_stub(value['payload'])
         if value.get('op') in ('media_chunk','capture_media_chunk'):value.pop('data',None)
         if isinstance(value.get('attachments'),list):
             value['attachments']=[{k:v for k,v in item.items() if k!='content_base64'} for item in value['attachments']]
@@ -465,7 +465,7 @@ class _ReplicaBodies:
                 'source_watermark','receiver_fence_id','receiver_fence_version',
                 'manual_fence_id','manual_fence_version'}
         value = {key:item for key,item in data.items() if key in keys}
-        if isinstance(data.get('payload'), dict):value['payload'] = _ReplicaBodies.stub(data['payload'])
+        if isinstance(data.get('payload'), dict):value['payload'] = ReplicaBodies.stub(data['payload'])
         value['_replica_expired'] = True
         return value
 
@@ -569,9 +569,9 @@ class ReceiverLedger:
                 account_epoch INTEGER NOT NULL,state TEXT NOT NULL,snapshot_json TEXT,
                 updated REAL NOT NULL,PRIMARY KEY(scope,reset_id),UNIQUE(scope,account_epoch));
             ''')
-        self._replicas = _ReplicaBodies(self.path, binding, self.scope)
+        self._replicas = ReplicaBodies(self.path, binding, self.scope)
 
-    @_replica_locked
+    @replica_locked
     def scrub_replica_bodies(self, *, owner_scope, source_deadlines, now, limit):
         self._replicas.validate(self, owner_scope, now, limit)
         counts=dict(scrubbed=0, deferred=0, unverified=0)
@@ -598,7 +598,7 @@ class ReceiverLedger:
 
     @contextmanager
     def _db(self):
-        with _ledger_transaction(self.path) as db:
+        with ledger_transaction(self.path) as db:
             yield db
 
     def _account_lock(self):

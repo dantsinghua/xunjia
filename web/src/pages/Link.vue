@@ -13,8 +13,9 @@ import FileTransferFiles from '../components/FileTransferFiles.vue'
 import CollectorHistory from '../components/CollectorHistory.vue'
 import SessionResetSettings from '../components/SessionResetSettings.vue'
 import { imLinks, imBoundAccount, imModeLabel, loadImLinks, refreshImContacts, type ImLink } from '../lib/imLink'
+import { channelSwitchConfirm, confirmAction } from '../lib/uiGuards'
 
-const { message } = App.useApp()
+const { message, modal } = App.useApp()
 const panels = [
   { id: 'transfer', label: '文件中转' }, { id: 'upgrade', label: '升级包' },
   { id: 'workflow', label: '问答工作流' }, { id: 'account', label: '采集账号' },
@@ -27,14 +28,17 @@ const activePanel = ref<(typeof panels)[number]['id']>('transfer')
 const settingsRoot = ref<HTMLElement | null>(null)
 const detailPane = ref<HTMLElement | null>(null)
 const actionHeight = ref(0)
-let resizeObserver: ResizeObserver | undefined, mutationObserver: MutationObserver | undefined
-let observedActions: HTMLElement | null = null
+let resizeObserver: ResizeObserver | undefined
+let observedPanel: HTMLElement | null = null, observedActions: HTMLElement | null = null
 let disposed = false
+// 只观察当前面板及其底部操作栏的尺寸:面板内容加载或换出操作栏时面板高度随之变化,借此重新定位操作栏。
 function measureActions() {
-  const actions = settingsRoot.value?.querySelector<HTMLElement>(`[data-settings-panel="${activePanel.value}"] .settings-actions`) || null
-  if (actions !== observedActions) {
+  const panel = settingsRoot.value?.querySelector<HTMLElement>(`[data-settings-panel="${activePanel.value}"]`) || null
+  const actions = panel?.querySelector<HTMLElement>('.settings-actions') || null
+  if (panel !== observedPanel || actions !== observedActions) {
     resizeObserver?.disconnect()
-    observedActions = actions
+    observedPanel = panel; observedActions = actions
+    if (panel) resizeObserver?.observe(panel)
     if (actions) resizeObserver?.observe(actions)
   }
   actionHeight.value = actions?.getBoundingClientRect().height || 0
@@ -46,11 +50,9 @@ watch(activePanel, async () => {
 })
 onMounted(() => {
   resizeObserver = new ResizeObserver(measureActions)
-  mutationObserver = new MutationObserver(measureActions)
-  if (settingsRoot.value) mutationObserver.observe(settingsRoot.value, { childList: true, subtree: true })
   measureActions()
 })
-onBeforeUnmount(() => { disposed = true; resizeObserver?.disconnect(); mutationObserver?.disconnect() })
+onBeforeUnmount(() => { disposed = true; resizeObserver?.disconnect() })
 const connectionReady = ref(false)
 const institutionMode = ref(false), selectedOnline = ref(false)
 const accountOffline = computed(() => institutionMode.value && !selectedOnline.value)
@@ -81,7 +83,7 @@ async function testSelected() {
   if (!selected.value || busy.value || accountOffline.value) return
   const id=selected.value.id; busy.value=true
   try {
-    const result = await api.imTest(id) as {ok:boolean;hint?:string;data?:{passed:boolean;steps:typeof steps.value}}
+    const result = await api.imTest(id)
     if (!result.ok) throw Error(result.hint || '检查失败')
     steps.value=result.data?.steps || []
     await reload()
@@ -91,9 +93,12 @@ async function testSelected() {
 }
 async function makeCurrent() {
   if (!selected.value || selected.value.active || busy.value || accountOffline.value) return
-  const link=selected.value;busy.value=true
+  const link=selected.value
+  if (!await confirmAction(modal, channelSwitchConfirm(imModeLabel(link)))) return
+  if (disposed || busy.value || selected.value !== link || link.active) return
+  busy.value=true
   try {
-    const result = await api.imActivate(link.id,link.version) as {ok:boolean;hint?:string}
+    const result = await api.imActivate(link.id,link.version)
     if (!result.ok) throw Error(result.hint || '切换未完成')
     await reload();message.success('已切换主用通道；请重新确认询价授权后启动')
   } catch(e) {message.error(e instanceof Error ? e.message : '切换未完成')}
@@ -127,7 +132,7 @@ async function collectorSaved() {
         <MqSettings @status="connectionStatus" />
       </section>
       <section v-show="activePanel === 'upgrade'" id="settings-panel-upgrade" data-settings-panel="upgrade" aria-labelledby="settings-nav-upgrade">
-        <UpgradeSyncSettings />
+        <UpgradeSyncSettings :active="activePanel === 'upgrade'" />
       </section>
       <section v-show="activePanel === 'workflow'" id="settings-panel-workflow" data-settings-panel="workflow" aria-labelledby="settings-nav-workflow">
         <QaWorkflowSettings />
@@ -138,8 +143,8 @@ async function collectorSaved() {
         <CollectorAccountSettings v-if="connectionReady" ref="collectors" :auto-load="false" @saved="collectorSaved" @institution="institutionMode = $event" @availability="selectedOnline = $event" />
         <p v-else role="status">请先确认文件中转连接已加载，再读取采集端目录、选择账号与通讯录。</p>
       </section>
-      <section v-show="activePanel === 'innodealing'" id="settings-panel-innodealing" data-settings-panel="innodealing" aria-labelledby="settings-nav-innodealing"><InnodealingSettings /></section>
-      <section v-show="activePanel === 'qt'" id="settings-panel-qt" data-settings-panel="qt" aria-labelledby="settings-nav-qt"><QTradeSettings /></section>
+      <section v-show="activePanel === 'innodealing'" id="settings-panel-innodealing" data-settings-panel="innodealing" aria-labelledby="settings-nav-innodealing"><InnodealingSettings :active="activePanel === 'innodealing'" /></section>
+      <section v-show="activePanel === 'qt'" id="settings-panel-qt" data-settings-panel="qt" aria-labelledby="settings-nav-qt"><QTradeSettings :active="activePanel === 'qt'" /></section>
       <section v-show="activePanel === 'files'" id="settings-panel-files" data-settings-panel="files" aria-labelledby="settings-nav-files">
         <FileTransferFiles v-if="connectionReady && imBoundAccount" :offline="accountOffline" />
         <p v-else>请先配置文件中转并选择采集账号。</p>

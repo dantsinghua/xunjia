@@ -128,9 +128,10 @@ def test_disconnected_submitter_leaves_same_durable_job_for_supervisor(local, mo
     case, package, launched = local
     def disconnected(*args):
         raise SystemExit('synthetic terminal disappeared')
-    monkeypatch.setattr(case.ctl, '_launch_job', disconnected)
-    with pytest.raises(SystemExit):
-        case.ctl.submit_signed('operator', package)
+    with monkeypatch.context() as interruption:
+        interruption.setattr(case.ctl, '_launch_job', disconnected)
+        with pytest.raises(SystemExit):
+            case.ctl.submit_signed('operator', package)
     identity = case.store.latest()['id']
     assert case.store.latest()['state'] == 'queued'
     monkeypatch.setattr(upgrade_supervisor, 'unit_status', lambda unit: {'Id': unit, 'LoadState': 'not-found'})

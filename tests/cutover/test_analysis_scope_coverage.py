@@ -12,6 +12,7 @@ import pytest
 from test_production_flow import OWNER, desk, item, draft, confirm, raw
 from test_acceptance_contract import current, observation, parser, setup_groups
 from test_analysis_evidence_repair import repair_case, install, run as run_repair
+from tests.negotiation_support import store_group
 
 
 def prepared(desk, *, old_price='3.10', old_finality='NEGOTIABLE', second_peer=False):
@@ -89,7 +90,7 @@ def test_old_final_volume_from_an_omitted_revision_cannot_complete_the_group(des
     raw(case.app, other['thread_id'], 'SYN-B 3.20出500万，不能再改善了', seq=1)
     second = case.app.state.negotiation_engine.analyze_thread(OWNER, other['thread_id'], force=True)
     assert second['facts_committed'] and not second['rejected']
-    group = case.app.state.repository.group(OWNER, case.b['group_id'])
+    group = store_group(case.app.state.repository, OWNER, case.b['group_id'])
     assert group['state'] == 'OPEN', 'Omitted new B 3.05 must not leave its old FINAL 500 eligible for HANDOFF'
     assert not group['summary']['goal_ready']
     assert group['summary']['final_confirmed_volume_wan'] == '500'
@@ -111,7 +112,7 @@ def test_scope_without_new_facts_is_not_automatically_an_uncovered_quote(desk, n
     assert result['facts_committed'] and not result['rejected']
     assert current(case.app, case.b).dump() == case.old_b
     assert scope_relation(case, message_id, case.b) == 'MENTION'
-    group = case.app.state.repository.group(OWNER, case.b['group_id'])
+    group = store_group(case.app.state.repository, OWNER, case.b['group_id'])
     assert group['summary']['final_confirmed_volume_wan'] == '500'
     assert not group['summary']['goal_ready']
 

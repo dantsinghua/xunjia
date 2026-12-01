@@ -52,7 +52,7 @@ export const PRICE_ROWS: [string, string][] = [
   ['Bid', '%'], ['Ofr', '%'], ['Bid-中债', 'BP'], ['中债-Ofr', 'BP'], ['买量', '万'], ['卖量', '万'],
 ]
 
-/** 后端 _group_predicate 认这些维度。次级债同样是 bond-type_*,能走订阅组。 */
+/** 后端订阅组筛选（server/market_filter_sql.py）认这些维度。次级债同样是 bond-type_*,能走订阅组。 */
 const TYPE_GROUP = Object.fromEntries(BOND_TYPES.map(name => [name, 'bond-type_' + name]))
 const CLEAR_GROUP: Record<string, string> = { '+0': 'bond-clearing_T0', '+1': 'bond-clearing_T1', '+N': 'bond-clearing_TN' }
 

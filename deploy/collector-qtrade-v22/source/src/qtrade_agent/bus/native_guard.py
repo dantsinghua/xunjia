@@ -8,6 +8,20 @@ class NativePermissionChanged(RuntimeError):
 
 
 _guard = ContextVar('qtrade_native_send_guard', default=None)
+# CommandOrigin.actor of every command submitted by relay.qtrade_native_port.
+XUNJIA_ACTOR = 'xunjia-v2-collector'
+
+
+def _denied():
+    return False
+
+
+def command_native_guard(command):
+    """Guard a queued command executes under; a xunjia command never runs unguarded."""
+    guard = getattr(command, '_xunjia_native_guard', None)
+    if guard is None and getattr(getattr(command, 'origin', None), 'actor', None) == XUNJIA_ACTOR:
+        return _denied
+    return guard
 
 
 def require_native_permission(guard=None):

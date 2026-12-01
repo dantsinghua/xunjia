@@ -15,6 +15,7 @@ from test_reference_window_policy import OWNER
 from test_settlement_followup_revision import (
     add_second_cash_member, ask, cash_desk, receipt, wire,
 )
+from tests.negotiation_support import command_basis
 
 
 def scene(tmp_path, *, mode='sent', text='T+1', second_member=False):
@@ -24,7 +25,7 @@ def scene(tmp_path, *, mode='sent', text='T+1', second_member=False):
     commands = case.service.commands_core
     if mode == 'manual':
         command = commands.propose(OWNER, case.member,
-            basis=commands.basis(OWNER, case.member), request_id='synthetic-manual-scope',
+            basis=command_basis(commands, OWNER, case.member), request_id='synthetic-manual-scope',
             proposal={'kind': 'MANUAL', 'text': 'SYN-A 人工结算询问'}, validator=lambda body: body,
             expires_at=case.now+120)
         command_id = command['command_id']

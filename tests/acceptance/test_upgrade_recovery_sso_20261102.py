@@ -29,12 +29,12 @@ def proof(*,age=0):
     return body
 
 
-def make_case(path,*,broken_channel=True):
+def make_case(path,*,broken_channel=True,job_owner='prior-owner'):
     prefix=path/'site';(prefix/'config').mkdir(parents=True)
     env=prefix/'config/xunjia.env';env.write_text(f'XUNJIA_SSO_SECRET={SSO}\nXUNJIA_AUTH_SECRET={SESSION}\n');env.chmod(0o600)
     channel=prefix/'config/upgrade-channel.json';channel.write_text('{ deliberately broken channel');channel.chmod(0o600)
     store=UpgradeStore(prefix/'state/upgrade')
-    with store.db() as db:db.execute('INSERT INTO job(id,state,owner,created_at,updated_at) VALUES(?,?,?,?,?)',(JOB,'unknown','prior-owner',1,1))
+    with store.db() as db:db.execute('INSERT INTO job(id,state,owner,created_at,updated_at) VALUES(?,?,?,?,?)',(JOB,'unknown',job_owner,1,1))
     app=create_app(prefix,background=False)
     auth=AuthService(AuthConfig(sso_secret=SSO,session_secret=SESSION))
     expired=AuthService(AuthConfig(sso_secret=SSO,session_secret=SESSION,clock=lambda:time.time()-86410)).issue_token(AuthUser('prior-owner','旧身份'))
@@ -60,7 +60,10 @@ def test_fresh_portal_proof_exchanges_expired_session_without_business_or_valid_
         state=client.get('/api/system/upgrade',headers=headers)
         assert state.status_code==200 and state.json()['data']['job']['id']==JOB
         assert state.json()['data']['can_upgrade'] is False
-        assert client.get('/api/system/upgrade/'+JOB+'/log',headers=headers).status_code==200
+        # Without a readable operator list only the job's own submitter may read its evidence.
+        assert client.get('/api/system/upgrade/'+JOB+'/log',headers=headers).status_code==403
+        owner={'Authorization':'Bearer '+case.valid_old}
+        assert client.get('/api/system/upgrade/'+JOB+'/log',headers=owner).status_code==200
         assert client.post('/api/system/upgrade',headers=headers,json={}).status_code==409
         assert client.get('/api/system/upgrade').status_code==401
         assert client.get('/api/auth/me',headers=headers).status_code==404

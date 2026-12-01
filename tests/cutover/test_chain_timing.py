@@ -14,7 +14,7 @@ def timing(caplog):
 
 
 def test_gateway_boundaries_cover_read_and_preserve_payload_privacy(caplog):
-    caplog.set_level(logging.INFO, logger='xunjia.timing')
+    caplog.set_level(logging.DEBUG, logger='xunjia.timing')
     g = Gateway(); c = g.client('up')
     c.upload('private-contact-name.bin', b'private-message-body')
     assert c.download().content == b'private-message-body'
@@ -35,7 +35,7 @@ def test_gateway_boundaries_cover_read_and_preserve_payload_privacy(caplog):
 
 
 def test_unknown_upload_is_timed_once_without_retry_or_exception_text(caplog):
-    caplog.set_level(logging.INFO, logger='xunjia.timing')
+    caplog.set_level(logging.DEBUG, logger='xunjia.timing')
     g = Gateway(); g.lose_upload = True
     with pytest.raises(FileGatewayError) as exc:
         g.client('up').upload('own.bin', b'own')
@@ -51,7 +51,7 @@ def test_timing_handler_failure_cannot_change_upload_result(caplog, monkeypatch)
     caplog.set_level(logging.INFO, logger='xunjia.timing')
     def broken(*a, **kw):
         raise OSError('diagnostic sink failed')
-    monkeypatch.setattr(logging.getLogger('xunjia.timing'), 'info', broken)
+    monkeypatch.setattr(logging.getLogger('xunjia.timing'), 'log', broken)
     g = Gateway()
     assert g.client('up').upload('own.bin', b'own')['file_name'] == 'own.bin'
     assert len(g.calls) == 1

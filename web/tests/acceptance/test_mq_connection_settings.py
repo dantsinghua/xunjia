@@ -49,11 +49,14 @@ def test_connection_and_tls_fields_no_sts_bucket_or_secret_readback(mq):
 
 
 def test_save_public_fields_revision_without_credentials_or_other_operations(mq):
+    original_url = mq[2]['base_url']
+    candidate_ca = '/isolated-fixture/renewed-ca.pem'
     page=open_form(mq)
-    page.locator('[name=mq-base-url]').fill('https://new-mq.synthetic.invalid')
+    page.locator('[name=mq-ca-file]').fill(candidate_ca)
     page.get_by_test_id('mq-save').click();expect(page.locator('[name=mq-config-yaml]')).to_have_count(0)
     values=writes(mq);assert len(values)==1 and values[0][:2]==('PUT','/api/im/mq-config')
-    assert set(values[0][2])=={'base_url','expected_revision'}
+    assert set(values[0][2])=={'base_url','expected_revision', 'ca_file'}
+    assert values[0][2]['ca_file'] == candidate_ca and values[0][2]['base_url'] == original_url
     assert values[0][2]['expected_revision']=='synthetic-revision-one'
     assert 'synthetic-browser-mq-key' not in page.evaluate('JSON.stringify({local:{...localStorage},session:{...sessionStorage}})')
 
@@ -66,12 +69,16 @@ def test_server_credentials_retained_and_public_status_survives_refresh(mq):
 
 
 def test_pending_uses_unsaved_form_without_saving_or_claiming_full_send(mq):
+    original_url = mq[2]['base_url']
+    original_ca = mq[2].get('ca_file')
+    candidate_ca = '/isolated-fixture/renewed-ca.pem'
     page=open_form(mq)
-    page.locator('[name=mq-base-url]').fill('https://unsaved-mq.synthetic.invalid')
+    page.locator('[name=mq-ca-file]').fill(candidate_ca)
     page.get_by_test_id('mq-test').click();result=page.get_by_test_id('mq-test-result')
     expect(result).to_contain_text('待收文件 7 个');expect(result).to_contain_text('不代表')
     values=writes(mq);assert len(values)==1 and values[0][:2]==('POST','/api/im/mq-config/test')
-    assert values[0][2]['base_url'].startswith('https://unsaved-mq.') and mq[2]['base_url']=='https://mq.synthetic.invalid'
+    assert values[0][2]['base_url'] == original_url and mq[2]['base_url'] == original_url
+    assert values[0][2]['ca_file'] == candidate_ca and mq[2].get('ca_file') == original_ca
 
 
 def test_failed_pending_displays_error_without_success_claim(mq):

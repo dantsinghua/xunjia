@@ -42,6 +42,31 @@ def path_distributions(samples):
     return {key: distribution(values) for key, values in groups.items()}
 
 
+def _http_failed(row):
+    status = row.get('http_status')
+    return bool(row.get('failed') or row.get('error_code') or
+                (status is not None and (type(status) is not int or not 200 <= status < 300)))
+
+
+def _repair_attempted(sample, analysis_audit, reply_audit, evidence):
+    inputs = [row for stage in ('analysis', 'reply') if isinstance(sample.get(stage + '_inputs'), list)
+              for row in sample[stage + '_inputs']]
+    return (any(audit.get('attempted') is True for audit in (analysis_audit, reply_audit))
+            or any(row.get('round_kind') in ('evidence_repair', 'text_repair') for row in evidence)
+            or any(isinstance(row, dict) and row.get('validation_feedback') for row in inputs))
+
+
+def _missing_stage_trace(sample, evidence):
+    for stage in ('analysis', 'reply'):
+        inputs = sample.get(stage + '_inputs')
+        attempts = [row for row in evidence if row.get('stage') == stage]
+        if (not isinstance(inputs, list) or not inputs or len(inputs) != len(attempts)
+                or not any(row.get('message_id') and not _http_failed(row) for row in attempts)
+                or any(not row.get('message_id') and not _http_failed(row) for row in attempts)):
+            return True
+    return False
+
+
 def calibration_exclusion_reasons(sample):
     """Recompute eligibility from recorded attempts, never an eligibility flag."""
     reasons = []
@@ -58,31 +83,16 @@ def calibration_exclusion_reasons(sample):
         reasons.append('INITIAL_REPLY_REJECTION')
     evidence = sample.get('evidence')
     evidence = [row for row in evidence if isinstance(row, dict)] if isinstance(evidence, list) else []
-    inputs = [row for stage in ('analysis', 'reply') if isinstance(sample.get(stage + '_inputs'), list)
-              for row in sample[stage + '_inputs']]
-    if (any(audit.get('attempted') is True for audit in (analysis_audit, reply_audit))
-            or any(row.get('round_kind') in ('evidence_repair', 'text_repair') for row in evidence)
-            or any(isinstance(row, dict) and row.get('validation_feedback') for row in inputs)):
+    if _repair_attempted(sample, analysis_audit, reply_audit, evidence):
         reasons.append('REPAIR_ATTEMPTED')
-
-    def http_failed(row):
-        status = row.get('http_status')
-        return bool(row.get('failed') or row.get('error_code') or
-                    (status is not None and (type(status) is not int or not 200 <= status < 300)))
-
-    if any(http_failed(row) for row in evidence if row.get('stage') in ('analysis', 'reply')):
+    if any(_http_failed(row) for row in evidence if row.get('stage') in ('analysis', 'reply')):
         reasons.append('HTTP_ATTEMPT_FAILED')
     if any(row.get('status') != 'ok' for row in evidence if row.get('tool')):
         reasons.append('TOOL_RESULT_NOT_OK')
-    for stage in ('analysis', 'reply'):
-        inputs = sample.get(stage + '_inputs')
-        attempts = [row for row in evidence if row.get('stage') == stage]
-        if (not isinstance(inputs, list) or not inputs or len(inputs) != len(attempts)
-                or not any(row.get('message_id') and not http_failed(row) for row in attempts)
-                or any(not row.get('message_id') and not http_failed(row) for row in attempts)):
-            reasons.append('MISSING_STAGE_TRACE')
-            break
+    if _missing_stage_trace(sample, evidence):
+        reasons.append('MISSING_STAGE_TRACE')
     return reasons
+
 
 
 def calibration_summary(samples):

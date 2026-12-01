@@ -15,6 +15,7 @@ from server.app import create_app
 from server.auth import AuthConfig
 from server.negotiation.prices import Price
 from server.negotiation.settings import Aggregation
+from tests.negotiation_support import store_group
 
 
 OWNER = "v22-browser-acceptance"
@@ -158,10 +159,11 @@ def test_stop_a_uses_group_endpoint_and_preserves_b_sending(ui, v22_api):
     _, requests = connect(ui, client)
     page, card = open_monitor(ui)
     card.get_by_role("button", name="主动撤价", exact=True).click()
+    page.get_by_role("button", name="确认撤价").click()
     expect(card).to_have_count(0)
     expect(page.locator(".cp-bond").filter(has_text="独立验收A券")).to_have_count(0)
-    a = app.state.repository.group(OWNER, groups["SYN-A"]["group_id"])
-    b = app.state.repository.group(OWNER, groups["SYN-B"]["group_id"])
+    a = store_group(app.state.repository, OWNER, groups["SYN-A"]["group_id"])
+    b = store_group(app.state.repository, OWNER, groups["SYN-B"]["group_id"])
     assert a["send_allowed"] == 0 and b["send_allowed"] == 1
     posts = [r for r in requests if r[0] == "POST"]
     assert posts == [("POST", "/api/negotiation/groups/" + a["group_id"] + "/sending", {"allowed": False})]

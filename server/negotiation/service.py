@@ -10,7 +10,7 @@ import json
 from ..diagnostics import Diagnostics
 from .application_store import ApplicationStore
 from .commands import Commands
-from .prices import InvalidFact, LimitPolicy, Price, Valuation, iso_day, number
+from .prices import TICK, InvalidFact, LimitPolicy, Price, Valuation, iso_day, number
 from .store import json_digest, encoded, identity, new_id
 def digest(value):return json_digest(value)
 def pricing_preferences(value):
@@ -65,6 +65,18 @@ class Inquiry:
             raise SubmitRejected('SUBMIT_CHECK_FAILED','提交条件暂不可核验，未创建发送指令') from exc
         if allowed is False:
             raise SubmitRejected('SUBMIT_UNAVAILABLE','当前通道未允许提交，未创建发送指令')
+    @staticmethod
+    def _require_route(binding):
+        if binding['transport']!='oss':
+            raise SubmitRejected('TRANSPORT_RETIRED','邮件通道已停用，请切换到文件中转后重新提交；未提交')
+    @staticmethod
+    def _require_fence(binding, fence):
+        """The account/context the HTTP request was checked against must still be selected at commit."""
+        if fence is None:return
+        current={**{key:binding[key] for key in ('account_uid','workbench_id','version')},
+                 'context_id':json.loads(binding['config_json']).get('context_id')}
+        if any(current[key]!=fence.get(key) for key in current):
+            raise SubmitRejected('ACCOUNT_CONTEXT_CHANGED','当前账号或配置已变化，请重新读取并填写本次发送；未提交')
     def trade_day(self):
         # Counterparty quotes require confirmation on EVERY new local day.
         # Valuation publication dates never change this counterparty guard.
@@ -174,6 +186,8 @@ class Inquiry:
         volume=number(item.get('volume_wan'),'volume');step=number(item.get('step_bp'),'step')
         if volume<=0 or step<=0:raise InvalidFact('Target amount and step must be positive')
         opening=Price('YIELD',str(item.get('opening_yield_pct','')))
+        if number(opening.value)%TICK:
+            raise SubmitRejected('OPENING_YIELD_TICK','初始收益率须为0.01精度，本次未提交',field='opening_yield_pct',bond_code=code)
         policy=LimitPolicy('ABSOLUTE',str(item.get('limit_yield_pct','')))
         valuation=None;valuation_date=None;valuation_warnings=[]
         if item.get('pricing_basis','absolute')=='bp':
@@ -184,7 +198,7 @@ class Inquiry:
             policy=LimitPolicy('CHINABOND_BP',str(offset))
             valuation,valuation_date,valuation_warnings=self._valuation_details(code,inputs=valuation_inputs)
         elif item.get('pricing_basis','absolute')!='absolute':raise InvalidFact('Unknown limit pricing basis')
-        boundary=policy.resolve(bond_code=code,valuation=valuation,expected_valuation_date=valuation_date)
+        boundary=policy.resolve(bond_code=code,valuation=valuation,expected_valuation_date=valuation_date,our_side=side)
         if boundary is None:raise InvalidFact('Limit valuation is unavailable')
         # The trader explicitly supplies the initial inquiry yield. Its position
         # relative to the negotiation boundary is not a submission restriction.
@@ -250,7 +264,7 @@ class Inquiry:
         result=json.loads(row['result_json'])
         if any(self.repo.group_is_retired(tx,owner,gid) for gid in result.get('group_ids',[])):
             raise InvalidFact('Stored request belongs to a retired workspace')
-    def confirm(self,owner,batch_id,expected_version,request_id):
+    def confirm(self,owner,batch_id,expected_version,request_id,*,binding_fence=None):
         with self._submission(owner):
             identity(request_id,'confirm request');identity(batch_id,'batch')
             with self.repo.db.transaction(write=False) as tx:
@@ -267,6 +281,7 @@ class Inquiry:
                 self._require_batch_scope(tx,owner,row)
                 if row['state']=='CONFIRMED':return json.loads(row['result_json'])
                 b=self.repo.require_binding(tx,owner)
+                self._require_route(b);self._require_fence(b,binding_fence)
                 return self._commit_batch(tx,owner,row,b,preview,expected_version,fresh)
     def _commit_batch(self,tx,owner,row,b,preview,expected_version,fresh):
         batch_id=row['batch_id']
@@ -274,7 +289,7 @@ class Inquiry:
         if preview.get('account_epoch',0)!=epoch:raise InvalidFact('Preview belongs to an earlier account reset; regenerate preview')
         if type(expected_version) is not int or expected_version!=row['version']:raise InvalidFact('Preview version changed')
         if row['binding_version']!=b['version']:raise InvalidFact('Account binding changed since preview')
-        if self.clock()-row['created_at']>900:raise InvalidFact('Preview expired; review a fresh preview')
+        if self.clock()-row['created_at']>self.store.settings.preview_ttl_seconds:raise InvalidFact('Preview expired; review a fresh preview')
         prefs=json.loads(b['config_json'])
         checked=pricing_preferences(prefs) if preview.get('preferences_scope')=='pricing-v1' else prefs
         if digest(checked)!=preview['preferences_hash']:raise InvalidFact('Saved pricing settings changed; regenerate preview')
@@ -287,10 +302,14 @@ class Inquiry:
                 tx.execute('UPDATE xj2_group SET send_allowed=0,control_version=control_version+1 WHERE group_id=?',(group['group_id'],))
                 self.repo._cancel_commands(tx,group_id=group['group_id'],reason='PRESERVE_PREVIOUS_BATCH_PAUSE')
         grouped=defaultdict(list);group_ids=[]
+        codes=[item['plan']['code'] for item in preview['items']]
+        for part,marks in self.repo._chunks(codes):
+            if tx.execute(f"SELECT group_id FROM xj2_group WHERE owner_id=? AND bond_code IN ({marks}) AND archived=0 AND state='OPEN' LIMIT 1",(owner,*part)).fetchone():
+                raise InvalidFact('An active bond group already exists; update or explicitly close it first')
+        # One capacity check for the whole batch instead of one scan per new member.
+        self.repo._ensure_peer_capacity(tx,owner,b['account_uid'],{peer for item in preview['items'] for peer in item['plan']['peer_ids']})
         for item in preview['items']:
             plan=item['plan'];code=plan['code']
-            existing=tx.execute("SELECT group_id FROM xj2_group WHERE owner_id=? AND bond_code=? AND archived=0 AND state='OPEN' LIMIT 1",(owner,code)).fetchone()
-            if existing:raise InvalidFact('An active bond group already exists; update or explicitly close it first')
             valuation=Valuation(**item['valuation']) if item['valuation'] else None
             if code in fresh:
                 actual,date=fresh[code]
@@ -300,7 +319,7 @@ class Inquiry:
             gid=self.repo._create_group(tx,owner,bond_code=code,our_side=plan['our_side'],target_volume=plan['volume_wan'],trade_day=plan['trade_day'],policy=policy,boundary=item['boundary'],valuation=valuation,send_allowed=True,plan=plan)
             group_ids.append(gid)
             for peer in plan['peer_ids']:
-                mid,tid=self.repo._add_member(tx,owner,gid,account_uid=b['account_uid'],peer_uid=peer)
+                mid,tid=self.repo._add_member(tx,owner,gid,account_uid=b['account_uid'],peer_uid=peer,capacity_checked=True)
                 grouped[peer].append((mid,tid,plan))
         # Confirmation explicitly authorizes these new groups, never clears an existing member's pause.
         tx.execute('UPDATE xj2_owner SET send_allowed=1 WHERE owner_id=?',(owner,))
@@ -313,7 +332,7 @@ class Inquiry:
                   'scope_bases':{m:self.commands_core._basis(tx,owner,m,False) for m in mids}}
             body=self.commands_core._body(body)
             basis=body['scope_bases'][primary]
-            cid=self.commands_core._insert(tx,owner,primary,basis,'initial:'+batch_id+':'+peer,body,self.clock()+120)
+            cid=self.commands_core._insert(tx,owner,primary,basis,'initial:'+batch_id+':'+peer,body,self.clock()+self.store.settings.command_ttl_seconds)
             commands.append({'command_id':cid,'cmd_id':cid,'status':'queued','peer_id':peer,'text':body['text'],'session_ids':mids})
         result={'batch_id':batch_id,'engine':'v22','group_ids':group_ids,'commands':commands}
         tx.execute("UPDATE xj2_batch SET state='CONFIRMED',result_json=? WHERE batch_id=?",(encoded(result),batch_id))
@@ -327,7 +346,7 @@ class Inquiry:
             if row['content_hash']!=content_hash:raise InvalidFact('同一发送请求的参数已变化，请勿重复使用请求编号')
         return row
 
-    def send_direct(self,owner,request_id,items):
+    def send_direct(self,owner,request_id,items,*,binding_fence=None):
         """Prepare once, then atomically commit the batch and its commands."""
         with self._submission(owner):
             identity(request_id,'direct send request')
@@ -352,6 +371,7 @@ class Inquiry:
                 row=self._direct_batch(tx,owner,request_key,content_hash)
                 if row and row['state']=='CONFIRMED':return json.loads(row['result_json'])
                 b=self.repo.require_binding(tx,owner)
+                self._require_route(b);self._require_fence(b,binding_fence)
                 if any(b[k]!=before[k] for k in ('account_uid','workbench_id','version')):
                     raise InvalidFact('发送准备期间账号已变化，请重新核对后提交')
                 if self.repo.account_epoch(tx,owner,b['account_uid'],require_complete=True)!=epoch:
@@ -396,7 +416,7 @@ class Inquiry:
         if old['peer_uid']!=peer or body.get('kind')!='MANUAL' or body.get('text')!=text:
             raise InvalidFact('Manual request key conflicts with previous recipient or text')
         return {'cmd_id':old['command_id'],'command_id':old['command_id'],'status':old['state'].lower(),'analysis_enabled':True}
-    def manual_send(self,owner,peer,text,request_id):
+    def manual_send(self,owner,peer,text,request_id,*,binding_fence=None):
         with self._submission(owner):
             identity(peer,'counterparty');identity(request_id,'manual request')
             if not isinstance(text,str) or not text.strip() or len(text)>1500:raise InvalidFact('Manual message must have 1..1500 characters')
@@ -409,6 +429,7 @@ class Inquiry:
                 old=self._manual_result(tx,owner,peer,text,request_id)
                 if old:return old
                 b=self.repo.require_binding(tx,owner)
+                self._require_route(b);self._require_fence(b,binding_fence)
                 if any(b[k]!=before[k] for k in ('account_uid','workbench_id','version')):
                     raise InvalidFact('发送准备期间账号已变化，请重新核对后提交')
                 self.repo.account_epoch(tx,owner,b['account_uid'],require_complete=True)
@@ -422,7 +443,7 @@ class Inquiry:
                 mids=[r['member_id'] for r in rows];mid=mids[0]
                 body={'kind':'MANUAL','text':text,'scope_members':mids,'scope_prices':{},
                       'scope_bases':{m:self.commands_core._basis(tx,owner,m,False) for m in mids}}
-                cid=self.commands_core._insert(tx,owner,mid,body['scope_bases'][mid],request_id,body,self.clock()+120)
+                cid=self.commands_core._insert(tx,owner,mid,body['scope_bases'][mid],request_id,body,self.clock()+self.store.settings.command_ttl_seconds)
                 return {'cmd_id':cid,'command_id':cid,'status':'queued','analysis_enabled':True}
 
     def sessions(self,owner):
@@ -446,4 +467,3 @@ class Inquiry:
     def commands(self,owner):
         rows=self.repo.command_rows(owner)
         return [{**dict(r),'status':r['state'].lower(),'peer_id':r['peer_uid'],'text':json.loads(r['body_json'])['text']} for r in rows]
-    status_commands=commands

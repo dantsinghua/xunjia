@@ -3,22 +3,28 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import hashlib
+import logging
 from pathlib import Path
 import sqlite3
 import time
 
-from fastapi import APIRouter, Body, Request
+from fastapi import APIRouter, Body, Depends, Request
 from collector.qtrade_fix import Session, FixAuthenticationError, FixProtocolError
 from . import qt_credentials as credentials
+from .collector_supervisor import RetryBackoff
+from .egress_policy import check_host
+from .maintainers import MAINTAINER_HINT, can_manage_request, require_maintainer
 from .qt_quotes import QtQuoteBook, canonical
 from .quote_credentials import QuoteFileLease as _Lease
+
+logger=logging.getLogger(__name__)
 
 
 class QtControl:
     def __init__(self, path, state_dir, *, session_factory=Session, clock=time.time,
                  retry_delays=(5,10,30,60), require_existing=False):
         self.path=Path(path).absolute();self.state_dir=Path(state_dir).absolute()
-        self.session_factory=session_factory;self.clock=clock;self.retry_delays=retry_delays
+        self.session_factory=session_factory;self.clock=clock;self._backoff=RetryBackoff(retry_delays)
         self.require_existing=require_existing
         self._lock=asyncio.Lock();self._task=None;self._lease=None;self._book=None
         self._seen=set();self._legacy=None;self._cfg=None;self._revision='new'
@@ -123,58 +129,72 @@ class QtControl:
             raise credentials.QtConfigurationError('QT_CONFIG_CHANGED_RELOAD')
         return cfg,rev
 
+    def _save_locked(self,owner,body):
+        with credentials.config_lock(self.path):
+            with _Lease(self._lease_path()):
+                old,rev=credentials.load(self.path)
+                values,legacy=credentials.merge(old,body,owner,rev)
+                candidate=self._new_book(values)  # Validate storage before changing shared configuration.
+                if legacy:
+                    backup=self.path.with_name(self.path.name+'.journal-backup-'+rev[:12])
+                    if not backup.exists():
+                        with backup.open('xb') as stream:stream.write(self.path.read_bytes())
+                        backup.chmod(0o600)
+                credentials.write(self.path,values)
+                if not legacy:
+                    # The migration backup is kept only until the next committed FIX save.
+                    for stale in self.path.parent.glob(self.path.name+'.journal-backup-*'):
+                        stale.unlink(missing_ok=True)
+                self._reload()
+                return candidate
+
     async def save(self,owner,body):
         async with self._lock:
             if self.status(owner)['collector_active']:raise ValueError('QT_STOP_BEFORE_CONFIG_CHANGE')
-            with credentials.config_lock(self.path):
-                with _Lease(self._lease_path()):
-                    old,rev=credentials.load(self.path)
-                    values,legacy=credentials.merge(old,body,owner,rev)
-                    candidate=self._new_book(values)  # Validate storage before changing shared configuration.
-                    if legacy:
-                        backup=self.path.with_name(self.path.name+'.journal-backup-'+rev[:12])
-                        if not backup.exists():
-                            with backup.open('xb') as stream:stream.write(self.path.read_bytes())
-                            backup.chmod(0o600)
-                    credentials.write(self.path,values)
-                    self._reload();self._seen.clear();self._legacy=None;self._book=candidate
-                    self.state='stopped';self.code='QT_STOPPED';self._connected=False
+            candidate=await asyncio.to_thread(self._save_locked,owner,body)
+            self._seen.clear();self._legacy=None;self._book=candidate
+            self.state='stopped';self.code='QT_STOPPED';self._connected=False
             return self.status(owner)
+
+    def _prepare_start(self,body,persist,expected_revision):
+        lease=_Lease(self._lease_path());lease.acquire()
+        try:
+            with credentials.config_lock(self.path):
+                cfg,rev=credentials.load(self.path)
+                if rev!=expected_revision:raise credentials.QtConfigurationError('QT_CONFIG_CHANGED_RELOAD')
+                if persist:self._revision_check(body)
+                Session(cfg,receive=lambda _:None,update=lambda **_:None).tls_context()
+                candidate=self._new_book(cfg)
+                if persist:
+                    credentials.write(self.path,{**cfg,'enabled':True});self._reload()
+            return lease,candidate
+        except BaseException:
+            lease.release();raise
 
     async def start(self,owner,body=None,*,persist=True):
         async with self._lock:
-            if persist:self._revision_check(body)
+            if persist:await asyncio.to_thread(self._revision_check,body)
             if self.status(owner)['collector_active']:return self.status(owner)
-            self._reload()
+            await asyncio.to_thread(self._reload)
             if not self.configured:raise ValueError('QT_CONNECTION_AND_ACCOUNT_MAPPING_REQUIRED')
             if 'journal_path' in self._cfg:raise ValueError('QT_SAVE_FIX_CONNECTION_FIRST')
-            expected_revision=self._revision
-            lease=_Lease(self._lease_path());lease.acquire()
-            try:
-                with credentials.config_lock(self.path):
-                    cfg,rev=credentials.load(self.path)
-                    if rev!=expected_revision:raise credentials.QtConfigurationError('QT_CONFIG_CHANGED_RELOAD')
-                    if persist:self._revision_check(body)
-                    Session(cfg,receive=lambda _:None,update=lambda **_:None).tls_context()
-                    candidate=self._new_book(cfg)
-                    if persist:
-                        credentials.write(self.path,{**cfg,'enabled':True});self._reload()
-                    self._book=candidate;self._legacy=None;self._seen.clear()
-                self._lease=lease;self.state='connecting';self.code='QT_FIX_CONNECTING'
-                self._task=asyncio.create_task(self._supervise(dict(self._cfg)),name='qtrade-fix-collector')
-            except BaseException:
-                lease.release();self._lease=None;raise
+            lease,candidate=await asyncio.to_thread(self._prepare_start,body,persist,self._revision)
+            self._book=candidate;self._legacy=None;self._seen.clear()
+            self._lease=lease;self.state='connecting';self.code='QT_FIX_CONNECTING'
+            self._task=asyncio.create_task(self._supervise(dict(self._cfg)),name='qtrade-fix-collector')
             return self.status(owner)
+
+    def _persist_stop(self,body):
+        with credentials.config_lock(self.path):
+            cfg,_=self._revision_check(body)
+            # Prevent one process from pretending to stop another process's socket.
+            if self._lease is None:
+                lease=_Lease(self._lease_path());lease.acquire();lease.release()
+            credentials.write(self.path,{**cfg,'enabled':False});self._reload()
 
     async def stop(self,owner,body=None,*,persist=True):
         async with self._lock:
-            if persist:
-                with credentials.config_lock(self.path):
-                    cfg,_=self._revision_check(body)
-                    # Prevent one process from pretending to stop another process's socket.
-                    if self._lease is None:
-                        lease=_Lease(self._lease_path());lease.acquire();lease.release()
-                    credentials.write(self.path,{**cfg,'enabled':False});self._reload()
+            if persist:await asyncio.to_thread(self._persist_stop,body)
             self._connected=False
             if self._task:
                 self._task.cancel()
@@ -187,10 +207,10 @@ class QtControl:
 
     async def test(self,owner,body):
         async with self._lock:
-            self._revision_check(body)
+            await asyncio.to_thread(self._revision_check,body)
             if self.status(owner)['collector_active']:
                 return {'ok':self._connected,'reused':True,'saved':False,'note':'复用当前QT连接状态，未建立第二个会话'}
-            self._reload()
+            await asyncio.to_thread(self._reload)
             if not self.configured or 'journal_path' in self._cfg:raise ValueError('QT_SAVE_FIX_CONNECTION_FIRST')
             with _Lease(self._lease_path()):
                 try:
@@ -201,12 +221,12 @@ class QtControl:
                 except (OSError,ValueError,asyncio.TimeoutError):return {'ok':False,'saved':False,'code':'QT_FIX_PROBE_FAILED','note':'FIX连接测试未通过，请检查地址、协议与证书'}
 
     async def startup(self):
-        self._reload()
+        await asyncio.to_thread(self._reload)
         if not self.configured:return
         try:
             if 'journal_path' in self._cfg:
-                self._book_for_config();await self._legacy.startup();self.state='journal';return
-            self._book_for_config()
+                await asyncio.to_thread(self._book_for_config);await self._legacy.startup();self.state='journal';return
+            await asyncio.to_thread(self._book_for_config)
             if self._cfg['enabled']:await self.start('system',persist=False)
         except (ValueError,OSError,sqlite3.Error):
             self.state='configuration_error';self.code='QT_RESUME_FAILED';self._connected=False
@@ -217,6 +237,7 @@ class QtControl:
     def _update(self,**values):
         if 'state' in values:
             self.state=values['state'];self._connected=self.state in ('streaming','recovering')
+            if self.state=='streaming':self._backoff.reset()
         if 'code' in values:self.code=values['code']
         for key in self.stats:
             if key in values:self.stats[key]=values[key]
@@ -236,7 +257,7 @@ class QtControl:
             self.stats['last_error_code']=code if code.startswith('QT_') and code.replace('_','').isalnum() else 'QT_QUOTE_REJECTED'
 
     async def _supervise(self,cfg):
-        attempts=0
+        self._backoff.reset()
         try:
             while True:
                 self._connected=False;self._seen.clear()
@@ -251,30 +272,40 @@ class QtControl:
                     self.state='protocol_error';self.code='QT_FIX_PROTOCOL_REJECTED';return
                 except (OSError,asyncio.TimeoutError,sqlite3.Error):
                     self.state='retrying';self.code='QT_FIX_CONNECTION_FAILED'
-                    self._connected=False;self.stats['reconnects']+=1
-                    await asyncio.sleep(self.retry_delays[min(attempts,len(self.retry_delays)-1)])
-                    attempts+=1
                 except Exception:
-                    self.state='protocol_error';self.code='QT_FIX_PROCESSING_FAILED';return
+                    logger.exception('QT FIX session processing failed; retrying with backoff')
+                    self.state='retrying';self.code='QT_FIX_PROCESSING_FAILED'
+                self._connected=False;self.stats['reconnects']+=1
+                await asyncio.sleep(self._backoff.failure())
         finally:
             self._connected=False
             if self._lease:self._lease.release();self._lease=None
 
 
+# Ordinary users may only claim their own QT ids; every connection field is maintainer-only.
+_SELF_REGISTRATION=frozenset({'expected_revision','qt_account_ids'})
+
+
 def qt_router(control):
     router=APIRouter(prefix='/api/im/qt-quote')
+    maintained=[Depends(require_maintainer)]
     @router.get('')
-    async def status(request:Request):return {'ok':True,'data':control.status(request.state.user.user_id)}
+    async def status(request:Request):
+        return {'ok':True,'data':{**control.status(request.state.user.user_id),'can_manage':can_manage_request(request)}}
     @router.put('')
     async def save(request:Request,body:dict=Body(default_factory=dict)):
+        if not can_manage_request(request) and set(body)-_SELF_REGISTRATION:raise PermissionError(MAINTAINER_HINT)
+        if 'host' in body:
+            current=(control._cfg or {}).get('host','')
+            check_host(body['host'],current,'XUNJIA_QT_ALLOWED_HOSTS','QT_HOST_NOT_PERMITTED')
         return {'ok':True,'data':await control.save(request.state.user.user_id,body)}
-    @router.post('/start')
+    @router.post('/start',dependencies=maintained)
     async def start(request:Request,body:dict=Body(default_factory=dict)):
         return {'ok':True,'data':await control.start(request.state.user.user_id,body)}
-    @router.post('/stop')
+    @router.post('/stop',dependencies=maintained)
     async def stop(request:Request,body:dict=Body(default_factory=dict)):
         return {'ok':True,'data':await control.stop(request.state.user.user_id,body)}
-    @router.post('/test')
+    @router.post('/test',dependencies=maintained)
     async def test(request:Request,body:dict=Body(default_factory=dict)):
         return {'ok':True,'data':await control.test(request.state.user.user_id,body)}
     return router

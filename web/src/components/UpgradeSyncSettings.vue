@@ -1,9 +1,14 @@
 <script setup lang="ts">
 import UpgradeJobReport from './UpgradeJobReport.vue'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, type UpgradeDiagnostics, type UpgradeJobState, type UpgradeSyncStatus } from '../api'
 import { authToken, authUserId, HttpError } from '../lib/http'
 import { appPath } from '../lib/appBase'
+import { pageHidden, pollDelay, useVisiblePoll } from '../lib/polling'
+import { saveBlob } from '../lib/scope'
+import { upgradeDiagnosticsVisible } from '../lib/manualReview'
+
+const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true })
 
 const recoveryPath = appPath('/upgrade-recovery')
 const state = ref<UpgradeSyncStatus | null>(null)
@@ -18,7 +23,6 @@ const pendingKey = 'xj_upgrade_pending:' + authUserId()
 const mountedToken = authToken(), mountedOwner = authUserId()
 const uncertainBaseline = ref<string | null>(null)
 let disposed = false, authExpired = false
-let timer: ReturnType<typeof setInterval> | undefined
 const requests = new Set<AbortController>()
 const jobRequests = new Set<AbortController>()
 let jobRevision = 0
@@ -27,6 +31,7 @@ const terminalStates: UpgradeJobState[] = ['succeeded', 'failed', 'empty']
 const active = computed(() => !!state.value?.job && activeStates.includes(state.value.job.state))
 const unknown = computed(() => state.value?.job?.state === 'unknown' || uncertainBaseline.value !== null)
 const detail = computed(() => state.value?.job?.detail)
+const diagnosticsVisible = computed(() => upgradeDiagnosticsVisible(state.value))
 const canStart = computed(() => !!state.value?.enabled && state.value.can_upgrade && fresh.value &&
   !reading.value && !submitting.value && !unknown.value &&
   !['running', 'failed', 'unknown'].includes(detail.value?.rollback || '') &&
@@ -41,7 +46,7 @@ function rememberPending(value: string | null) {
 }
 function applyStatus(value: UpgradeSyncStatus) {
   if (!identityCurrent()) return
-  if (state.value?.job?.id !== value.job?.id) resetDiagnostics()
+  if (state.value?.job?.id !== value.job?.id || !upgradeDiagnosticsVisible(value)) resetDiagnostics()
   state.value = value
   if (!scheduleDirty.value) scheduleEnabled.value = value.schedule?.enabled ?? true
   fresh.value = true; error.value = ''; reconnecting.value = false
@@ -93,12 +98,13 @@ function diagnosticFailure(e: unknown, fallback: string) {
     authExpired = true; fresh.value = false
     return '登录已过期，请重新登录后查看诊断。'
   }
+  if (e instanceof HttpError && e.status === 403) return '没有查看升级诊断的权限，请联系升级操作员。'
   if (e instanceof HttpError && e.status === 404) return '当前服务暂未提供此任务的诊断，请刷新升级状态。'
   return fallback
 }
 async function loadDiagnostics() {
   const jobId = state.value?.job?.id, revision = jobRevision
-  if (!jobId || disposed || authExpired || diagnosticsLoading.value) return
+  if (!jobId || !diagnosticsVisible.value || disposed || authExpired || diagnosticsLoading.value) return
   diagnosticsLoading.value = true; diagnosticsError.value = ''
   try {
     const response = await bounded(signal => api.upgradeDiagnostics(jobId, signal), true)
@@ -117,19 +123,12 @@ function toggleDiagnostics() {
 }
 async function downloadLog() {
   const jobId = state.value?.job?.id, revision = jobRevision
-  if (!jobId || disposed || authExpired || downloadingLog.value) return
+  if (!jobId || !diagnosticsVisible.value || disposed || authExpired || downloadingLog.value) return
   downloadingLog.value = true; logError.value = ''
   try {
     const file = await bounded(signal => api.upgradeLog(jobId, signal), true)
     if (disposed || revision !== jobRevision) return
-    const url = URL.createObjectURL(file.blob)
-    const link = document.createElement('a')
-    try {
-      link.href = url; link.download = file.filename
-      document.body.appendChild(link); link.click()
-    } finally {
-      link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000)
-    }
+    saveBlob(file.blob, file.filename)
   } catch (e) {
     if (!disposed && revision === jobRevision)
       logError.value = diagnosticFailure(e, '诊断日志暂时无法下载，请稍后重试；升级任务不会重复提交。')
@@ -155,6 +154,7 @@ async function refresh() {
       reconnecting.value = false
       error.value = e instanceof HttpError && e.status === 404 ? '服务端尚未提供页面升级功能。' : e instanceof Error ? e.message : '升级状态读取失败'
     }
+    return false
   } finally { reading.value = false }
 }
 async function synchronize() {
@@ -201,14 +201,17 @@ async function recoverCurrent() {
   }
   finally { submitting.value = false; if (!disposed) void refresh() }
 }
+// 设置页各面板常驻挂载以保留未保存输入;只有当前面板且标签可见时轮询。
+const poll = useVisiblePoll(() => refresh(), () => pollDelay({ visibleMs: 5000 }, { hidden: pageHidden(), active: props.active }))
+watch(() => props.active, active => { if (active) void poll.now(); else poll.reschedule() })
 onMounted(() => {
   try { uncertainBaseline.value = sessionStorage.getItem(pendingKey) } catch { /* Storage may be unavailable. */ }
   void refresh()
-  timer = setInterval(() => { void refresh() }, 5000)
+  poll.start()
 })
 onBeforeUnmount(() => {
   disposed = true
-  if (timer) clearInterval(timer)
+  poll.stop()
   for (const request of requests) request.abort()
 })
 </script>
@@ -226,7 +229,7 @@ onBeforeUnmount(() => {
     </slot></div>
     <p v-if="error" :role="reconnecting ? 'status' : 'alert'" :class="reconnecting ? 'warning' : 'error'">{{ error }}</p>
     <p v-if="submitError" role="alert" class="error">{{ submitError }}</p>
-    <UpgradeJobReport v-if="state" :state="state" :unknown="unknown" :diagnostics="diagnostics"
+    <UpgradeJobReport v-if="state" :state="state" :unknown="unknown" :diagnostics="diagnostics" :diagnostics-visible="diagnosticsVisible"
       :diagnostics-open="diagnosticsOpen" :diagnostics-loading="diagnosticsLoading"
       :diagnostics-error="diagnosticsError" :log-error="logError" />
     <div class="controls settings-actions">
@@ -234,7 +237,7 @@ onBeforeUnmount(() => {
       <button class="btn-ghost" type="button" :disabled="reading || submitting || authExpired" @click="refresh">{{ reading ? '正在读取…' : '刷新升级状态' }}</button>
       <button v-if="state?.job?.can_recover" class="btn-ghost" type="button" :disabled="reading || submitting || authExpired" @click="recoverCurrent">恢复当前任务</button>
       <span v-if="state?.job?.recovery?.attempts">恢复已尝试 {{ state.job.recovery.attempts }} 次 · {{ state.job.recovery.code }}</span>
-      <template v-if="state?.job">
+      <template v-if="state?.job && diagnosticsVisible">
         <button class="btn-ghost" type="button" data-testid="upgrade-diagnostics-toggle" :aria-expanded="diagnosticsOpen" aria-controls="upgrade-timeline" :disabled="authExpired" @click="toggleDiagnostics">{{ diagnosticsOpen ? '收起诊断' : '查看诊断' }}</button>
         <button class="btn-ghost" type="button" data-testid="upgrade-log-download" :disabled="downloadingLog || authExpired" @click="downloadLog">{{ downloadingLog ? '正在下载…' : '下载诊断日志' }}</button>
         <button v-if="diagnosticsOpen" class="btn-ghost" type="button" :disabled="diagnosticsLoading || authExpired" @click="loadDiagnostics">刷新诊断</button>

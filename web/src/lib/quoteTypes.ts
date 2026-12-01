@@ -128,6 +128,8 @@ export type WorkerToMainMsg =
   | { type: 'STAT'; stat: WorkerStat } // worker→main 埋点
   | { type: 'OPEN'; at: number }
   | { type: 'CLOSE'; at: number; code?: number; reason?: string; retryInMs: number }
+  /** 网关拒绝当前令牌,worker 已停止重连;主线程走登录过期处理 */
+  | { type: 'AUTH_FAILED'; at: number }
   | { type: 'ERROR'; at: number; message: string }
 
 /* ============================ 主线程对外 API ============================ */

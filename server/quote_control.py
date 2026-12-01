@@ -7,14 +7,16 @@ from pathlib import Path
 import time
 from contextlib import suppress, asynccontextmanager, ExitStack
 from functools import partial
-from fastapi import APIRouter, Body, Request
+from fastapi import APIRouter, Body, Depends, Request
 from fastapi.responses import JSONResponse
 import uuid
+from server.maintainers import can_manage_request, require_maintainer
 from server.quote_credentials import QuoteFileLease as _Lease
 from server.quote_credentials import config_dir, public_view, merged, save_quote, revision, session_revision, stop_intent, resolve_device_id, resolve_runtime_directory, recover_for_deployment, QuoteCredentialsBusy
 from server.quote_deployment import deployment_guard, QuoteDeploymentBusy, safe_path
 from server.quote_io import run_quote_io, settle_quote_task
 from server.upgrade_config_io import atomic_stream
+from server.collector_supervisor import RetryBackoff
 _REQUIRED=('QB_MYSQL_HOST','QB_MYSQL_USER','QB_MYSQL_PASSWORD','QB_MYSQL_DB')
 class QuoteConfigurationError(ValueError):
     def __init__(self,code,note='行情配置保存或初始化失败，请检查配置后重试'):
@@ -348,108 +350,133 @@ class QuoteControl:
         if 'unavailable' in (self._stats.get('snapshot_quotes'),self._stats.get('snapshot_trades')):
             self._note+='；当日快照补取未完成，当前只显示已成功采集的数据'
     async def _supervise(self,values):
-        attempt=0;logins=0;refresh=False
-        healthy_since=None;last_data_at=None;last_quotes=0
-        session_started=None;first_session_data_at=None
-        def update(**data):
-            nonlocal attempt,logins,healthy_since,last_data_at,last_quotes,first_session_data_at
-            # ACKs and one frame cannot prove a recovered feed. Require five
-            # minutes of advancing quotes with no gap exceeding one minute.
-            count=data.get('quotes_received',0)
-            if data.get('state')=='streaming' and count>last_quotes:
-                now=time.monotonic()
-                if first_session_data_at is None:first_session_data_at=now
-                if healthy_since is None or last_data_at is None or now-last_data_at>60:healthy_since=now
-                last_data_at=now;last_quotes=count
-                if now-healthy_since>=300:attempt=0;logins=0
-            self._update(**data)
-        def login_started():
-            nonlocal logins
-            logins+=1
+        run=_SupervisorRun(self,values)
         try:
             while True:
                 try:
-                    if refresh:
-                        self._state='connecting';self._code='QUOTE_LOGIN_REFRESH';self._note='行情认证失效，等待恢复条件后重新登录'
-                        if self._pending_login is None and logins>=3:
-                            self._state='auth_failed';self._code='QUOTE_AUTH_REJECTED';self._note='行情认证无法恢复，请检查账号及认证服务后重试'
-                            return
-                        if self._pending_login is None and self._last_login_at is not None:
-                            delay=self._last_login_at+60*(2**max(logins-1,0))-time.monotonic()
-                            if delay>0:await asyncio.sleep(delay)
-                        async with self._operation():
-                            fresh=await self._io(merged,{},self.directory,self.runtime_directory)
-                            if not fresh.get('password') or not fresh.get('account'):
-                                self._state='auth_failed';self._code='QUOTE_AUTH_REJECTED';self._note='行情认证无法恢复，请检查账号及认证服务后重试'
-                                return
-                            self._state='connecting';self._code='QUOTE_LOGIN_REFRESH';self._note='行情认证失效，正在重新登录'
-                            values=await self._io(self._refresh_login,fresh,login_started)
-                            await self._load_dictionary(values, '行情字典初始化失败，请检查字典配置')
-                            refresh=False
-                    self._state='connecting'
-                    # Quote counters belong to one socket; the stable time
-                    # window survives a proven normal token rotation.
-                    last_quotes=0;first_session_data_at=None;session_started=time.monotonic()
-                    if self._session:await self._session(values,update)
-                    else:
-                        from collector.managed_session import collect
-                        await collect(values,update,self._database_options(),dictionary_resolver=self._dictionary_resolver)
+                    if run.refresh and not await self._relogin(run):return
+                    await self._collect_once(run)
                     raise ConnectionError('PUBLIC_FEED_ENDED')
                 except asyncio.CancelledError:raise
                 except ImportError:
                     result=_runtime_unavailable()
                     self._state='error';self._code=result['code'];self._note=result['note'];return
                 except (QuoteDeploymentBusy,QuoteCredentialsBusy) as exc:
-                    healthy_since=None;last_data_at=None
+                    run.health.interrupted()
                     self._state='waiting_upgrade' if isinstance(exc,QuoteDeploymentBusy) else 'retrying'
                     self._code=exc.code;self._note=str(exc)
                     await asyncio.sleep(1)
                 except QuoteConfigurationError as exc:
                     self._state='error';self._code=exc.code;self._note=str(exc);return
                 except Exception as exc:
-                    import httpx
-                    from collector.qb_login import QuoteLoginError
-                    from collector.qb_gateway import QuoteAuthenticationError
-                    token_expired=isinstance(exc,QuoteAuthenticationError) and str(exc)=='QUOTE_TOKEN_EXPIRED'
-                    now=time.monotonic()
-                    if (token_expired and first_session_data_at is not None and last_data_at is not None
-                            and last_data_at>first_session_data_at and now-last_data_at<=60):
-                        self._state='connecting';self._code='QUOTE_TOKEN_REFRESH';self._note='行情令牌正常到期，正在沿用现有会话续期'
-                        # Even an unusually short but data-bearing token cannot
-                        # create an unpaced authentication loop.
-                        delay=5-(now-session_started)
-                        if delay>0:await asyncio.sleep(delay)
-                        continue
-                    healthy_since=None;last_data_at=None
-                    denied=(isinstance(exc,httpx.HTTPStatusError) and exc.response.status_code in (401,403)) or (
-                        isinstance(exc,QuoteAuthenticationError) and str(exc)=='QUOTE_AUTH_REJECTED')
-                    if denied or isinstance(exc,QuoteLoginError):
-                        refresh=True
-                        if isinstance(exc,QuoteLoginError):
-                            self._state='auth_failed';self._code='QUOTE_AUTH_REJECTED';self._note='行情登录被拒绝，请检查账号及认证服务后重试';return
-                        continue
-                    if isinstance(exc,ValueError) and str(exc).startswith('QUOTE_CONFIG_CHANGED'):
-                        self._pending_login=None
-                        values=await self._io(merged,{},self.directory,self.runtime_directory)
-                        refresh=False
-                        continue
-                    network=isinstance(exc,(httpx.TransportError,TimeoutError,ConnectionError)) or (isinstance(exc,httpx.HTTPStatusError) and (exc.response.status_code>=500 or exc.response.status_code==429))
-                    connection_code=getattr(exc,'code','QUOTE_CONNECTION_FAILED')
-                    if isinstance(exc,QuoteAuthenticationError):
-                        connection_code=('QUOTE_TOKEN_EXPIRED' if token_expired else
-                            'QUOTE_TOKEN_MISSING' if str(exc) in ('QUOTE_TOKEN_MISSING','authenticate 未返回 token')
-                            else 'QUOTE_AUTH_PROTOCOL_ERROR')
-                    self._code='QUOTE_LOGIN_NETWORK_FAILED' if refresh and network else ('QUOTE_LOGIN_FAILED' if refresh else connection_code)
-                    if refresh and not network:
-                        self._state='error';self._note='行情重新登录未完成，请检查登录服务及配置';return
-                    self._note='行情登录网络暂不可用，正在有界重试' if refresh else '行情连接或入库中断，正在有界退避重连；错误详情不含凭据'
-                    self._state='retrying'
-                    attempt+=1
-                    if (refresh and logins>=3) or attempt>=4:
-                        self._state='error';self._note='行情恢复重试额度已用尽，请检查网络及服务后重新启动';return
-                    await asyncio.sleep((5,10,30)[min(attempt-1,2)])
+                    if not await self._recover(run,exc):return
         finally:
             if self._lease:self._lease.release();self._lease=None
+    def _auth_failed(self,note):
+        self._state='auth_failed';self._code='QUOTE_AUTH_REJECTED';self._note=note
+    async def _relogin(self,run):
+        self._state='connecting';self._code='QUOTE_LOGIN_REFRESH';self._note='行情认证失效，等待恢复条件后重新登录'
+        if self._pending_login is None and run.relogins>=3:
+            self._auth_failed('行情认证无法恢复，请检查账号及认证服务后重试');return False
+        if self._pending_login is None and self._last_login_at is not None:
+            pause=min(60*(2**max(run.logins-1,0)),_SLOW_RETRY_SECONDS)
+            delay=self._last_login_at+pause-time.monotonic()
+            if delay>0:await asyncio.sleep(delay)
+        async with self._operation():
+            fresh=await self._io(merged,{},self.directory,self.runtime_directory)
+            if not fresh.get('password') or not fresh.get('account'):
+                self._auth_failed('行情认证无法恢复，请检查账号及认证服务后重试');return False
+            self._state='connecting';self._code='QUOTE_LOGIN_REFRESH';self._note='行情认证失效，正在重新登录'
+            run.values=await self._io(self._refresh_login,fresh,run.login_started)
+            run.relogins+=1
+            await self._load_dictionary(run.values, '行情字典初始化失败，请检查字典配置')
+            run.refresh=False
+        return True
+    async def _collect_once(self,run):
+        self._state='connecting'
+        run.health.session()
+        if self._session:await self._session(run.values,run.update)
+        else:
+            from collector.managed_session import collect
+            await collect(run.values,run.update,self._database_options(),dictionary_resolver=self._dictionary_resolver)
+    async def _recover(self,run,exc):
+        """Classify one collector failure; False means the supervisor stops."""
+        import httpx
+        from collector.qb_login import QuoteLoginError
+        from collector.qb_gateway import QuoteAuthenticationError
+        token_expired=isinstance(exc,QuoteAuthenticationError) and str(exc)=='QUOTE_TOKEN_EXPIRED'
+        now=time.monotonic()
+        if token_expired and run.health.rotated(now):
+            self._state='connecting';self._code='QUOTE_TOKEN_REFRESH';self._note='行情令牌正常到期，正在沿用现有会话续期'
+            # Even an unusually short but data-bearing token cannot
+            # create an unpaced authentication loop.
+            delay=5-(now-run.health.session_started)
+            if delay>0:await asyncio.sleep(delay)
+            return True
+        run.health.interrupted()
+        if isinstance(exc,QuoteLoginError):
+            self._auth_failed('行情登录被拒绝，请检查账号及认证服务后重试');return False
+        if (isinstance(exc,httpx.HTTPStatusError) and exc.response.status_code in (401,403)) or (
+                isinstance(exc,QuoteAuthenticationError) and str(exc)=='QUOTE_AUTH_REJECTED'):
+            run.refresh=True;return True
+        if isinstance(exc,ValueError) and str(exc).startswith('QUOTE_CONFIG_CHANGED'):
+            self._pending_login=None
+            run.values=await self._io(merged,{},self.directory,self.runtime_directory)
+            run.refresh=False
+            return True
+        network=isinstance(exc,(httpx.TransportError,TimeoutError,ConnectionError)) or (isinstance(exc,httpx.HTTPStatusError) and (exc.response.status_code>=500 or exc.response.status_code==429))
+        connection_code=getattr(exc,'code','QUOTE_CONNECTION_FAILED')
+        if isinstance(exc,QuoteAuthenticationError):
+            connection_code=('QUOTE_TOKEN_EXPIRED' if token_expired else
+                'QUOTE_TOKEN_MISSING' if str(exc) in ('QUOTE_TOKEN_MISSING','authenticate 未返回 token')
+                else 'QUOTE_AUTH_PROTOCOL_ERROR')
+        self._code='QUOTE_LOGIN_NETWORK_FAILED' if run.refresh and network else ('QUOTE_LOGIN_FAILED' if run.refresh else connection_code)
+        if run.refresh and not network:
+            self._state='error';self._note='行情重新登录未完成，请检查登录服务及配置';return False
+        delay=run.backoff.failure()
+        self._state='retrying'
+        self._note=('行情恢复快速重试额度已用尽，已转为每5分钟重试；请检查网络及服务' if run.backoff.slow
+                    else '行情登录网络暂不可用，正在有界重试' if run.refresh
+                    else '行情连接或入库中断，正在有界退避重连；错误详情不含凭据')
+        await asyncio.sleep(delay)
+        return True
+_FAST_RETRY_DELAYS=(5,10,30)
+_SLOW_RETRY_SECONDS=300
+class _FeedHealth:
+    """ACKs and one frame cannot prove a recovered feed: require five minutes of
+    advancing quotes with no gap exceeding one minute."""
+    def __init__(self):
+        self.healthy_since=None;self.last_data_at=None;self.last_quotes=0
+        self.session_started=None;self.first_session_data_at=None
+    def session(self):
+        # Quote counters belong to one socket; the stable time window survives
+        # a proven normal token rotation.
+        self.last_quotes=0;self.first_session_data_at=None;self.session_started=time.monotonic()
+    def observe(self,data):
+        count=data.get('quotes_received',0)
+        if data.get('state')!='streaming' or count<=self.last_quotes:return False
+        now=time.monotonic()
+        if self.first_session_data_at is None:self.first_session_data_at=now
+        if self.healthy_since is None or self.last_data_at is None or now-self.last_data_at>60:self.healthy_since=now
+        self.last_data_at=now;self.last_quotes=count
+        return now-self.healthy_since>=300
+    def interrupted(self):
+        self.healthy_since=None;self.last_data_at=None
+    def rotated(self,now):
+        return (self.first_session_data_at is not None and self.last_data_at is not None
+                and self.last_data_at>self.first_session_data_at and now-self.last_data_at<=60)
+class _SupervisorRun:
+    """One collector supervision: login budget, retry pacing and feed health."""
+    def __init__(self,control,values):
+        self.control=control;self.values=values;self.refresh=False
+        self.logins=0;self.relogins=0;self.health=_FeedHealth()
+        self.backoff=RetryBackoff(_FAST_RETRY_DELAYS,fast_attempts=len(_FAST_RETRY_DELAYS),slow_delay=_SLOW_RETRY_SECONDS)
+    def login_started(self):
+        self.logins+=1
+    def update(self,**data):
+        if self.health.observe(data):
+            self.backoff.reset();self.logins=0;self.relogins=0
+        self.control._update(**data)
 class UnavailableQuoteControl:
     """Expose a known unsafe configuration without touching its rejected path."""
     def __init__(self,code):
@@ -477,18 +504,19 @@ def quote_router(control):
             return JSONResponse({'ok':False,'code':exc.code,'hint':str(exc)},status_code=400)
     @r.get('')
     def status(request:Request):
-        try:return {'ok':True,'data':control.status(request.state.user.user_id)}
+        try:return {'ok':True,'data':{**control.status(request.state.user.user_id),'can_manage':can_manage_request(request)}}
         except QuoteCredentialsBusy as exc:
             return JSONResponse({'ok':False,'code':exc.code,'hint':str(exc)},status_code=409)
-    @r.put('')
+    maintained=[Depends(require_maintainer)]
+    @r.put('',dependencies=maintained)
     async def save(request:Request,body:dict=Body(default_factory=dict)):
         return await invoke(control.save(request.state.user.user_id,body))
-    @r.post('/test')
+    @r.post('/test',dependencies=maintained)
     async def test(request:Request,body:dict=Body(default_factory=dict)):
         return await invoke(control.test(request.state.user.user_id,body))
-    @r.post('/start')
+    @r.post('/start',dependencies=maintained)
     async def start(request:Request,body:dict=Body(default_factory=dict)):
         return await invoke(control.start(request.state.user.user_id,body))
-    @r.post('/stop')
+    @r.post('/stop',dependencies=maintained)
     async def stop(request:Request):return await invoke(control.stop(request.state.user.user_id))
     return r

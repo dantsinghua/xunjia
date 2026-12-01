@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import fcntl
 import os
 from pathlib import Path
 import platform
@@ -12,11 +11,13 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from contextlib import contextmanager, ExitStack
+from contextlib import ExitStack
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import DeployError, atomic_json, fsync_dir, safe_prefix, safe_service, sha256, verify_bundle
 from manager import Manager, install_offline_dependencies, lock_private_file, process_owns_listener, run
+from sysutil import exclusive_lock, file_digest, parse_properties, verified_once
+from control_bootstrap import restore_bootstrap
 import mount_xunjia
 
 UNIT = 'xunjia-upgrade-control.service'
@@ -163,14 +164,8 @@ def owns_child_listener(pid, runtime):
     return False
 
 
-@contextmanager
 def control_lock(path):
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield fd
-    finally:
-        os.close(fd)
+    return exclusive_lock(path)
 
 
 def prepare_runtime(bundle, prefix, build):
@@ -179,14 +174,7 @@ def prepare_runtime(bundle, prefix, build):
         return _prepare_runtime(bundle, prefix, build, fd)
 
 
-def _prepare_runtime(bundle, prefix, build, lock_fd):
-    from process_identity import owner_identity, owner_state
-    from functools import partial
-    # Children retain the preparation lock if their parent dies mid-install.
-    prepare_run = partial(run, pass_fds=(lock_fd,))
-    root = private_root(prefix / 'control')
-    releases = private_root(root / 'releases')
-    runtime = releases / build
+def _runtime_files(bundle):
     files = {Path('VERSION.json'): bundle / 'VERSION.json'}
     files.update({Path('deploy') / p.name: p for p in (bundle / 'deploy').iterdir() if p.is_file()})
     relay = bundle / 'app/relay'
@@ -194,12 +182,16 @@ def _prepare_runtime(bundle, prefix, build, lock_fd):
     for path in (bundle / 'app/server').iterdir():
         if path.is_file() and (path.name in ('__init__.py', 'auth.py', 'quote_credentials.py', 'quote_deployment.py') or path.name.startswith('upgrade_')):
             files[Path('server') / path.name] = path
-    expected = {str(name): sha256(source) for name, source in files.items()}
+    return files
+
+
+def _claim_preparation(bundle, root, runtime, staging, build, expected):
+    """Journal this preparation; resume only an identical one whose owner ended."""
+    from process_identity import owner_identity, owner_state
     journal = root / 'preparation.json'
     if journal.is_symlink():raise DeployError('CONTROL_PREPARATION_UNSAFE')
     claim = {'build': build, 'files': expected, 'requirements': sha256(bundle / 'requirements.lock')}
     old = json.loads(journal.read_text()) if journal.exists() else None
-    staging = releases / (build + '.preparing')
     if old and old.get('phase') != 'ready':
         if any(old.get(key) != value for key, value in claim.items()):
             raise DeployError('CONTROL_PREPARATION_IDENTITY_CHANGED')
@@ -223,6 +215,10 @@ def _prepare_runtime(bundle, prefix, build, lock_fd):
     claim.update(owner=owner_identity(), phase='preparing', staging_owned=not runtime.exists(),
                  venv_owned=not (root / 'venv-ready.json').exists())
     atomic_json(journal, claim)
+    return journal, claim
+
+
+def _require_preparation_space(bundle, root, files):
     required = sum(source.stat().st_size for source in files.values())
     if not (root / 'venv-ready.json').exists():
         import zipfile
@@ -232,24 +228,30 @@ def _prepare_runtime(bundle, prefix, build, lock_fd):
                     required += sum(item.file_size for item in archive.infolist())
     if shutil.disk_usage(root).free < required + 256 * 1024 * 1024:
         raise DeployError('CONTROL_DISK_SPACE_INSUFFICIENT')
+
+
+def _stage_runtime(releases, runtime, staging, files, expected):
     if runtime.exists():
         if runtime.resolve() != runtime:
             raise DeployError('CONTROL_RUNTIME_SYMLINK')
-        actual = {str(path.relative_to(runtime)): sha256(path) for path in runtime.rglob('*') if path.is_file()}
+        actual = {str(path.relative_to(runtime)): file_digest(path) for path in runtime.rglob('*') if path.is_file()}
         if any(path.is_symlink() for path in runtime.rglob('*')) or actual != expected:
             raise DeployError('CONTROL_RUNTIME_CHANGED')
-    else:
-        if staging.exists():
-            raise DeployError('CONTROL_RUNTIME_PREPARATION_INTERRUPTED')
-        staging.mkdir(mode=0o700)
-        for name, source in files.items():
-            destination = staging / name
-            destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with destination.open('xb') as stream:
-                stream.write(source.read_bytes()); stream.flush(); os.fsync(stream.fileno())
-            destination.chmod(0o600)
-        os.replace(staging, runtime)
-        fsync_dir(releases)
+        return
+    if staging.exists():
+        raise DeployError('CONTROL_RUNTIME_PREPARATION_INTERRUPTED')
+    staging.mkdir(mode=0o700)
+    for name, source in files.items():
+        destination = staging / name
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with destination.open('xb') as stream:
+            stream.write(source.read_bytes()); stream.flush(); os.fsync(stream.fileno())
+        destination.chmod(0o600)
+    os.replace(staging, runtime)
+    fsync_dir(releases)
+
+
+def _prepare_venv(bundle, prefix, root, prepare_run):
     python = root / 'venv/bin/python'
     ready = root / 'venv-ready.json'
     if ready.is_symlink() or (root / 'venv').is_symlink():
@@ -271,12 +273,28 @@ def _prepare_runtime(bundle, prefix, build, lock_fd):
             raise DeployError('CONTROL_DEPENDENCIES_CHANGED_REVIEW_REQUIRED')
         if str(python.resolve()) != saved['base']:
             raise DeployError('CONTROL_PYTHON_BASE_CHANGED')
+    return python
+
+
+def _prepare_runtime(bundle, prefix, build, lock_fd):
+    from functools import partial
+    # Children retain the preparation lock if their parent dies mid-install.
+    prepare_run = partial(run, pass_fds=(lock_fd,))
+    root = private_root(prefix / 'control')
+    releases = private_root(root / 'releases')
+    runtime = releases / build
+    staging = releases / (build + '.preparing')
+    files = _runtime_files(bundle)
+    expected = {str(name): file_digest(source) for name, source in files.items()}
+    journal, claim = _claim_preparation(bundle, root, runtime, staging, build, expected)
+    _require_preparation_space(bundle, root, files)
+    _stage_runtime(releases, runtime, staging, files, expected)
+    python = _prepare_venv(bundle, prefix, root, prepare_run)
     # Import the standalone entrypoint, never server.app, with this stable Python.
     prepare_run([str(python), '-I', '-B', str(runtime / 'deploy/upgrade_daemon.py'), '--help'])
     claim['phase'] = 'ready'
     atomic_json(journal, claim)
     return root, runtime
-
 
 def validate_install_mode(mode, business_service):
     if mode not in ('running', 'full') or mode == 'full' and business_service is None:
@@ -286,27 +304,61 @@ def validate_install_mode(mode, business_service):
 
 
 def install(bundle, prefix, *, config_dir=Path('/etc/nginx'), unit_dir=Path('/etc/systemd/system'),
-            mode='running', business_service=None):
+            mode='running', business_service=None, authorization=None):
     validate_install_mode(mode, business_service)
     prefix=safe_prefix(prefix);root=private_root(prefix/'control')
     with control_lock(root / 'activation.lock'):
-        return _install(bundle,prefix,config_dir=config_dir,unit_dir=unit_dir,mode=mode,business_service=business_service)
+        return _install(bundle,prefix,config_dir=config_dir,unit_dir=unit_dir,mode=mode,business_service=business_service,
+                        authorization=authorization)
 
 
 def _install(bundle, prefix, *, config_dir=Path('/etc/nginx'), unit_dir=Path('/etc/systemd/system'),
-             mode='running', business_service=None):
+             mode='running', business_service=None, authorization=None):
     validate_install_mode(mode, business_service)
     bundle, prefix = Path(bundle), safe_prefix(prefix)
-    version = verify_bundle(bundle)
-    from control_contract import FROZEN, check_installed
+    version = verified_once(bundle, verify_bundle)
+    from control_contract import FROZEN, bootstrap_bytes, check_installed
     try:
-        check_installed(bundle, prefix)
+        replacements = check_installed(bundle, prefix, installing=True, authorization=authorization)['bootstrap_replacements']
     except ValueError as exc:
         raise DeployError(str(exc)) from None
     build = version['build_id']
     if not re.fullmatch('[0-9a-f]{64}', build):
         raise DeployError('CONTROL_BUILD_INVALID')
-    mount_xunjia.plan(config_dir, bundle / 'deploy')
+    mount_xunjia.plan(config_dir,bundle/'deploy',backend=mount_xunjia.configured_backend(prefix,bundle),backup_root=prefix/'state/nginx-mount')
+    job_id = _record_recovery_job(prefix, build)
+    root, runtime = prepare_runtime(bundle, prefix, build)
+    from control_bootstrap import owner_identity
+    _place_frozen_bootstrap(bundle, root, replacements, FROZEN, bootstrap_bytes)
+    desired = unit_text(prefix)
+    unit = Path(unit_dir) / UNIT
+    journal = root / 'activation.json'
+    record = _activation_record(prefix, root, runtime, unit, desired, journal, job_id=job_id, config_dir=config_dir,
+                                mode=mode, business_service=business_service, replacements=replacements,
+                                owner=owner_identity())
+    if record['bootstrap'] and record['active']:
+        quiesce_old_supervisor(root, unit)
+    atomic_json(journal, record)
+    try:
+        replace_bootstrap(bundle, root, record['bootstrap'])
+        options = {'mode': mode, 'business_service': business_service} if mode == 'full' else {}
+        result = activate(bundle, prefix, root, runtime, build, config_dir, unit_dir, **options)
+        record=json.loads(journal.read_text())
+        atomic_json(journal, {**record, 'phase': 'COMMITTED'})
+        return result
+    except BaseException:
+        try:
+            record=json.loads(journal.read_text())
+            rollback_activation(prefix, root, unit, desired, record)
+            atomic_json(journal, {**record, 'phase': 'ROLLED_BACK'})
+        except BaseException:
+            atomic_json(journal, {**record, 'phase': 'RECOVERY_REQUIRED'})
+            raise DeployError('CONTROL_ACTIVATION_ROLLBACK_UNCONFIRMED') from None
+        raise
+
+
+def _record_recovery_job(prefix, build):
+    """Bind this control installation to the running upgrade job's saved baseline, if any."""
     job_id = os.environ.get('XUNJIA_UPGRADE_JOB_ID', '')
     if job_id:
         if not re.fullmatch('[0-9a-f]{32}', job_id):
@@ -315,18 +367,26 @@ def _install(bundle, prefix, *, config_dir=Path('/etc/nginx'), unit_dir=Path('/e
         if stage.resolve() != stage or not (stage / 'baseline.json').is_file():
             raise DeployError('CONTROL_RECOVERY_BASELINE_REQUIRED')
         atomic_json(stage / 'control-recovery.json', {'job_id': job_id, 'build_id': build})
-    root, runtime = prepare_runtime(bundle, prefix, build)
+    return job_id
+
+
+def _place_frozen_bootstrap(bundle, root, replacements, frozen, bootstrap_bytes):
     # Frozen bootstrap is deliberately outside the selectable candidate tree.
-    from control_bootstrap import owner_identity
-    for name, source in FROZEN.items():
-        destination=root/name;data=(bundle/'deploy'/source).read_bytes()
-        if destination.parent.resolve()!=destination.parent or destination.is_symlink() or destination.exists() and destination.read_bytes()!=data:
+    for name, source in frozen.items():
+        destination=root/name;data=bootstrap_bytes(bundle,source)
+        if destination.parent.resolve()!=destination.parent or destination.is_symlink():
+            raise DeployError('CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED')
+        if destination.exists() and destination.read_bytes()!=data and (
+                replacements.get(name, {}).get('before')!=sha256(destination)):
             raise DeployError('CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED')
         if not destination.exists():
             destination.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
             mount_xunjia.atomic_write(destination,data)
-    desired = unit_text(prefix)
-    unit = Path(unit_dir) / UNIT
+
+
+def _activation_record(prefix, root, runtime, unit, desired, journal, *, job_id, config_dir, mode,
+                       business_service, replacements, owner):
+    """Review the existing unit/current/journal, finish an interrupted activation, describe this one."""
     current, installed = root / 'current', root / 'installed.json'
     if unit.is_symlink() or (unit.exists() and unit.read_bytes() != desired):
         raise DeployError('CONTROL_SERVICE_ALREADY_EXISTS_UNREVIEWED')
@@ -336,7 +396,6 @@ def _install(bundle, prefix, *, config_dir=Path('/etc/nginx'), unit_dir=Path('/e
         if not current.is_symlink() or current.resolve().parent != root / 'releases':
             raise DeployError('CONTROL_CURRENT_UNREVIEWED')
     from upgrade_supervisor import unit_status
-    journal = root / 'activation.json'
     if journal.is_symlink():
         raise DeployError('CONTROL_METADATA_SYMLINK')
     if journal.exists():
@@ -352,31 +411,57 @@ def _install(bundle, prefix, *, config_dir=Path('/etc/nginx'), unit_dir=Path('/e
             raise DeployError('CONTROL_SERVICE_ALREADY_EXISTS_UNREVIEWED')
         if status.get('ActiveState') not in ('active', 'inactive', 'failed'):
             raise DeployError('CONTROL_SERVICE_TRANSITIONING')
-    record = {'phase': 'PREPARED', 'target': str(runtime), 'owner': owner_identity(),
+    record = {'phase': 'PREPARED', 'target': str(runtime), 'owner': owner,
               'config_dir': str(config_dir), 'nginx': None, 'job_id': job_id,
               'previous': str(current.resolve()) if current.is_symlink() else None,
               'installed': json.loads(installed.read_text()) if installed.exists() else None,
               'unit_existed': unit.exists(), 'active': status.get('ActiveState') == 'active',
               'enabled': status.get('UnitFileState') == 'enabled', 'install_mode': mode,
-              'business_service': business_service}
+              'business_service': business_service,
+              'bootstrap': [{'path': name, **change} for name, change in sorted(replacements.items())]}
     if record['active'] and (record['previous'] is None or record['installed'] is None):
         raise DeployError('CONTROL_PREVIOUS_IDENTITY_UNPROVEN')
-    atomic_json(journal, record)
-    try:
-        options = {'mode': mode, 'business_service': business_service} if mode == 'full' else {}
-        result = activate(bundle, prefix, root, runtime, build, config_dir, unit_dir, **options)
-        record=json.loads(journal.read_text())
-        atomic_json(journal, {**record, 'phase': 'COMMITTED'})
-        return result
-    except BaseException:
-        try:
-            record=json.loads(journal.read_text())
-            rollback_activation(prefix, root, unit, desired, record)
-            atomic_json(journal, {**record, 'phase': 'ROLLED_BACK'})
-        except BaseException:
-            atomic_json(journal, {**record, 'phase': 'RECOVERY_REQUIRED'})
-            raise DeployError('CONTROL_ACTIVATION_ROLLBACK_UNCONFIRMED') from None
-        raise
+    return record
+
+
+def quiesce_old_supervisor(root, unit):
+    """A legacy in-memory supervisor must not recover a new bootstrap journal."""
+    from upgrade_supervisor import unit_status, unit_quiescent
+    prior=unit_status(UNIT)
+    if (prior.get('Id')!=UNIT or prior.get('FragmentPath')!=str(unit)
+            or prior.get('ActiveState')!='active'):
+        raise DeployError('CONTROL_SERVICE_IDENTITY_UNPROVEN')
+    # The installer owns activation.lock. Even a killed installer releases it;
+    # systemd then starts the service from the stable file actually on disk.
+    # This job is harmless when activation or inline rollback already started it.
+    run(['/usr/bin/systemd-run','--quiet','--collect','/usr/bin/flock','--exclusive','--close',
+         str(root/'activation.lock'),'/usr/bin/systemctl','start',UNIT],timeout=15)
+    run(['/usr/bin/systemctl','stop',UNIT],timeout=45)
+    if not unit_quiescent(UNIT,unit_status(UNIT)):
+        raise DeployError('CONTROL_STOP_NOT_CONFIRMED')
+
+
+def replace_bootstrap(bundle, root, changes):
+    """Apply journaled, signed bootstrap replacements; the old bytes are kept for rollback."""
+    from control_contract import FROZEN, bootstrap_bytes
+    if not changes:
+        return
+    saved = private_root(root / 'bootstrap-previous')
+    # If the machine stops after any helper replacement, the process started
+    # on reboot must already understand the new recovery record.
+    for change in sorted(changes,key=lambda item:item['path']!='bootstrap.py'):
+        destination = root / change['path']
+        data = bootstrap_bytes(bundle, FROZEN[change['path']])
+        if sha256(destination) == change['after']:
+            continue
+        if sha256(destination) != change['before']:
+            raise DeployError('CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED')
+        backup = saved / change['before']
+        if not backup.exists():
+            mount_xunjia.atomic_write(backup, destination.read_bytes())
+        if sha256(backup) != change['before']:
+            raise DeployError('CONTROL_BOOTSTRAP_BACKUP_INVALID')
+        mount_xunjia.atomic_write(destination, data, destination)
 
 
 def rollback_activation(prefix, root, unit, desired, record):
@@ -404,6 +489,7 @@ def rollback_activation(prefix, root, unit, desired, record):
         run(['/usr/bin/systemctl', 'stop', UNIT], timeout=45)
         if not unit_quiescent(UNIT, unit_status(UNIT)):
             raise DeployError('CONTROL_STOP_NOT_CONFIRMED')
+    restore_bootstrap(root, record.get('bootstrap'))
     if record['previous']:
         previous = Path(record['previous'])
         if previous.resolve() != previous or previous.parent != root / 'releases':
@@ -468,8 +554,7 @@ def activate(bundle, prefix, root, runtime, build, config_dir, unit_dir, *, mode
     run(['/usr/bin/systemctl', 'enable', UNIT], timeout=30)
     run(['/usr/bin/systemctl', 'restart' if changed else 'start', UNIT], timeout=45)
     def check_running_control():
-        status = run(['/usr/bin/systemctl', 'show', UNIT], timeout=10)
-        fields = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
+        fields = parse_properties(run(['/usr/bin/systemctl', 'show', UNIT], timeout=10))
         if (fields.get('Id') != UNIT or fields.get('FragmentPath') != str(unit)
                 or fields.get('ActiveState') != 'active'
                 or str(root / 'bootstrap.py') not in fields.get('ExecStart', '')
@@ -477,21 +562,23 @@ def activate(bundle, prefix, root, runtime, build, config_dir, unit_dir, *, mode
             raise DeployError('CONTROL_SERVICE_IDENTITY_UNPROVEN')
         probe(prefix, build)
     await_control(check_running_control, 'CONTROL_SERVICE_NOT_READY')
+    backend = mount_xunjia.configured_backend(prefix,bundle)
+    _site, original_site, _files = mount_xunjia.plan(config_dir,bundle/'deploy',backend=backend,backup_root=prefix/'state/nginx-mount')
+    site_host = mount_xunjia.portal_host(original_site)
     binary = mount_xunjia.running_nginx(config_dir)
     root_hash = entry_hash = None
+    portal_proof = None
     entry_status = 200; entry_proof = 'available'
     def check(phase):
-        nonlocal root_hash, entry_hash, entry_status, entry_proof
+        nonlocal root_hash, portal_proof, entry_hash, entry_status, entry_proof
         if phase == 'before':
-            root_body = mount_xunjia.http_read('/', '158.188.1.200')[1]
-            root_hash = mount_xunjia.digest(root_body)
+            root_hash, portal_proof = mount_xunjia.portal_identity(site_host)
             try:
-                entry_hash = mount_xunjia.digest(mount_xunjia.http_read('/xunjia/', '158.188.1.200')[1])
+                entry_hash = mount_xunjia.digest(mount_xunjia.http_read('/xunjia/', site_host)[1])
             except urllib.error.HTTPError as exc:
                 if mode != 'full' or exc.code not in (404, 502, 503, 504):
                     raise
-                _site, before, _files = mount_xunjia.plan(config_dir, bundle / 'deploy')
-                if b'/xunjia' not in before:
+                if b'/xunjia' not in original_site:
                     entry_proof = 'route_absent'
                 elif _business_stopped(prefix, business_service):
                     entry_proof = 'business_stopped'
@@ -505,11 +592,9 @@ def activate(bundle, prefix, root, runtime, build, config_dir, unit_dir, *, mode
         deadline = time.monotonic() + 12
         while True:
             try:
-                root_body = mount_xunjia.http_read('/', '158.188.1.200')[1]
-                if mount_xunjia.digest(root_body) != root_hash:
-                    raise DeployError('SOUTH_BANK_ROOT_CHANGED')
+                mount_xunjia.verify_portal(site_host, portal_proof)
                 probe(prefix, build)
-                if mount_xunjia.http_read('/xunjia/upgrade-recovery', '158.188.1.200')[1] != expected:
+                if mount_xunjia.http_read('/xunjia/upgrade-recovery', site_host)[1] != expected:
                     raise DeployError('CONTROL_NGINX_ROUTE_NOT_READY')
                 return
             except (urllib.error.URLError, TimeoutError, ConnectionError, DeployError) as exc:
@@ -526,10 +611,14 @@ def activate(bundle, prefix, root, runtime, build, config_dir, unit_dir, *, mode
                 # route while workers switch; never repeat activation or DDL.
                 time.sleep(min(.1, remaining))
     def persist(route):
-        route.update(root_sha256=root_hash, entry_sha256=entry_hash, install_mode=mode,
+        route.update(root_sha256=root_hash, entry_sha256=entry_hash, install_mode=mode, portal_host=site_host,
                      entry_http_status=entry_status, entry_preflight=entry_proof)
         journal=root/'activation.json';record=json.loads(journal.read_text())
         atomic_json(journal,{**record,'nginx':route})
-    mounted = mount_xunjia.apply(config_dir, bundle / 'deploy', prefix / 'state/nginx-mount',
-        lambda operation: mount_xunjia.nginx_run(binary, config_dir / 'nginx.conf', operation), check, persist=persist)
+    try:
+        with mount_xunjia.rendered_snippets(config_dir,bundle/'deploy',backend,prefix/'state/nginx-mount') as snippets:
+            mounted = mount_xunjia.apply(config_dir, snippets, prefix / 'state/nginx-mount',
+                lambda operation: mount_xunjia.nginx_run(binary, config_dir / 'nginx.conf', operation), check, persist=persist)
+    except mount_xunjia.MountError as exc:
+        raise DeployError(str(exc)) from exc
     return {'status': 'CONTROL_READY', 'build_id': build, 'nginx': mounted}

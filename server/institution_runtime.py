@@ -1,12 +1,19 @@
 """One institutional directory consumer; one selected account per signed-in workspace."""
 from __future__ import annotations
+from contextlib import closing
+from contextvars import ContextVar
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
+import re
+import sqlite3
+import stat
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit
 from relay.file_gateway import GatewayAuth,FileGatewayError
 from relay.file_gateway_connection import connection_client,protected_auth_path,TLS_FIELDS,resolve_tls_files
 from relay.gateway_paths import CONTRACT,DIRECTORY_PATH,ORGANIZATION_PATH,OFFLINE_SECONDS,InstitutionKeys,account_paths
@@ -17,15 +24,26 @@ from .institution_transport import InstitutionTransport
 from .receiver_ledger import account_lock
 from .institution_settings import atomic_write
 from . import manual_fence_sync
+from .egress_policy import check_host
+
+logger=logging.getLogger(__name__)
+_RETIRING_ADAPTER=ContextVar("retiring_institution_adapter",default=None)
+_AUTH_FILE=re.compile(r'institution-auth-[0-9a-f]{32}\.yaml')
+
+
+class _RedactedFailure(Exception):
+    """Carries the original traceback without exception text that may hold endpoints or keys."""
+
 
 class InstitutionRuntime:
     def __init__(self, repository, transport, config_path, state_path, *, clock=time.time, client_factory=None):
         self.repository,self.transport=repository,transport;self.path=Path(config_path)
         self.root=Path(state_path)/"institution-path-v1";self.clock=clock
-        self._lock=threading.RLock();self._stop=threading.Event();self._thread=None;self._lease=None
-        self.background_enabled=True
+        self._lock=threading.RLock();self._tick_lock=threading.Lock()
+        self._stop=threading.Event();self._thread=None;self._lease=None
+        self.background_enabled=True;self.changing=False
         self._factory=client_factory;self.config=None;self.auth=None;self.keys=None;self.directory=None;self.archive=None
-        self.errors={};self._last_friends={};self._last_org_request=0;self.applied_revision="";self._last_archive_prune=0
+        self.errors={};self._auth_path=None;self._auth_stamp=None;self._tls_material=();self._tls_retry_after=0;self._last_friends={};self._last_org_request=0;self.applied_revision="";self._last_archive_prune=0
         self.download_retention={"retention_days":30,"state":"not_run"}
         self._retention_after=""
         self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -38,23 +56,62 @@ class InstitutionRuntime:
     @property
     def configured(self):return self.config is not None
 
-    def _configuration_current(self):
+    def _failed(self, key, exc, code=None):
+        code=code or getattr(exc,"code",None) or type(exc).__name__
+        if self.errors.get(key)!=code:
+            logger.error("机构文件通道 %s 失败：%s",key,code,
+                exc_info=(_RedactedFailure,_RedactedFailure(type(exc).__name__),exc.__traceback__))
+        self.errors[key]=code
+
+    def _recovered(self, key):
+        if self.errors.pop(key,None) is not None:logger.info("机构文件通道 %s 已恢复",key)
+
+    @staticmethod
+    def _file_stamp(info):
+        return info.st_dev,info.st_ino,info.st_mode,info.st_size,info.st_mtime_ns,info.st_ctime_ns
+
+    def _auth_current(self):
+        try:return self._auth_path is not None and self._file_stamp(self._auth_path.stat())==self._auth_stamp
+        except OSError:return False
+
+    def _read_auth(self,path):
+        with os.fdopen(os.open(path,os.O_RDONLY|os.O_NONBLOCK),'rb') as stream:
+            info=os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or not 0<info.st_size<=16384:
+                raise ValueError('文件中转凭据权限或大小无效')
+            stamp=self._file_stamp(info)
+            data=stream.read(16385)
+            if len(data)!=info.st_size or self._file_stamp(path.stat())!=stamp or self._file_stamp(os.fstat(stream.fileno()))!=stamp:
+                raise ValueError('文件中转凭据正在变化，请重新读取')
+        return GatewayAuth.from_yaml(data.decode('utf-8-sig')),stamp
+
+    def _config_and_auth_current(self):
         from .institution_transition import ConfigTransition
         try:
             return (not os.path.lexists(ConfigTransition(self.path,self.repository,lock_dir=self.root/'config-locks').journal)
-                    and self.path.is_file()
+                    and self.path.is_file() and self._auth_current()
                     and hashlib.sha256(self.path.read_bytes()).hexdigest()==self.applied_revision)
         except OSError:return False
+
+    def _configuration_current(self):
+        return self._config_and_auth_current() and self._tls_current()
+
+    def _tls_current(self):
+        try:return self.configured and self._file_watermarks(self.config)==self._tls_material
+        except (OSError,ValueError):return False
 
     def load(self):
         if self.path.stat().st_mode & 0o077 or self.path.stat().st_size>65536:raise ValueError("机构连接配置权限或大小无效")
         raw=self.path.read_bytes();config=resolve_tls_files(json.loads(raw),self.path.parent)
         if not isinstance(config,dict) or config.get("contract")!=CONTRACT:raise ValueError("机构文件通道合同不匹配")
         if set(config)-{"contract","base_url","auth_file","hostname","addresses","directory_state_dir",*TLS_FIELDS}:raise ValueError("机构配置含不允许字段；路径由系统内置")
-        auth=GatewayAuth.from_file(protected_auth_path(self.path,config["auth_file"]))
+        auth_path=protected_auth_path(self.path,config["auth_file"])
+        auth,stamp=self._read_auth(auth_path)
         keys=InstitutionKeys.from_auth(auth)
         if self.keys is not None and keys.institution_id!=self.keys.institution_id:raise ValueError("机构凭据已变化，请保存配置清空旧业务后重新选择账号")
-        connection_client(config,auth,path=DIRECTORY_PATH)
+        _,material=self._checked_tls_client(config,auth)
+        self._auth_path,self._auth_stamp=auth_path,stamp
+        self._tls_material=material
         self.config,self.auth,self.keys=config,auth,keys
         self.state=self.root/keys.institution_id;self.state.mkdir(parents=True,exist_ok=True,mode=0o700)
         if 'directory_state_dir' in config and (not isinstance(config['directory_state_dir'],str) or not config['directory_state_dir'].strip()):
@@ -71,7 +128,7 @@ class InstitutionRuntime:
 
     def availability(self, wb, uid):
         """A missing heartbeat cannot establish that the native app logged out."""
-        if not self._configuration_current():
+        if self.changing or not self._configuration_current():
             return {"ready":False,"code":"INSTITUTION_CONFIG_STALE","hint":"文件中转配置已变化，请重新读取并应用配置"}
         row=self.directory.account(wb,uid) if self.directory else None
         if row is not None and row.get('channel')!='qidian':
@@ -99,11 +156,17 @@ class InstitutionRuntime:
             key=(owner,uid,"oss");old=self.transport.adapters.get(key)
             if isinstance(old,InstitutionTransport) and getattr(old.binding,'channel','qidian')=='qidian' and old.binding.workbench_id==wb and old.context_id==context:return old
             binding=self.keys.binding(wb,uid,owner);paths=account_paths(wb,uid)
-            ident=hashlib.sha256(json.dumps([owner,wb,uid,context]).encode()).hexdigest()
+            ledger=[owner,wb,uid,context]
+            if preferences.get('relay_wire_epoch'):
+                ledger.append(preferences['relay_wire_epoch'])
+            ident=hashlib.sha256(json.dumps(ledger).encode()).hexdigest()
             adapter=InstitutionTransport(binding,self.client(paths["uplink_path"]),self.client(paths["downlink_path"]),self.state/"accounts"/(ident+".db"),role="service",institution_owner=self.keys.owner_id,clock=self.clock)
             adapter.online_guard=lambda:self.online(wb,uid)
             adapter.context_id=context;adapter.context_version=preferences.get("context_version",0)
-            adapter.context_ready=bool(preferences.get("context_ready",False))
+            adapter.wire_epoch=preferences.get('relay_wire_epoch')
+            adapter.transport_renewal_pending=bool(preferences.get('relay_key_confirmation_pending'))
+            adapter.context_ready=bool(preferences.get("context_ready",False)) and not adapter.transport_renewal_pending
+            adapter.publication_guard=lambda:_RETIRING_ADAPTER.get() is adapter or (not self.changing and self.current_adapter(owner) is adapter)
             adapter.fence_sync=preferences.get("manual_fence_sync")
             adapter.active_guard=lambda command:self.current_adapter(owner) is adapter and command.get("context_id")==adapter.context_id and adapter.context_ready
             adapter.manifest_handler=lambda data:self.accept_manifest(owner,adapter,data)
@@ -151,19 +214,25 @@ class InstitutionRuntime:
         if self.clock()-getattr(adapter,"_context_last",0)<2:return
         adapter._context_last=self.clock()
         try:
-            adapter.publish_manifest({"contract":CONTRACT,"op":"activate_context","context_id":adapter.context_id,
-                "context_version":adapter.context_version})
-            self.errors.pop("context:"+adapter.binding.account_uid,None)
-        except Exception as exc:self.errors["context:"+adapter.binding.account_uid]=getattr(exc,"code",type(exc).__name__)
+            payload={"contract":CONTRACT,"op":"activate_context","context_id":adapter.context_id,
+                     "context_version":adapter.context_version}
+            if getattr(adapter,'transport_renewal_pending',False):
+                payload['renewal_challenge']=adapter.wire_epoch
+            adapter.publish_manifest(payload)
+            self._recovered("context:"+adapter.binding.account_uid)
+        except Exception as exc:self._failed("context:"+adapter.binding.account_uid,exc)
 
     def retire_context(self, adapter, *, notify=True):
         adapter.context_ready=False
+        retiring=_RETIRING_ADAPTER.set(adapter)
         try:
             if notify:
                 adapter.publish_manifest({"contract":CONTRACT,"op":"activate_context","context_id":uuid.uuid4().hex,
                     "context_version":max(int(self.clock()*1000000),adapter.context_version+1)})
+                self._recovered("retired_context")
         except Exception as exc:
-            self.errors["retired_context"]=getattr(exc,"code",type(exc).__name__)
+            self._failed("retired_context",exc)
+        finally:_RETIRING_ADAPTER.reset(retiring)
         # Retained journals are evidence, including ambiguous upload/download
         # outcomes. Detaching the adapter and context guard retire execution;
         # neither scope contents nor UNKNOWN may be erased as cleanup.
@@ -181,16 +250,22 @@ class InstitutionRuntime:
             prefs=json.loads(binding['config_json'])
             if prefs.get('context_id')!=adapter.context_id or prefs.get('context_version')!=adapter.context_version:return
             if binding['workbench_id']!=adapter.binding.workbench_id or binding['account_uid']!=adapter.binding.account_uid:return
+            if prefs.get('relay_key_confirmation_pending'):
+                expected=prefs.get('relay_wire_epoch')
+                if not expected or getattr(adapter,'wire_epoch',None)!=expected or payload.get('renewal_challenge')!=expected:
+                    return
+                prefs.pop('relay_key_confirmation_pending')
+            elif prefs.get('context_ready') and not prefs.get('manual_fence_sync'):
+                return  # Duplicate handshake cannot replace an already established fence.
             if prefs.get('manual_fence_sync'):
                 if adapter.binding.owner_user_id!=owner or not manual_fence_sync.complete(self.repository,tx,owner,binding,prefs,payload):
                     self.errors['context:'+adapter.binding.account_uid]='MANUAL_FENCE_SYNC_PROOF_INVALID'
                     return
-            elif prefs.get('context_ready'):
-                return  # 重复握手不可覆盖已生效的对手屏障或水位。
-            else:
+            elif not prefs.get('context_ready'):
                 prefs.update(context_ready=True,context_epoch=epoch,context_peers=peers)
             tx.execute('UPDATE xj2_binding SET config_json=? WHERE owner_id=?',(json.dumps(prefs,ensure_ascii=False),owner))
         adapter.context_ready=True
+        adapter.transport_renewal_pending=False
         adapter.fence_sync=None
         self.errors.pop("context:"+adapter.binding.account_uid,None)
 
@@ -198,6 +273,46 @@ class InstitutionRuntime:
         adapter=self.adapter(owner,wb,uid)
         self.transport.adapters={k:v for k,v in self.transport.adapters.items() if k[0]!=owner or k[2]!="oss"} | {(owner,uid,"oss"):adapter}
         return adapter
+
+    def _binding_keys_changed(self):
+        if not self.configured:return False
+        tags=self._credential_tags(self.config,self.keys)
+        with self.repository.db.transaction(write=False) as tx:
+            rows=tx.execute('SELECT config_json FROM xj2_binding').fetchall()
+        for row in rows:
+            prefs=json.loads(row['config_json'])
+            if prefs.get('relay_contract')==CONTRACT and (prefs.get('relay_institution_id')!=self.keys.institution_id
+                    or any(k in prefs and prefs[k]!=v for k,v in tags.items())):
+                return True
+        return False
+
+    def _legacy_wire_proven(self, row, prefs):
+        """Older bindings may keep their ready state only with local route and signed packet evidence."""
+        from relay.institution_codec import InstitutionCodec
+        from relay.protocol import ProtocolError,digest
+        owner,wb,uid=row['owner_id'],row['workbench_id'],row['account_uid']
+        context=prefs.get('context_id')
+        identity=hashlib.sha256(json.dumps([owner,wb,uid,context]).encode()).hexdigest()
+        path=self.state/'accounts'/(identity+'.db')
+        if not context or not path.is_file() or path.is_symlink():return False
+        expected=self._origin(self.config['base_url'])
+        codec=InstitutionCodec(self.keys.binding(wb,uid,owner),self.keys.owner_id,clock=self.clock)
+        scope='xunjia:'+digest([owner,wb,uid])
+        try:
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+                route=db.execute('SELECT identity FROM fg_identity WHERE scope=?',(scope,)).fetchone()
+                if not route:return False
+                role,up,down=json.loads(route[0])
+                if role!='service' or any(tuple(side[:4])!=expected for side in (up,down)):return False
+                paths=account_paths(wb,uid)
+                key_id=hashlib.sha256(self.auth.key.encode()).hexdigest()
+                if list(up[4:])!=[paths["uplink_path"],key_id] or list(down[4:])!=[paths["downlink_path"],key_id]:return False
+                for packet, in db.execute('SELECT blob FROM tx_packet WHERE scope=? AND length(blob)>0 LIMIT 8',(scope,)):
+                    data=codec._authenticated(bytes(packet))
+                    if data.get('payload',{}).get('context_id')==context:return True
+        except (sqlite3.Error,ProtocolError,OSError,TypeError,ValueError):
+            pass
+        return False
 
     def restore(self):
         if not self.configured:return
@@ -207,6 +322,18 @@ class InstitutionRuntime:
             prefs=json.loads(row["config_json"])
             if prefs.get("relay_contract")==CONTRACT:
                 if prefs.get("relay_institution_id")!=self.keys.institution_id:raise ValueError("已选账号不属于当前机构连接，请保存配置清空旧业务后重新选择账号")
+                tags=self._credential_tags(self.config,self.keys)
+                if any(k not in prefs for k in tags):
+                    proven=self._legacy_wire_proven(row,prefs)
+                    with self.repository.db.transaction() as tx:
+                        current=tx.execute('SELECT owner_id,workbench_id,account_uid,config_json FROM xj2_binding WHERE owner_id=?'
+                                           + (' FOR UPDATE' if tx.mysql else ''),(row['owner_id'],)).fetchone()
+                        if current is None or current['config_json']!=row['config_json']:continue
+                        if proven:
+                            tx.execute('UPDATE xj2_binding SET config_json=? WHERE owner_id=?',
+                                       (json.dumps({**tags,**prefs}),row['owner_id']))
+                        else:
+                            self._rotate_wire_epoch(tx,uuid.uuid4().hex,tags,bindings=[current])
                 self.install(row["owner_id"],row["workbench_id"],row["account_uid"])
 
     def _reset_changed_native_accounts(self):
@@ -238,62 +365,121 @@ class InstitutionRuntime:
             self.transport.adapters={key:value for key,value in self.transport.adapters.items() if key[0]!=owner}
             if old_adapter is not None:self.retire_context(old_adapter,notify=False)
 
-    def tick(self):
-        with self._lock:return self._tick()
+    def _refresh_external_tls(self):
+        """Rebuild clients in this worker; never stop/join the tick thread itself."""
+        from .institution_transition import ConfigTransition
+        transition=ConfigTransition(self.path,self.repository,lock_dir=self.root/'config-locks')
+        try:
+            with transition.locked(blocking=False),self._tick_lock:
+                with self._lock:
+                    if self.changing or not self._config_and_auth_current() or self._tls_current():return
+                    self.changing=True
+                try:
+                    client,material=self._checked_tls_client(self.config,self.auth)
+                    client.pending()
+                    with self._lock:
+                        if not self._config_and_auth_current() or material!=self._file_watermarks(self.config):
+                            raise ValueError('证书或配置已变化，请重新验证')
+                        self.transport.adapters={}
+                        prior=self._tls_material
+                        self._tls_material=material
+                        try:self.restore()
+                        except BaseException:
+                            self._tls_material=prior
+                            raise
+                        self._recovered('configuration')
+                        self._tls_retry_after=0
+                except Exception as exc:
+                    self._tls_retry_after=time.monotonic()+10
+                    self._failed('configuration',exc,'INSTITUTION_TLS_RENEWAL_PENDING')
+                finally:
+                    with self._lock:self.changing=False
+        except BlockingIOError:
+            pass  # A normal settings save already owns this configuration.
 
-    def _tick(self):
-        if not self.configured:return
-        if not self._configuration_current():
-            self.errors['configuration']='INSTITUTION_CONFIG_STALE'
+    def tick(self):
+        # The runtime lock only guards in-memory adapters and configuration
+        # switching; gateway and retention I/O run on a snapshot outside it.
+        if self.configured and not self.changing and self._config_and_auth_current() and not self._tls_current():
+            if time.monotonic()>=self._tls_retry_after:self._refresh_external_tls()
             return
-        if self.clock()-self._last_archive_prune>=3600:
-            # Cleanup is independent of current account selection and cannot
-            # suppress directory intake when a stale file is unavailable.
-            self._last_archive_prune=self.clock()
-            try:
-                from .download_retention import prune_known_downloads
-                self.directory.archive_old_inputs(limit=50)
-                cleaned=prune_known_downloads(self.root,directory_root=self.directory.path.parent.parent,
-                    now=self.clock(),after=self._retention_after,file_limit=8,row_limit=100)
-                self._retention_after=cleaned['next']
-                self.download_retention={**cleaned,"state":"attention" if cleaned['errors'] or cleaned['protected'] else "ok"}
-                if cleaned['errors']:self.errors['download_retention']='DOWNLOAD_CLEANUP_INCOMPLETE'
-                else:self.errors.pop('download_retention',None)
-            except Exception as exc:
-                self.download_retention={"retention_days":30,"state":"error","at":self.clock(),"code":type(exc).__name__}
-                self.errors['download_retention']='DOWNLOAD_CLEANUP_FAILED'
+        with self._tick_lock:
+            with self._lock:
+                if not self.configured:return
+                if not self._configuration_current():
+                    self.errors['configuration']='INSTITUTION_CONFIG_STALE'
+                    return
+                directory,keys=self.directory,self.keys
+                client=self._client_snapshot()
+            self._prune_retention(directory)
+            self._consume_directory(directory,keys,client)
+            with self._lock:
+                if directory is not self.directory:return
+                self._reset_changed_native_accounts()
+                adapters=[adapter for adapter in self.transport.adapters.values()
+                          if isinstance(adapter,InstitutionTransport) and getattr(adapter.binding,'channel','qidian')=='qidian']
+            for adapter in adapters:
+                self.request_context(adapter)
+                self._consume_friends(directory,client,adapter)
+
+    def _client_snapshot(self):
+        config,auth,factory=self.config,self.auth,self._factory
+        return lambda path:factory(path) if factory else connection_client(config,auth,path=path)
+
+    def _prune_retention(self, directory):
+        if self.clock()-self._last_archive_prune<3600:return
+        # Cleanup is independent of current account selection and cannot
+        # suppress directory intake when a stale file is unavailable.
+        self._last_archive_prune=self.clock()
+        try:
+            from .download_retention import prune_known_downloads
+            directory.archive_old_inputs(limit=50)
+            cleaned=prune_known_downloads(self.root,directory_root=directory.path.parent.parent,
+                now=self.clock(),after=self._retention_after,file_limit=8,row_limit=100)
+            self._retention_after=cleaned['next']
+            self.download_retention={**cleaned,"state":"attention" if cleaned['errors'] or cleaned['protected'] else "ok"}
+            if cleaned['errors']:self.errors['download_retention']='DOWNLOAD_CLEANUP_INCOMPLETE'
+            else:self._recovered('download_retention')
+        except Exception as exc:
+            self.download_retention={"retention_days":30,"state":"error","at":self.clock(),"code":type(exc).__name__}
+            self._failed('download_retention',exc,'DOWNLOAD_CLEANUP_FAILED')
+
+    def _consume_directory(self, directory, keys, client):
         # Institution lock covers consumption; per-account business adapters retain
         # their independent source journals and are consumed by the existing Inbox.
         try:
-            with account_lock(str(self.directory.path)+'.consume',self.keys.binding('directory','directory'),blocking=False):
+            with account_lock(str(directory.path)+'.consume',keys.binding('directory','directory'),blocking=False):
                 for path in (DIRECTORY_PATH,ORGANIZATION_PATH):
-                    try:self.directory.consume(self.client(path),limit=100);self.errors.pop(path,None)
-                    except Exception as exc:self.errors[path]=getattr(exc,"code",type(exc).__name__)
+                    try:directory.consume(client(path),limit=100);self._recovered(path)
+                    except Exception as exc:self._failed(path,exc)
         except BlockingIOError:pass # Another application owns this shared intake round.
-        self._reset_changed_native_accounts()
-        adapters=list(self.transport.adapters.values())
-        for adapter in adapters:
-            if not isinstance(adapter,InstitutionTransport) or getattr(adapter.binding,'channel','qidian')!='qidian':continue
-            self.request_context(adapter)
-            wb,uid=adapter.binding.workbench_id,adapter.binding.account_uid;pair=(wb,uid)
-            if self.clock()-self._last_friends.get(pair,0)>=10:
-                self._last_friends[pair]=self.clock()
-                try:self.directory.consume(self.client(account_paths(wb,uid)["friends_path"]),limit=50);self.errors.pop(str(pair),None)
-                except Exception as exc:self.errors[str(pair)]=getattr(exc,"code",type(exc).__name__)
+
+    def _consume_friends(self, directory, client, adapter):
+        wb,uid=adapter.binding.workbench_id,adapter.binding.account_uid;pair=(wb,uid)
+        if self.clock()-self._last_friends.get(pair,0)<10:return
+        self._last_friends[pair]=self.clock()
+        try:directory.consume(client(account_paths(wb,uid)["friends_path"]),limit=50);self._recovered(str(pair))
+        except Exception as exc:self._failed(str(pair),exc)
 
     def start(self):
         if not self.background_enabled:return
         if self._thread and self._thread.is_alive():return
         if not self.configured:return
         if not self._configuration_current():raise ValueError('INSTITUTION_CONFIG_STALE')
+        if not self.changing and self._binding_keys_changed():
+            from .institution_transition import ConfigTransition
+            transition=ConfigTransition(self.path,self.repository,lock_dir=self.root/'config-locks')
+            with transition.locked():
+                transition.recover()
+                self._adopt_disk_configuration(restart=False)
         lease=account_lock(self.state/"directory-consumer",self.keys.binding("institution-directory","directory"),blocking=False)
         lease.__enter__();self._lease=lease
         try:
             self.restore();self._stop.clear()
             def run():
                 while not self._stop.is_set():
-                    try:self.tick()
-                    except Exception as exc:self.errors["runtime"]=type(exc).__name__
+                    try:self.tick();self._recovered("runtime")
+                    except Exception as exc:self._failed("runtime",exc,type(exc).__name__)
                     self._stop.wait(1)
             self._thread=threading.Thread(target=run,name="institution-file-directory",daemon=True);self._thread.start()
         except BaseException:self._lease.__exit__(None,None,None);self._lease=None;raise
@@ -309,8 +495,40 @@ class InstitutionRuntime:
         binding=self.repository.binding_for(owner) or {}
         revision=hashlib.sha256(self.path.read_bytes()).hexdigest() if self.path.is_file() else ""
         applied=bool(self.configured and self._thread and self._thread.is_alive()
-            and revision==self.applied_revision and not self.errors.get("configuration"))
-        return {**{k:self.config[k] for k in TLS_FIELDS if self.config and k in self.config},"configured":self.configured,"backend":"file_gateway","contract":CONTRACT,"base_url":self.config.get("base_url","") if self.config else "","credentials_set":self.auth is not None,"background_enabled":self.background_enabled,"revision":revision,"applied":applied,"account_uid":binding.get("account_uid"),"workbench_id":binding.get("workbench_id"),"download_retention":dict(self.download_retention),"note":"配置已保存，但运行加载失败；请检查状态目录并重新保存重试。" if self.errors.get("configuration") else "机构目录共享；路径由系统内置，当前工作台一次选择一个企点号。"}
+            and revision==self.applied_revision and self._auth_current() and self._tls_current() and not self.errors.get("configuration"))
+        note="机构目录共享，当前工作台一次选择一个企点号。"
+        if self.errors.get("configuration"):
+            note="配置已保存，但运行加载失败，请检查状态目录并重新保存重试。"
+        elif binding and self.configured and getattr(self.transport.adapters.get((owner,binding['account_uid'],'oss')),'transport_renewal_pending',False):
+            note="机构凭据已续期，等待采集端确认后恢复发送。原凭据的未决指令保留在人工对账中。"
+        return {**{k:self.config[k] for k in TLS_FIELDS if self.config and k in self.config},"configured":self.configured,"backend":"file_gateway","contract":CONTRACT,"base_url":self.config.get("base_url","") if self.config else "","credentials_set":self.auth is not None,"background_enabled":self.background_enabled,"revision":revision,"applied":applied,"account_uid":binding.get("account_uid"),"workbench_id":binding.get("workbench_id"),"download_retention":dict(self.download_retention),"note":note}
+
+    @staticmethod
+    def _origin(base):
+        url=urlsplit(base)
+        return url.scheme.lower(),url.hostname,url.port or 443,url.path.rstrip('/')
+
+    @classmethod
+    def _credential_tags(cls, config, keys):
+        return {'relay_origin':list(cls._origin(config['base_url'])),
+                'relay_wire_tag':hashlib.sha256(b'institution-wire-v1'+keys.sign_key).hexdigest()}
+
+    @classmethod
+    def _file_watermarks(cls,config):
+        return tuple((field,cls._file_stamp(Path(config[field]).stat())) for field in TLS_FIELDS if config.get(field))
+
+    @classmethod
+    def _checked_tls_client(cls,config,auth):
+        # Bracket ssl's actual reads of the certificate, private key and CA. The hot
+        # path later compares filesystem identity only; it never re-reads a PEM file.
+        try:
+            before=cls._file_watermarks(config)
+            client=connection_client(config,auth,path=DIRECTORY_PATH)
+            if before!=cls._file_watermarks(config):
+                raise ValueError('证书已变化，请重新验证')
+        except OSError:
+            raise ValueError('证书文件不可读取，请检查路径后重试') from None
+        return client,before
 
     def _candidate(self, body):
         if not isinstance(body,dict) or set(body)-{"base_url","config_yaml","expected_revision",*TLS_FIELDS}:raise ValueError("只允许服务地址和机构凭据，不允许编辑路径")
@@ -318,21 +536,36 @@ class InstitutionRuntime:
         base=body.get("base_url",config.get("base_url",""));text=body.get("config_yaml","")
         if not isinstance(base,str) or len(base)>2048 or not isinstance(text,str):raise ValueError("机构连接配置格式无效")
         config["base_url"]=base.strip().rstrip("/")
+        self._check_target(config["base_url"])
         for field in TLS_FIELDS:
             if field in body:config[field]=body[field]
         config=resolve_tls_files(config,self.path.parent)
-        from urllib.parse import urlsplit
         if urlsplit(base).hostname!=config.get("hostname"):config.pop("addresses",None);config.pop("hostname",None)
         try:
+            if self.configured and self._origin(config['base_url'])!=self._origin(self.config['base_url']) and not text.strip():
+                raise ValueError('变更网关地址或端口须明确提供该网关凭据（包括变更基础路径）')
             auth=GatewayAuth.from_yaml(text) if text.strip() else self.auth
             if auth is None:raise ValueError("首次配置需要有效key和16字节sm4_key")
-            client=connection_client(config,auth,path=DIRECTORY_PATH)
+            client,material=self._checked_tls_client(config,auth)
         except FileGatewayError as exc:
             raise ValueError("文件中转配置无效："+exc.code) from None
-        return config,auth,client
+        return config,auth,client,material
+
+    def _check_target(self, base):
+        parts=urlsplit(base)
+        try:port=parts.port
+        except ValueError:raise ValueError("机构网关地址端口无效") from None
+        if not parts.hostname or port==0 or parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+            raise ValueError("机构网关须为不含凭据、查询参数且端口合法的 HTTPS 地址")
+        current=urlsplit(self.config["base_url"]).hostname if self.config else None
+        try:check_host(parts.hostname,current,'XUNJIA_INSTITUTION_ALLOWED_HOSTS','INSTITUTION_GATEWAY_TARGET_NOT_PERMITTED')
+        except ValueError:raise ValueError("机构网关地址不能指向本机、链路本地或保留地址；如确属部署网关请加入XUNJIA_INSTITUTION_ALLOWED_HOSTS") from None
 
     def settings_test(self, owner, body):
-        config,auth,client=self._candidate(body)
+        with self._lock:
+            if self.configured and not self._configuration_current():
+                raise ValueError('机构连接配置或凭据已变化，请重新保存配置')
+            _,_,client,_=self._candidate(body)
         try:
             n=client.pending()
             return {"passed":True,"connected":True,"saved":False,"steps":[{"name":"机构目录连接","ok":True,"detail":"认证通过，待取文件数量 "+str(n)+"；未上传、未下载"}]}
@@ -344,13 +577,13 @@ class InstitutionRuntime:
             if self.applied_revision!=revision or self.errors.get("configuration"):
                 self.load()
             self.start()
-        except Exception:
+        except Exception as exc:
             # Configuration is committed; do not report an unsaved draft or expose
             # database/filesystem exception text that may contain private values.
-            self.errors["configuration"]="INSTITUTION_CONFIG_LOAD_FAILED"
+            self._failed("configuration",exc,"INSTITUTION_CONFIG_LOAD_FAILED")
             return {**self.settings_status(owner),"saved":True,"applied":False,
                     "error_code":"INSTITUTION_CONFIG_LOAD_FAILED"}
-        self.errors.pop("configuration",None)
+        self._recovered("configuration")
         return {**self.settings_status(owner),"saved":True}
 
     def settings_save(self, owner, body):
@@ -359,68 +592,136 @@ class InstitutionRuntime:
         with transition.locked():
             recovered=transition.recover()
             disk_revision=hashlib.sha256(self.path.read_bytes()).hexdigest() if self.path.exists() else ''
-            if recovered or disk_revision!=self.applied_revision:
-                self.close()
+            changed=bool(recovered or disk_revision!=self.applied_revision)
+            if not changed and self.configured:changed=not self._auth_current()
+            if changed or self._binding_keys_changed():
+                self._adopt_disk_configuration()
+            return self._settings_save(owner,body,transition)
+
+    def _adopt_disk_configuration(self, *, restart=True):
+        # A concurrent writer may have already committed both the routing change and
+        # the business transaction. Classify each surviving binding before restoring it.
+        with self._lock:
+            previous_id=self.keys.institution_id if self.keys else None
+            previous=self._credential_tags(self.config,self.keys) if self.keys else {}
+            self.changing=True
+        try:
+            self.close()
+            with self._tick_lock:
                 with self._lock:
                     self.transport.adapters={}
                     self.config=self.auth=self.keys=None
-                    if self.path.exists():self.load()
-            return self._settings_save(owner,body,transition)
+                    self.applied_revision=''
+                    if not self.path.exists():return
+                    self.load()
+                tags=self._credential_tags(self.config,self.keys)
+                with self.repository.db.transaction(write=False) as tx:
+                    bound=tx.execute('SELECT 1 FROM xj2_binding LIMIT 1').fetchone()
+                if bound:
+                    with self.repository.db.transaction() as tx:
+                        if not self._configuration_current():raise ValueError('INSTITUTION_CONFIG_STALE')
+                        rows=tx.execute('SELECT owner_id,workbench_id,account_uid,config_json FROM xj2_binding'
+                                        + (' FOR UPDATE' if tx.mysql else '')).fetchall()
+                        retired,rotated=[],[]
+                        for row in rows:
+                            prefs=json.loads(row['config_json'])
+                            tenant=prefs.get('relay_institution_id')
+                            if prefs.get('relay_contract')!=CONTRACT:continue
+                            fallback=previous if tenant==previous_id else {}
+                            origin=prefs.get('relay_origin',fallback.get('relay_origin'))
+                            key_tag=prefs.get('relay_wire_tag',fallback.get('relay_wire_tag'))
+                            if tenant!=self.keys.institution_id or (origin is not None and origin!=tags['relay_origin']):
+                                retired.append(row['owner_id'])
+                            elif key_tag is not None and key_tag!=tags['relay_wire_tag']:
+                                rotated.append(row)
+                        if retired:self._retire_all_workspaces(tx,owners=retired)
+                        if rotated:self._rotate_wire_epoch(tx,uuid.uuid4().hex,tags,bindings=rotated)
+                        if not self._configuration_current():raise ValueError('INSTITUTION_CONFIG_STALE')
+                if restart and not self.background_enabled:self.restore()
+            if restart:self.start()
+            self._recovered('configuration')
+        except Exception as exc:
+            self._failed('configuration',exc,'INSTITUTION_CONFIG_LOAD_FAILED')
+            # Do not accept this disk revision as reconciled on a subsequent save.
+            self.applied_revision=''
+            raise ValueError('文件中转新配置尚未验证或应用，请稍后重新保存') from None
+        finally:
+            with self._lock:self.changing=False
 
     def _settings_save(self, owner, body, transition):
-        from .fresh_state import clear_workspace
-        import yaml
         with self._lock:
-            raw=self.path.read_bytes() if self.path.exists() else b""
-            revision=hashlib.sha256(raw).hexdigest() if raw else ""
-            if body.get("expected_revision","")!=revision:raise ValueError("机构配置已经变化，请刷新后重试")
-            config,auth,client=self._candidate(body)
-            same=bool(self.configured and config["base_url"]==self.config["base_url"] and auth==self.auth and all(config.get(k)==self.config.get(k) for k in TLS_FIELDS))
+            if not isinstance(body,dict):raise ValueError('机构连接配置格式无效')
+            raw=self.path.read_bytes() if self.path.exists() else b''
+            revision=hashlib.sha256(raw).hexdigest() if raw else ''
+            if body.get('expected_revision','')!=revision:raise ValueError('机构配置已经变化，请刷新后重试')
+            config,auth,client,material=self._candidate(body)
+            same=(self.configured and config==self.config and auth==self.auth and material==self._tls_material)
             if same:return self._apply_saved_settings(owner)
-            # Validate a replacement without altering the active configuration.
+            self.changing=True
+        try:
+            # Other readers can observe the pause throughout network verification.
+            if self.configured:
+                try:client.pending()
+                except FileGatewayError as exc:raise ValueError('新通道不可用，原配置未改变：'+exc.code) from None
+            auth_path,candidate_path,candidate=self._stage_settings(config,auth)
             try:
-                if self.configured:client.pending()
-            except FileGatewayError as exc:raise ValueError("新通道不可用，原配置未改变："+exc.code) from None
-            self.path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-            auth_path=self.path.parent/("institution-auth-"+uuid.uuid4().hex+".yaml")
+                if candidate._tls_material!=material:raise ValueError('证书已变化，请重新验证')
+                self.close()
+                with self._tick_lock:
+                    removed=self._commit_settings(owner,transition,raw,auth_path,candidate_path,candidate)
+            finally:
+                candidate_path.unlink(missing_ok=True)
+                if not os.path.lexists(transition.journal) and (not self.path.exists() or self.path.read_bytes()==raw):
+                    auth_path.unlink(missing_ok=True)
+            result=self._apply_saved_settings(owner)
+        finally:
+            with self._lock:self.changing=False
+        return {**result,"reset":bool(removed),"note":"已更新配置并归档旧工作区，请选择新工作台与企点号；历史事实和待核对记录保留，不会重发旧任务。" if removed else result.get("note","")}
+
+    def _stage_settings(self, config, auth):
+        import yaml
+        self.path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+        auth_path=self.path.parent/("institution-auth-"+uuid.uuid4().hex+".yaml")
+        candidate_path=self.path.parent/("candidate-"+uuid.uuid4().hex+".json")
+        try:
             atomic_write(auth_path,yaml.safe_dump({"key":auth.key,"sm4_key":auth.sm4_key.decode("utf8")}).encode())
             config["auth_file"]=auth_path.name
-            candidate_path=self.path.parent/("candidate-"+uuid.uuid4().hex+".json")
             atomic_write(candidate_path,json.dumps(config,ensure_ascii=False,indent=2).encode())
-            try:candidate=InstitutionRuntime(self.repository,self.transport,candidate_path,self.root.parent,clock=self.clock,client_factory=self._factory)
-            except Exception:
-                candidate_path.unlink(missing_ok=True);auth_path.unlink(missing_ok=True);raise ValueError("新配置加载失败，原配置未改变") from None
-        # The directory worker must finish its current read before changing credentials.
-        self.changing=True
-        try:self.close()
-        except BaseException:
-            self.changing=False
-            raise
+            candidate=InstitutionRuntime(self.repository,self.transport,candidate_path,self.root.parent,clock=self.clock,client_factory=self._factory)
+            return auth_path,candidate_path,candidate
+        except BaseException as exc:
+            candidate_path.unlink(missing_ok=True)
+            auth_path.unlink(missing_ok=True)
+            if not isinstance(exc,Exception):raise
+            logger.warning("机构文件通道候选配置加载失败：%s",type(exc).__name__)
+            raise ValueError("新配置加载失败，原配置未改变") from None
+
+    def _commit_settings(self, owner, transition, raw, auth_path, candidate_path, candidate):
         with self._lock:
-            if (self.path.read_bytes() if self.path.exists() else b"")!=raw:
-                candidate_path.unlink(missing_ok=True);auth_path.unlink(missing_ok=True);self.changing=False;self.start();raise ValueError("机构配置已经变化，请刷新后重试")
+            if (self.path.read_bytes() if self.path.exists() else b"")!=raw or (self.configured and not self._auth_current()) or not candidate._tls_current():
+                raise ValueError("机构配置已经变化，请刷新后重试")
             previous_adapters=dict(self.transport.adapters);removed={};committed=False
+            renewal=(self.configured and self.keys.institution_id==candidate.keys.institution_id
+                     and self._origin(self.config['base_url'])==self._origin(candidate.config['base_url']))
             try:
                 intent=transition.prepare(owner,raw,candidate_path.read_bytes())
                 # One DB transaction for all workspaces using this shared gateway.
                 with self.repository.db.transaction() as tx:
                     transition.begin(tx,intent)
-                    owners=sorted(r['owner_id'] for r in tx.execute('SELECT owner_id FROM xj2_binding').fetchall())
-                    for who in owners:
-                        removed[who]=clear_workspace(tx,who,clock=self.repository.clock)
-                        tx.execute('DELETE FROM xj2_binding WHERE owner_id=?',(who,))
-                        tx.execute('UPDATE xj2_owner SET projection_version=projection_version+1 WHERE owner_id=?',(who,))
+                    if not renewal:
+                        removed=self._retire_all_workspaces(tx)
+                    elif self.auth.sm4_key!=candidate.auth.sm4_key:
+                        self._rotate_wire_epoch(tx,intent['id'],self._credential_tags(candidate.config,candidate.keys))
                     transition.mark_committed(tx,intent)
                     atomic_write(self.path,candidate_path.read_bytes())
                 committed=True
                 transition.recover()
-                for adapter in previous_adapters.values():
-                    if isinstance(adapter,InstitutionTransport):
-                        try:self.retire_context(adapter)
-                        except Exception:self.errors["retired_context"]="OLD_CONTEXT_RETIREMENT_FAILED"
+                self._discard_unreferenced_auth(auth_path.name)
                 self.transport.adapters={}
                 self.config,self.auth,self.keys=candidate.config,candidate.auth,candidate.keys
                 self.state,self.directory,self.archive=candidate.state,candidate.directory,candidate.archive
+                self._auth_path,self._auth_stamp=candidate._auth_path,candidate._auth_stamp
+                self._tls_material=candidate._tls_material
                 self.applied_revision=hashlib.sha256(self.path.read_bytes()).hexdigest()
                 self.errors={};self._last_friends={}
             except BaseException as exc:
@@ -428,22 +729,70 @@ class InstitutionRuntime:
                     # A connection failure while COMMIT returns is ambiguous.
                     # Read the atomic marker before claiming rollback succeeded.
                     try:outcome=transition.recover()
-                    except Exception:
+                    except Exception as recovery:
                         self.transport.adapters={}
-                        self.errors['configuration']='INSTITUTION_CONFIG_RECOVERY_REQUIRED'
+                        self._failed('configuration',recovery,'INSTITUTION_CONFIG_RECOVERY_REQUIRED')
                         raise ValueError('INSTITUTION_CONFIG_RECOVERY_REQUIRED') from None
                     if outcome!='committed':
+                        logger.warning("机构文件通道配置保存已回滚：%s",type(exc).__name__)
                         auth_path.unlink(missing_ok=True)
                         self.transport.adapters=previous_adapters;self.start()
                         raise ValueError("文件中转配置保存失败，原配置与业务未改变") from None
                 self.transport.adapters={}
-                self.errors['configuration']='INSTITUTION_CONFIG_LOAD_FAILED'
-                raise ValueError("新配置已保存且旧工作区已归档，运行加载失败，请重新读取配置后重试") from None
-            finally:
-                self.changing=False
-                candidate_path.unlink(missing_ok=True)
-        result=self._apply_saved_settings(owner)
-        return {**result,"reset":bool(removed),"note":"已更新配置并归档旧工作区，请选择新工作台与企点号；历史事实和待核对记录保留，不会重发旧任务。" if removed else result.get("note","")}
+                self._failed('configuration',exc,'INSTITUTION_CONFIG_LOAD_FAILED')
+                raise ValueError("新配置已保存，运行加载失败，请重新读取配置后重试") from None
+        if not renewal:
+            for adapter in previous_adapters.values():
+                if isinstance(adapter,InstitutionTransport):
+                    try:self.retire_context(adapter)
+                    except Exception as exc:self._failed("retired_context",exc,"OLD_CONTEXT_RETIREMENT_FAILED")
+        if renewal and not self.background_enabled:self.restore()
+        return removed
+
+    def _rotate_wire_epoch(self, tx, epoch, tags, *, bindings=None):
+        # A claimed command can already be at the collector. Keep its original identity,
+        # receipts and journal frozen. New wire keys must never reissue the old packet.
+        if bindings is None:
+            bindings=tx.execute('SELECT owner_id,workbench_id,account_uid,config_json FROM xj2_binding'
+                                + (' FOR UPDATE' if tx.mysql else '')).fetchall()
+        for row in bindings:
+            prefs=json.loads(row['config_json'])
+            if prefs.get('relay_institution_id')!=self.keys.institution_id:continue
+            owner=row['owner_id']
+            prefs.update(tags,relay_wire_epoch=epoch,relay_key_confirmation_pending=True)
+            tx.execute('UPDATE xj2_binding SET config_json=? WHERE owner_id=?',(json.dumps(prefs),owner))
+            review_code='ORIGINAL_WIRE_RECEIPT_REQUIRED'
+            unresolved=tx.execute("""SELECT command_id,result_json FROM xj2_command
+                WHERE state IN ('PENDING','UNKNOWN') AND thread_id IN
+                (SELECT thread_id FROM xj2_thread WHERE owner_id=? AND workbench_id=? AND account_uid=?)"""
+                + (' FOR UPDATE' if tx.mysql else ''),(owner,row['workbench_id'],row['account_uid'])).fetchall()
+            for command in unresolved:
+                evidence=json.loads(command['result_json'])
+                if evidence.get('wire_renewal_review'):continue
+                evidence['wire_renewal_review']=epoch
+                tx.execute("UPDATE xj2_command SET state='UNKNOWN',result_json=? WHERE command_id=?",
+                           (json.dumps(evidence),command['command_id']))
+                self.repository.audit(tx,owner,'command_reconcile_unavailable',command['command_id'],{'code':review_code})
+            tx.execute('UPDATE xj2_owner SET projection_version=projection_version+1 WHERE owner_id=?',(owner,))
+            self.repository.audit(tx,owner,'institution_wire_key_renewed',epoch,{'awaiting_collector':True})
+
+    def _retire_all_workspaces(self, tx, *, owners=None):
+        from .fresh_state import clear_workspace
+        if owners is None:
+            owners=[r['owner_id'] for r in tx.execute('SELECT owner_id FROM xj2_binding').fetchall()]
+        removed={}
+        for who in sorted(owners):
+            removed[who]=clear_workspace(tx,who,clock=self.repository.clock)
+            tx.execute('UPDATE xj2_owner SET projection_version=projection_version+1 WHERE owner_id=?',(who,))
+            tx.execute('DELETE FROM xj2_binding WHERE owner_id=?',(who,))
+        return removed
+
+    def _discard_unreferenced_auth(self, current):
+        """Committed and recovered: older generated credential copies are no longer recoverable state."""
+        for path in self.path.parent.iterdir():
+            if path.name!=current and _AUTH_FILE.fullmatch(path.name) and path.is_file() and not path.is_symlink():
+                try:path.unlink()
+                except OSError as exc:self._failed('auth_cleanup',exc,'INSTITUTION_AUTH_CLEANUP_FAILED')
 
 class InstitutionSettings:
     def __init__(self, runtime):self.runtime=runtime

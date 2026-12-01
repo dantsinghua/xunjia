@@ -36,6 +36,11 @@ JOB_MESSAGES = {
     'UPGRADE_ROLLBACK_FAILED': '升级未成功，自动恢复未通过检查，请下载诊断日志联系技术支持',
     'UPGRADE_MULTIPLE_PENDING_PACKAGES': '升级通道存在多个待取包，本次未领取，请联系技术支持整理通道',
     'UPGRADE_DOWNLOAD_INTERRUPTED_NO_INSTALL': '下载任务已收口，已确认未进入安装；远端投递结果仍待核对，未重放下载',
+    'UPGRADE_PENDING_RETRY': '队列查询暂时未完成，将在授权窗口内重试原任务',
+    'UPGRADE_LAUNCH_RETRY_EXHAUSTED': '升级进程多次未接管任务；已停止启动，请检查系统服务',
+    'UPGRADE_SCHEDULE_EXPIRED': '本次自动任务的时间、权限或通道已改变，未领取升级包',
+    'UPGRADE_LAUNCH_CLOSED_NO_DOWNLOAD': '原任务启动未确认；已核实单元静止且无领取记录，任务已收口',
+    'UPGRADE_FINALIZATION_UNCONFIRMED': '安装结果待核对；可重新检查安装回执和当前版本',
 }
 
 
@@ -63,10 +68,39 @@ def _job_detail(db, job_id):
 
 
 DETAIL_FIELDS = ('phase', 'rollback', 'health', 'previous_build', 'code')
+# deploy.upgrade_supervisor.InstallerNotStopped codes. Recovery re-proves both
+# units before any action, so these remain retryable instead of a permanent barrier.
+INSTALLER_STOP_CODES = frozenset({
+    'INSTALLER_STOP_NOT_CONFIRMED', 'INSTALLER_STATUS_UNAVAILABLE', 'INSTALLER_CGROUP_STATUS_UNAVAILABLE',
+    'INSTALLER_CGROUP_MODE_UNPROVEN', 'INSTALLER_CGROUP_UNREVIEWED', 'INSTALLER_UNIT_INVALID',
+    'INSTALLER_UNIT_IDENTITY_UNPROVEN', 'INSTALLER_UNIT_ALIAS_UNREVIEWED', 'INSTALLER_COMMAND_IDENTITY_UNPROVEN',
+})
+RECOVERABLE_CODES = frozenset({'UPGRADE_ROLLBACK_FAILED'}) | INSTALLER_STOP_CODES
+
+
+def installer_unconfirmed(job):
+    return job['state'] == 'unknown' and job['code'] in INSTALLER_STOP_CODES
 
 
 class RecoveryBusyError(ValueError):
     pass
+
+
+def check_release_sequence(store, source):
+    """Reject a signed capsule not newer than the highest sequence already installed here.
+
+    Transition: until the first sequenced capsule is installed, unsequenced
+    capsules stay acceptable; afterwards every capsule must carry a sequence.
+    """
+    from relay.upgrade_package import capsule_sequence
+    sequence = capsule_sequence(source)
+    installed = store.get('release_sequence')
+    if sequence is None:
+        if installed is not None:
+            raise ValueError('UPGRADE_SEQUENCE_REQUIRED')
+    elif installed is not None and sequence <= installed:
+        raise ValueError('UPGRADE_DOWNGRADE_REJECTED')
+    return sequence
 
 
 def read_signed_local_package(path,*,private=False):
@@ -140,9 +174,12 @@ class UpgradeStore:
         finally:
             os.close(fd)
 
-    def latest(self):
+    def latest(self, job_ids=None):
+        # Admission order survives a wall-clock correction and equal timestamps.
+        where = '' if job_ids is None else 'WHERE id IN (SELECT value FROM json_each(?))'
+        args = () if job_ids is None else (json.dumps(job_ids),)
         with self.db() as db:
-            row = db.execute('SELECT * FROM job ORDER BY created_at DESC,rowid DESC LIMIT 1').fetchone()
+            row = db.execute(f'SELECT * FROM job {where} ORDER BY rowid DESC LIMIT 1', args).fetchone()
         return dict(row) if row else None
 
     def job(self,job_id):
@@ -155,8 +192,7 @@ class UpgradeStore:
         with self.db() as db:
             target=db.execute('SELECT rowid,* FROM job WHERE id=?',(job_id,)).fetchone()
             if target is None:raise ValueError('UPGRADE_RECOVERY_JOB_CHANGED')
-            newer=db.execute('SELECT id,state FROM job WHERE created_at>? OR (created_at=? AND rowid>?)',
-                             (target['created_at'],target['created_at'],target['rowid'])).fetchall()
+            newer=db.execute('SELECT id,state FROM job WHERE rowid>?', (target['rowid'],)).fetchall()
             for job in newer:
                 recovery=db.execute('SELECT value FROM setting WHERE key=?',('recovery:'+job['id'],)).fetchone()
                 if job['state'] not in ('succeeded','failed','empty') or (
@@ -188,7 +224,7 @@ class UpgradeStore:
         with self.db() as db:
             set_setting(db, key, value)
 
-    def recovery_result(self, job_id, recovery, *, state, code, detail=None):
+    def recovery_result(self, job_id, recovery, *, state, code, detail=None, notify=False):
         """Publish recovery, job and detail together, before diagnostic events."""
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -200,9 +236,15 @@ class UpgradeStore:
             db.execute('UPDATE job SET state=?,code=?,result=?,updated_at=? WHERE id=?',
                        (state, code, json.dumps(result), time.time(), job_id))
             set_setting(db, 'recovery:' + job_id, recovery)
+            if notify:
+                set_setting(db, 'terminal_notice:' + job_id,
+                            {'at':time.time(), 'phase':state, 'code':code, 'details':detail or {}})
             if recovery.get('manual_request', {}).get('state') not in ('pending', 'running'):
                 db.execute('DELETE FROM setting WHERE key=? AND value=?',
                            ('manual_recovery_job', json.dumps(job_id)))
+        if notify:
+            from .upgrade_diagnostics import try_terminal_notice
+            try_terminal_notice(self, job_id)
 
     def reject_recovery(self, job_id, code):
         recovery = self.get('recovery:' + job_id, {})
@@ -216,17 +258,30 @@ class UpgradeStore:
 
 def load_channel(prefix):
     path = Path(prefix) / 'config/upgrade-channel.json'
-    if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077 or path.stat().st_size > 32768:
+    if path.parent.resolve()!=path.parent:
         raise ValueError('UPGRADE_CHANNEL_NOT_CONFIGURED')
-    return validate_channel(json.loads(path.read_text()))
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as source:
+            info=os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size>32768
+                    or (Path(prefix)/'.business').is_dir() and info.st_uid!=0):
+                raise ValueError('UPGRADE_CHANNEL_NOT_CONFIGURED')
+            return validate_channel(json.loads(source.read(32769)))
+    except OSError:
+        raise ValueError('UPGRADE_CHANNEL_NOT_CONFIGURED') from None
 
 
 def validate_channel(config):
     if not isinstance(config, dict):
         raise ValueError('UPGRADE_CHANNEL_INVALID')
     from relay.gateway_paths import validate_path
+    from .upgrade_automation import LOG_QUEUE
     queue = validate_path(config['queue'])
-    if not queue.startswith('xjup_') or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', config['site_id']):
+    site = config.get('site_id')
+    if (not isinstance(site,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',site)
+            or not queue.startswith('xjup_') or queue==LOG_QUEUE
+            or (site=='yingmi-158')!=(queue=='xjup_158_v1')):
         raise ValueError('UPGRADE_CHANNEL_INVALID')
     if not isinstance(config.get('operators'), list) or not all(isinstance(v, str) and v for v in config['operators']):
         raise ValueError('UPGRADE_OPERATORS_INVALID')
@@ -288,12 +343,7 @@ class UpgradeControl:
             if requested and any(item.get('job_id')==requested for item in blockers):
                 job=store.job(requested)
                 if job:return job
-            jobs=[]
-            for item in blockers:
-                if item.get('job_id'):
-                    job=store.job(item['job_id'])
-                    if job:jobs.append(job)
-            return max(jobs,key=lambda job:(job['created_at'],job['updated_at'],job['id'])) if jobs else None
+            return store.latest([item['job_id'] for item in blockers if item.get('job_id')])
         return store.latest()
 
     def _settle_download_only(self,store):
@@ -316,11 +366,19 @@ class UpgradeControl:
                     if not job or job['state'] not in ('unknown','downloading'):continue
                     if not re.fullmatch('[0-9a-f]{32}',job['id']):continue
                     detail=json.loads(job['result'])
-                    if not isinstance(detail,dict) or detail.get('phase')!='downloading' or detail.get('rollback')!='not_needed':continue
+                    if not isinstance(detail,dict):continue
+                    # Old launch records have no retry provenance. Once both units are
+                    # quiescent, close only a clean pre-download job; never guess its window.
+                    unclaimed = (job['state']=='unknown' and job['code']=='UPGRADE_START_NOT_CONFIRMED'
+                                 and not job['package_sha256'] and not job['target_build']
+                                 and detail.get('phase') in (None,'queued')
+                                 and store.get('input:'+job['id']) is None and store.get('launch:'+job['id']) is None)
+                    if not unclaimed and (detail.get('phase')!='downloading' or detail.get('rollback')!='not_needed'):continue
                     if job['code']=='UPGRADE_ROLLBACK_FAILED' or store.get('recovery:'+job['id']) is not None:continue
                     stage=safe_path(store.root/'jobs'/job['id'])
                     if stage.exists():
                         if not stage.is_dir() or any(path.name not in ('package.zip','package.zip.partial') or path.is_symlink() for path in stage.iterdir()):continue
+                        if unclaimed and any(stage.iterdir()):continue
                     records=safe_path(self.prefix/'deployments')
                     if records.exists() and any(json.loads(path.read_text()).get('upgrade_job')==job['id'] for path in records.glob('*.json')):continue
                     # Recheck both units even when the first one is already active.
@@ -328,10 +386,16 @@ class UpgradeControl:
                     if not all(ended):continue
                     # Keep the observed phase and original error. This closes
                     # local installation uncertainty, not remote delivery truth.
-                    detail.update(code=job['code'],reconciled='download_only_no_install')
+                    if unclaimed:
+                        code='UPGRADE_LAUNCH_CLOSED_NO_DOWNLOAD'
+                        detail.update(phase='failed',rollback='not_needed',health='unverified',
+                                      code=job['code'],reconciled='quiescent_before_download')
+                    else:
+                        code='UPGRADE_DOWNLOAD_INTERRUPTED_NO_INSTALL'
+                        detail.update(code=job['code'],reconciled='download_only_no_install')
                     with store.db() as db:
-                        db.execute("UPDATE job SET state='failed',code=?,result=?,updated_at=? WHERE id=? AND state=? AND result=?",
-                            ('UPGRADE_DOWNLOAD_INTERRUPTED_NO_INSTALL',json.dumps(detail),time.time(),job['id'],job['state'],job['result']))
+                        db.execute("UPDATE job SET state='failed',code=?,result=?,updated_at=? WHERE id=? AND state=? AND code=? AND result=?",
+                            (code,json.dumps(detail),time.time(),job['id'],job['state'],job['code'],job['result']))
         except (OSError,ValueError,TypeError,AttributeError,InstallerNotStopped,subprocess.TimeoutExpired):
             return  # Incomplete local proof never authorizes closure.
 
@@ -351,26 +415,27 @@ class UpgradeControl:
             result['hint'] = '尚未安装升级通道配置'
             result['config_error'] = 'UPGRADE_CHANNEL_UNAVAILABLE'
             config = None
+        operator = config is not None and is_operator(config, owner)
+        result['can_operate'] = operator
         if self.prefix is None:
             return result
         if config is not None:
-            result.update(enabled=True, can_upgrade=is_operator(config, owner))
+            result.update(enabled=True, can_upgrade=operator)
         store = self.store()
         blockers=self._blockers()
-        result['blockers']=blockers
         job = self._selected_job(store,blockers)
-        if blockers:
-            result['hint']='；'.join((item.get('job_id') or item.get('record') or 'ledger')+': '+item['code'] for item in blockers[:8])
-        # A killed worker must never leave an apparently running job forever or
-        # silently re-consume the remote queue. Only the operator can reconcile it.
-        if (not (self.prefix / 'control/installed.json').is_file()
-                and job and job['state'] in ACTIVE and time.time() - job['updated_at'] > 90):
+        if operator:
+            result['blockers']=blockers
+            if blockers:
+                result['hint']='；'.join((item.get('job_id') or item.get('record') or 'ledger')+': '+item['code'] for item in blockers[:8])
+        else:
+            if blockers:
+                result['hint']='存在待核对的升级任务，请联系升级操作员处理'
+        if job and self._legacy_worker_interrupted(job):
+            # Read-only projection; a live worker holds the lock. resume() persists it.
             try:
                 with store.lock():
-                    fresh = store.job(job['id'])
-                    if fresh and fresh['id'] == job['id'] and fresh['state'] in ACTIVE:
-                        store.update(job['id'], 'unknown', code='UPGRADE_WORKER_INTERRUPTED')
-                        job = store.job(job['id'])
+                    job = {**job, 'state': 'unknown', 'code': 'UPGRADE_WORKER_INTERRUPTED'}
             except BlockingIOError:
                 pass
         if job:
@@ -385,7 +450,8 @@ class UpgradeControl:
             recovery = store.get('recovery:' + job['id'], {})
             request_state = recovery.get('manual_request', {}).get('state')
             result['job']['can_recover'] = bool(result['can_upgrade'] and (
-                                               job['state']=='unknown' and job['code']=='UPGRADE_ROLLBACK_FAILED'
+                                               job['state']=='unknown' and job['code'] in (
+                                                   RECOVERABLE_CODES | {'UPGRADE_FINALIZATION_UNCONFIRMED'})
                                                or recovery.get('state') in ('pending','running'))
                                                and request_state not in ('pending', 'running'))
             result['job']['recovery'] = {key: recovery[key] for key in
@@ -398,32 +464,81 @@ class UpgradeControl:
         result['retention'] = store.get('retention', {'days': 30, 'hint': '等待首次清理'})
         from .upgrade_automation import schedule
         result['schedule'] = schedule(store)
+        inspected = store.get('last_auto_queue_check')
+        if inspected and operator:
+            result['schedule']['last_queue_check'] = inspected
         if job:result['log_delivery'] = store.get('log_delivery:'+job['id'], {'state':'pending'})
+        if job and not operator:
+            result['job'].pop('recovery', None)
+            result['job'].get('detail', {}).pop('code', None)
+            result['job']['message'] = result['job']['message'].split(' · ', 1)[0]
         return result
+
+    def require_evidence_access(self, owner, job_id):
+        """Operators read diagnostics; with an unreadable channel only the job's own submitter may."""
+        try:
+            config = self.configured()
+        except (ValueError, OSError, KeyError, TypeError):
+            job = self.store().job(job_id)
+            if job is None or job['owner'] != owner:
+                raise PermissionError('没有查看升级诊断的权限') from None
+            return
+        require_operator(config, owner, '没有查看升级诊断的权限')
+
+    def _legacy_worker_interrupted(self, job):
+        """Without the control service, a killed in-app worker cannot report its own end."""
+        return (not (self.prefix / 'control/installed.json').is_file()
+                and job['state'] in ACTIVE and time.time() - job['updated_at'] > 90)
+
+    def _settle_legacy_worker(self, store):
+        """Called under the operation lock; only the operator can reconcile the result."""
+        job = store.latest()
+        if job and self._legacy_worker_interrupted(job):
+            store.update(job['id'], 'unknown', code='UPGRADE_WORKER_INTERRUPTED')
 
     def start(self, owner, *, scheduled_day=None):
         require_operator(self.configured(), owner)
         store = self.store()
         try:
             with store.lock():
-                if scheduled_day is not None and store.get('scheduled_day')==scheduled_day:
+                config=require_operator(self.configured(), owner)
+                if scheduled_day is not None and (store.get('scheduled_day')==scheduled_day
+                                                 or store.get('daily:'+scheduled_day)):
+                    return self.status(owner)
+                from .upgrade_schedule import automatic_allowed
+                if scheduled_day is not None and not automatic_allowed(store,config,owner,scheduled_day):
                     return self.status(owner)
                 blockers=self._blockers()
                 if blockers:
                     raise ValueError('UPGRADE_BLOCKED：'+str(blockers[0].get('job_id') or blockers[0].get('record') or 'ledger')+' '+blockers[0]['code'])
-                identity = uuid.uuid4().hex
-                with store.db() as db:
-                    now = time.time()
-                    db.execute('INSERT INTO job(id,state,owner,created_at,updated_at) VALUES(?,?,?,?,?)',
-                               (identity, 'queued', owner, now, now))
-                    if scheduled_day is not None:
-                        set_setting(db, 'scheduled_day', scheduled_day)
+                identity = self._register_job(store,owner,scheduled_day)
+                if identity is None:
+                    return self.status(owner)
                 from .upgrade_diagnostics import event
                 event(store, identity, 'queued', 'UPGRADE_QUEUED')
                 self._launch_job(store,identity)
         except BlockingIOError:
             raise ValueError('升级或文件清理正在进行，请稍后重试') from None
         return self.status(owner)
+
+    def _register_job(self,store,owner,day):
+        from .upgrade_schedule import automatic_allowed
+        with store.db() as db:
+            # Recheck after acquiring the SQLite writer; even lock acquisition can cross midnight.
+            db.execute('BEGIN IMMEDIATE')
+            config=self.configured()
+            require_operator(config,owner)
+            if day is not None and not automatic_allowed(store,config,owner,day):
+                return None
+            identity=uuid.uuid4().hex
+            now=time.time()
+            db.execute('INSERT INTO job(id,state,owner,created_at,updated_at) VALUES(?,?,?,?,?)',
+                       (identity,'queued',owner,now,now))
+            if day is not None:
+                set_setting(db,'scheduled_day',day)
+                set_setting(db,'daily:'+day,identity)
+                set_setting(db,'automatic:'+identity,{'day':day,'queue':config.get('queue'),'site':config.get('site_id')})
+        return identity
 
     def _worker_command(self, identity, paths=None):
         # 新任务和恢复使用同一 unit；启动结果由各自的任务状态机记录。
@@ -436,6 +551,8 @@ class UpgradeControl:
 
     def _launch_job(self,store,identity,paths=None):
         command = self._worker_command(identity, paths)
+        if store.get('launch:'+identity) is None:
+            store.set('launch:'+identity,{'attempts':0,'next_at':time.time()+15})
         # The durable job precedes launch; ambiguous launch never creates a new job.
         try:
             completed=subprocess.run(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
@@ -468,9 +585,11 @@ class UpgradeControl:
         store=self.store()
         with store.lock():
             config = require_operator(self.configured(), owner)
-            manifest,_=verify_package(blob,config['public_key'].encode('ascii'),config['site_id'],current())
+            manifest,source=verify_package(blob,config['public_key'].encode('ascii'),config['site_id'],current())
+            if manifest['target_build']!=current():
+                check_release_sequence(store,source)
             with store.db() as db:
-                previous=db.execute('SELECT id,state,code FROM job WHERE package_sha256=? ORDER BY created_at LIMIT 1',(digest,)).fetchone()
+                previous=db.execute('SELECT id,state,code FROM job WHERE package_sha256=? ORDER BY rowid LIMIT 1',(digest,)).fetchone()
             if previous:
                 return {'job_id':previous['id'],'state':previous['state'],'code':previous['code'],'reused':True}
             blockers=self._blockers()
@@ -498,8 +617,8 @@ class UpgradeControl:
             return {'job_id':identity,'state':job['state'],'code':job['code'],'reused':False}
 
     def tick(self):
-        from .upgrade_automation import tick
-        tick(self)
+        from .upgrade_automation import schedule_tick
+        schedule_tick(self)
 
     def resume(self, *, recovery_job=None, recovery_owner=None):
         """Boot recovery shares the worker lock and never replays a download."""
@@ -517,111 +636,180 @@ class UpgradeControl:
         try:
             with store.lock(timeout=2 if recovery_job is not None else 0):
                 acquired = True
-                manual_job = store.get('manual_recovery_job')
-                try:
-                    config = self.configured()
-                except (ValueError, OSError, KeyError, TypeError):
-                    if manual_job:
-                        store.reject_recovery(manual_job, 'UPGRADE_CHANNEL_UNAVAILABLE')
-                        return
-                    if not configured and recovery_job is None:
-                        return
-                    raise
-                if recovery_owner is not None:
-                    require_operator(config, recovery_owner, '没有升级恢复权限')
-                self._settle_download_only(store)
-                selected=recovery_job or manual_job
-                if manual_job and not store.job(manual_job):
-                    store.reject_recovery(manual_job, 'UPGRADE_RECOVERY_JOB_CHANGED')
-                    return
-                if selected:
-                    try:job=store.recovery_target(selected)
-                    except ValueError:
-                        if manual_job:store.reject_recovery(manual_job,'UPGRADE_RECOVERY_JOB_CHANGED')
-                        if recovery_job is not None:raise
-                        return
-                else:
-                    job = self._selected_job(store)
-                if not job:
-                    if recovery_job is not None:
-                        raise ValueError('UPGRADE_RECOVERY_JOB_CHANGED')
-                    return
-                if recovery_job is not None and recovery_job != job['id']:
-                    raise ValueError('UPGRADE_RECOVERY_JOB_CHANGED')
-                stage = store.root / 'jobs' / job['id']
-                marker = stage / 'control-recovery.json'
-                legacy_unknown = (job['state'] == 'unknown' and job['code'] != 'UPGRADE_ROLLBACK_FAILED'
-                                  and marker.is_file() and not marker.is_symlink()
-                                  and stage.resolve() == stage
-                                  and json.loads(marker.read_text()).get('job_id') == job['id']
-                                  and not store.get('recovery_attempted:' + job['id'], False))
-                recovery = store.get('recovery:' + job['id'], {})
-                manual = recovery.get('manual_request', {})
-                manual_pending = manual.get('state') == 'pending'
-                if manual_pending:
-                    config = self.configured()
-                    if not is_operator(config, manual.get('owner')):
-                        store.reject_recovery(job['id'], 'UPGRADE_RECOVERY_PERMISSION_REVOKED')
-                        return
-                elif manual.get('state') == 'rejected' and recovery_job is None:
-                    # A refused request must not become an automatic retry on
-                    # the next daemon tick, even with automatic budget left.
-                    return
-                declared_recovery = (recovery.get('state') in ('running', 'pending')
-                                     and (recovery.get('attempts', 0) > 0 or manual_pending))
-                retry_recovery = (job['state'] == 'unknown' and job['code'] == 'UPGRADE_ROLLBACK_FAILED') or declared_recovery
-                if recovery_job is not None and not retry_recovery:
-                    raise ValueError('UPGRADE_RECOVERY_NOT_PENDING')
-                if job['state'] not in ACTIVE and not legacy_unknown and not retry_recovery:
-                    return
-                unit = 'xunjia-upgrade-' + job['id'] + '.service'
-                if not _unit_quiescent(self.prefix, unit):
-                    if manual_pending:
-                        store.reject_recovery(job['id'], 'UPGRADE_RECOVERY_BUSY')
-                    if recovery_job is not None:
-                        raise RecoveryBusyError('UPGRADE_RECOVERY_BUSY')
-                    return
-                if declared_recovery and (job['state']!='unknown' or recovery['state']=='running'
-                                          or job['code']!='UPGRADE_ROLLBACK_FAILED'):
-                    recovery.setdefault('original_code', recovery.get('code') or 'UPGRADE_WORKER_INTERRUPTED')
-                    recovery.update(state='pending', code='UPGRADE_RECOVERY_INTERRUPTED')
-                    if manual.get('state') == 'running':
-                        manual.update(state='interrupted', code='UPGRADE_RECOVERY_INTERRUPTED')
-                    store.recovery_result(job['id'], recovery, state='unknown', code='UPGRADE_ROLLBACK_FAILED',
-                        detail={'phase': 'unknown', 'rollback': 'unknown', 'health': 'unverified'})
-                    job.update(state='unknown', code='UPGRADE_ROLLBACK_FAILED')
-                    legacy_unknown = False
-                    from .upgrade_diagnostics import event
-                    event(store, job['id'], 'recovery', 'UPGRADE_RECOVERY_INTERRUPTED')
-                if retry_recovery and recovery_job is None and not manual_pending and recovery.get('attempts', 0) >= 3:
-                    return
-                if legacy_unknown:
-                    # The legacy worker may write unknown after capsule failure.
-                    # Persist the handoff before recovery so another reboot can
-                    # continue an interrupted recovery, never a fresh download.
-                    with store.db() as db:
-                        db.execute("UPDATE job SET state='installing',updated_at=? WHERE id=?", (time.time(), job['id']))
-                        set_setting(db, 'recovery_attempted:' + job['id'], True)
-                    job['state'] = 'installing'
-                if job['state'] != 'queued':
-                    from deploy.remote_upgrade import recover_interrupted
-                    stage = private_directory(store.root / 'jobs' / job['id'])
-                    if manual_pending:
-                        recover_interrupted(store, self.prefix, job, stage, recovery_owner=manual['owner'])
-                    else:
-                        recover_interrupted(store, self.prefix, job, stage)
-                    return
-                command = self._worker_command(job['id'])
-                result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-                if result.returncode:
-                    from .upgrade_diagnostics import event
-                    event(store, job['id'], 'recovery', 'UPGRADE_RECOVERY_START_PENDING')
+                self._resume_locked(store, configured, recovery_job, recovery_owner)
         except BlockingIOError:
             if acquired:
                 raise
             if recovery_job is not None:
                 raise RecoveryBusyError('UPGRADE_RECOVERY_BUSY') from None
             return
+
+    def _resume_locked(self, store, configured, recovery_job, recovery_owner):
+        manual_job = store.get('manual_recovery_job')
+        try:
+            config = self.configured()
+        except (ValueError, OSError, KeyError, TypeError):
+            if manual_job:
+                store.reject_recovery(manual_job, 'UPGRADE_CHANNEL_UNAVAILABLE')
+                return
+            if not configured and recovery_job is None:
+                return
+            raise
+        if recovery_owner is not None:
+            require_operator(config, recovery_owner, '没有升级恢复权限')
+        self._settle_legacy_worker(store)
+        self._settle_download_only(store)
+        job = self._resume_target(store, manual_job, recovery_job)
+        if job is None:
+            return
+        action, facts = self._resume_action(store, job, config, recovery_job=recovery_job)
+        RESUME_HANDLERS[action](self, store, job, config, facts,
+                                recovery_job=recovery_job, recovery_owner=recovery_owner)
+
+    def _resume_target(self, store, manual_job, recovery_job):
+        selected=recovery_job or manual_job
+        if manual_job and not store.job(manual_job):
+            store.reject_recovery(manual_job, 'UPGRADE_RECOVERY_JOB_CHANGED')
+            return None
+        if selected:
+            try:job=store.recovery_target(selected)
+            except ValueError:
+                if manual_job:store.reject_recovery(manual_job,'UPGRADE_RECOVERY_JOB_CHANGED')
+                if recovery_job is not None:raise
+                return None
+        else:
+            job = self._selected_job(store)
+        if not job:
+            if recovery_job is not None:
+                raise ValueError('UPGRADE_RECOVERY_JOB_CHANGED')
+            return None
+        if recovery_job is not None and recovery_job != job['id']:
+            raise ValueError('UPGRADE_RECOVERY_JOB_CHANGED')
+        return job
+
+    def _resume_action(self, store, job, config, *, recovery_job=None):
+        """Classify a selected job without side effects; see RESUME_HANDLERS."""
+        if job['state']=='unknown' and job['code']=='UPGRADE_FINALIZATION_UNCONFIRMED':
+            return 'finalize', {}
+        stage = store.root / 'jobs' / job['id']
+        marker = stage / 'control-recovery.json'
+        legacy_unknown = (job['state'] == 'unknown' and job['code'] != 'UPGRADE_ROLLBACK_FAILED'
+                          and marker.is_file() and not marker.is_symlink()
+                          and stage.resolve() == stage
+                          and json.loads(marker.read_text()).get('job_id') == job['id']
+                          and not store.get('recovery_attempted:' + job['id'], False))
+        recovery = store.get('recovery:' + job['id'], {})
+        manual = recovery.get('manual_request', {})
+        manual_pending = manual.get('state') == 'pending'
+        declared_recovery = (recovery.get('state') in ('running', 'pending')
+                             and (recovery.get('attempts', 0) > 0 or manual_pending))
+        facts = {'legacy_unknown': legacy_unknown, 'recovery': recovery, 'manual': manual,
+                 'manual_pending': manual_pending, 'declared_recovery': declared_recovery,
+                 'retry_recovery': (job['state'] == 'unknown' and job['code'] in RECOVERABLE_CODES) or declared_recovery,
+                 'launch_unknown': (job['state']=='unknown' and job['code']=='UPGRADE_START_NOT_CONFIRMED'
+                                    and store.get('launch:'+job['id']) is not None)}
+        if manual_pending and not is_operator(config, manual.get('owner')):
+            return 'revoked', facts
+        if not manual_pending and manual.get('state') == 'rejected' and recovery_job is None:
+            # A refused request must not become an automatic retry on
+            # the next daemon tick, even with automatic budget left.
+            return 'refused', facts
+        if recovery_job is not None and not facts['retry_recovery']:
+            return 'not_pending', facts
+        if job['state'] not in ACTIVE and not (legacy_unknown or facts['retry_recovery'] or facts['launch_unknown']):
+            return 'idle', facts
+        return 'continue', facts
+
+    def _resume_finalize(self, store, job, config, facts, *, recovery_job, recovery_owner):
+        self._recheck_install(store, job, store.root / 'jobs' / job['id'], force=recovery_owner is not None)
+
+    def _resume_revoked(self, store, job, config, facts, **_):
+        store.reject_recovery(job['id'], 'UPGRADE_RECOVERY_PERMISSION_REVOKED')
+
+    def _resume_idle(self, store, job, config, facts, **_):
+        return
+
+    def _resume_not_pending(self, store, job, config, facts, **_):
+        raise ValueError('UPGRADE_RECOVERY_NOT_PENDING')
+
+    def _resume_continue(self, store, job, config, facts, *, recovery_job, recovery_owner):
+        recovery, manual, manual_pending = facts['recovery'], facts['manual'], facts['manual_pending']
+        legacy_unknown = facts['legacy_unknown']
+        unit = 'xunjia-upgrade-' + job['id'] + '.service'
+        if not _unit_quiescent(self.prefix, unit):
+            if manual_pending:
+                store.reject_recovery(job['id'], 'UPGRADE_RECOVERY_BUSY')
+            if recovery_job is not None:
+                raise RecoveryBusyError('UPGRADE_RECOVERY_BUSY')
+            return
+        if facts['declared_recovery'] and (job['state']!='unknown' or recovery['state']=='running'
+                                           or job['code']!='UPGRADE_ROLLBACK_FAILED'):
+            recovery.setdefault('original_code', recovery.get('code') or 'UPGRADE_WORKER_INTERRUPTED')
+            recovery.update(state='pending', code='UPGRADE_RECOVERY_INTERRUPTED')
+            if manual.get('state') == 'running':
+                manual.update(state='interrupted', code='UPGRADE_RECOVERY_INTERRUPTED')
+            store.recovery_result(job['id'], recovery, state='unknown', code='UPGRADE_ROLLBACK_FAILED',
+                detail={'phase': 'unknown', 'rollback': 'unknown', 'health': 'unverified'})
+            job.update(state='unknown', code='UPGRADE_ROLLBACK_FAILED')
+            legacy_unknown = False
+            from .upgrade_diagnostics import event
+            event(store, job['id'], 'recovery', 'UPGRADE_RECOVERY_INTERRUPTED')
+        if (facts['retry_recovery'] and recovery_job is None and not manual_pending
+                and recovery.get('attempts', 0) >= 3):
+            return
+        if legacy_unknown:
+            # The legacy worker may write unknown after capsule failure.
+            # Persist the handoff before recovery so another reboot can
+            # continue an interrupted recovery, never a fresh download.
+            with store.db() as db:
+                db.execute("UPDATE job SET state='installing',updated_at=? WHERE id=?", (time.time(), job['id']))
+                set_setting(db, 'recovery_attempted:' + job['id'], True)
+            job['state'] = 'installing'
+        if job['state'] != 'queued' and not facts['launch_unknown']:
+            from deploy.remote_upgrade import recover_interrupted
+            stage = private_directory(store.root / 'jobs' / job['id'])
+            if manual_pending:
+                recover_interrupted(store, self.prefix, job, stage, recovery_owner=manual['owner'])
+            else:
+                recover_interrupted(store, self.prefix, job, stage)
+            return
+        self._resume_queued(store, job, config)
+
+    def _recheck_install(self, store, job, stage, *, force):
+        """A completion receipt grants only a read-only check, even on manual retry."""
+        key='final_check:'+job['id']
+        retry=store.get(key,{})
+        attempts=retry.get('attempts',0)
+        now=time.time()
+        if not force and (attempts>=3 or now<retry.get('next_at',0)):
+            return
+        if not all(_unit_quiescent(self.prefix, unit) for unit in _upgrade_units(job['id'])):
+            if force:
+                raise RecoveryBusyError('UPGRADE_RECOVERY_BUSY')
+            return
+        from deploy.remote_upgrade import _reconcile_verified_install
+        store.set(key, {'attempts':min(attempts+1,3),'next_at':now+30*2**min(attempts,2)})
+        _reconcile_verified_install(store,self.prefix,job,stage)
+
+    def _resume_queued(self, store, job, config):
+        from .upgrade_schedule import automatic_job_allowed
+        from .upgrade_diagnostics import event
+        identity=job['id']
+        if not automatic_job_allowed(store,identity,config,job['owner']):
+            store.update(identity,'failed',code='UPGRADE_SCHEDULE_EXPIRED')
+            return
+        retry=store.get('launch:'+identity,{})
+        now=time.time()
+        if now < max(retry.get('next_at',0),store.get('query_retry:'+identity,{}).get('next_at',0)):
+            return
+        attempts=retry.get('attempts',0)
+        if attempts>=4:
+            # The exact unit is quiescent and the worker did not enter downloading.
+            store.update(identity,'failed',code='UPGRADE_LAUNCH_RETRY_EXHAUSTED')
+            event(store,identity,'failed','UPGRADE_LAUNCH_RETRY_EXHAUSTED')
+            return
+        store.set('launch:'+identity,{'attempts':attempts+1,'next_at':now+15*(2**attempts)})
+        self._launch_job(store,identity)
 
     def recover(self, owner, job_id):
         require_operator(self.configured(), owner, '没有升级恢复权限')
@@ -633,13 +821,20 @@ class UpgradeControl:
                 if not job:
                     raise ValueError('UPGRADE_RECOVERY_JOB_CHANGED')
                 recovery = store.get('recovery:' + job_id, {})
-                if not (job['state']=='unknown' and job['code']=='UPGRADE_ROLLBACK_FAILED'
+                if job['state']=='unknown' and job['code']=='UPGRADE_FINALIZATION_UNCONFIRMED':
+                    self._recheck_install(store,job,store.root/'jobs'/job_id,force=True)
+                elif not (job['state']=='unknown' and job['code'] in RECOVERABLE_CODES
                         or recovery.get('state') in ('pending','running')):
                     raise ValueError('UPGRADE_RECOVERY_NOT_PENDING')
-                if not all(_unit_quiescent(self.prefix, unit) for unit in _upgrade_units(job_id)):
+                # An unconfirmed installer stop is retried by the recovery itself;
+                # the originating worker must still be proven ended.
+                elif not all(_unit_quiescent(self.prefix, unit) for unit in
+                             (_upgrade_units(job_id)[:1] if installer_unconfirmed(job) else _upgrade_units(job_id))):
                     raise RecoveryBusyError('UPGRADE_RECOVERY_BUSY')
-                if recovery.get('manual_request', {}).get('state') not in ('pending', 'running'):
+                elif recovery.get('manual_request', {}).get('state') not in ('pending', 'running'):
                     recovery['manual_request'] = {'owner': owner, 'state': 'pending', 'requested_at': time.time()}
+                    if installer_unconfirmed(job):
+                        recovery.setdefault('original_code', job['code'])
                     with store.db() as db:
                         db.execute('BEGIN IMMEDIATE')
                         db.execute("UPDATE job SET state='unknown',code='UPGRADE_ROLLBACK_FAILED',updated_at=? WHERE id=?",
@@ -658,9 +853,7 @@ class UpgradeControl:
             self.configured()
             from .upgrade_retention import prune_artifacts
             store = self.store()
-            with store.lock():
-                if self._blockers():
-                    return
+            if not self._blockers():
                 prune_artifacts(store, self.prefix)
         except BlockingIOError:
             return
@@ -670,6 +863,17 @@ class UpgradeControl:
                     'blocked': 1, 'code': type(exc).__name__, 'hint': '文件清理未完成，请查看运行诊断'})
             raise
 
+
+
+# Classified resume state -> handler. 'refused' and 'idle' deliberately do nothing.
+RESUME_HANDLERS = {
+    'finalize': UpgradeControl._resume_finalize,
+    'revoked': UpgradeControl._resume_revoked,
+    'refused': UpgradeControl._resume_idle,
+    'not_pending': UpgradeControl._resume_not_pending,
+    'idle': UpgradeControl._resume_idle,
+    'continue': UpgradeControl._resume_continue,
+}
 
 def upgrade_router(control):
     router = APIRouter(prefix='/api/system/upgrade')
@@ -715,6 +919,7 @@ def upgrade_router(control):
     def diagnostics(request: Request, job_id: str):
         from .upgrade_diagnostics import snapshot
         if control.prefix is None:raise ValueError('MANAGED_INSTALL_REQUIRED')
+        control.require_evidence_access(request.state.user.user_id, job_id)
         return {'ok': True, 'data': snapshot(control.store(), job_id)}
 
     @router.get('/{job_id}/log')
@@ -722,6 +927,7 @@ def upgrade_router(control):
         from .upgrade_diagnostics import log_text
         from fastapi.responses import Response
         if control.prefix is None:raise ValueError('MANAGED_INSTALL_REQUIRED')
+        control.require_evidence_access(request.state.user.user_id, job_id)
         body = log_text(control.store(), job_id)
         return Response(body, media_type='text/plain', headers={
             'Content-Disposition': 'attachment; filename="xunjia-upgrade-' + job_id + '.txt"',

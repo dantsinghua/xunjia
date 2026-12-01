@@ -7,25 +7,28 @@ import {
   activateIm, imContactSource, imContacts, imCurrent, imFeedError, imIdentityText, imModeLabel, imReady,
   imTarget, loadImLinks, orgEmpty, orgTree, imOrg, imOrgStatus, orgEmptyLabel, orgReadNotice, imHealthError, refreshImContacts, selectImTarget, type ImLink,
 } from '../lib/imLink'
+import { pageHidden, pollDelay, useVisiblePoll } from '../lib/polling'
+import { collectorSwitchConfirm, confirmAction } from '../lib/uiGuards'
 
 const props = withDefaults(defineProps<{ showAddressBook?: boolean; showAddressBookDetails?: boolean }>(), { showAddressBook: true, showAddressBookDetails: true })
 
-const { message } = App.useApp()
+const { message, modal } = App.useApp()
 const busy = ref(false)
 const openBook = ref(false)
 const showOrg = computed(() => imContactSource.value === 'catalog' || imCurrent.value?.mode === 'oss')
 
-let healthTimer: ReturnType<typeof setInterval> | null = null
 let refreshing = false
 async function refreshHealth() {
   if (refreshing) return
   refreshing = true
   try { await loadImLinks() }
-  catch (e) { imHealthError.value = e instanceof Error ? e.message : '通道状态刷新失败' }
+  catch (e) { imHealthError.value = e instanceof Error ? e.message : '通道状态刷新失败'; return false }
   finally { refreshing = false }
 }
-onMounted(() => { void refreshHealth(); healthTimer = setInterval(() => void refreshHealth(), 5000) })
-onUnmounted(() => { if (healthTimer) clearInterval(healthTimer) })
+// 后台标签暂停通道健康轮询,回到前台立即刷新。
+const healthPoll = useVisiblePoll(refreshHealth, () => pollDelay({ visibleMs: 5000 }, { hidden: pageHidden() }))
+onMounted(() => { healthPoll.start(true) })
+onUnmounted(() => healthPoll.stop())
 
 function optionLabel(link: ImLink) {
   const who = imIdentityText(link)
@@ -34,14 +37,21 @@ function optionLabel(link: ImLink) {
 }
 
 async function onPick(e: Event) {
-  const id = (e.target as HTMLSelectElement).value
-  if (!id) return
+  const select = e.target as HTMLSelectElement
+  const id = select.value
+  const link = imReady.value.find(l => l.id === id)
+  // 下拉选择不会直接生效:取消时把选择框还原为当前采集端。
+  const restore = () => { select.value = imCurrent.value?.id || '' }
+  if (!id || !link) { restore(); return }
+  if (!await confirmAction(modal, collectorSwitchConfirm(optionLabel(link)))) { restore(); return }
+  if (busy.value || imCurrent.value?.id === id) { restore(); return }
   busy.value = true
   try {
     await activateIm(id)
     openBook.value = false
     message.success('已切换采集端')
   } catch (err) {
+    restore()
     message.error(err instanceof Error ? err.message : '切换失败')
   } finally {
     busy.value = false

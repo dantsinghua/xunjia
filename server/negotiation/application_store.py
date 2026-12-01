@@ -2,8 +2,9 @@
 from __future__ import annotations
 import json
 from copy import deepcopy
-from .store import decoded_row, Store, encoded, identity
+from .store import RESET_TERMINAL, decoded_row, Store, encoded, identity
 from .prices import InvalidFact
+TRANSPORT_RETIRED='TRANSPORT_RETIRED:邮件通道已停用，请切换到文件中转'
 def status_label(group, peer=None):
     """One execution-aware status for market, batch and member projections."""
     if group['state']=='HANDOFF':return '待人工确认'
@@ -26,20 +27,18 @@ class ApplicationStore(Store):
         return message_trace(self, owner, message_id)
 
     @staticmethod
-    def _member_handoff_pending(tx,peer):
+    def _member_handoff_pending(peer, handoffs):
         if peer['send_allowed']:return False
         # HANDOFF atomically stores the pre-control basis and increments only
         # this member's control version once. Any later manual control change
         # invalidates that handoff, without mutating audit records or facts.
-        for row in tx.execute("SELECT basis_json FROM xj2_decision WHERE member_id=? AND state='HANDOFF'",(peer['member_id'],)).fetchall():
-            try:basis=json.loads(row['basis_json'])
+        for raw in handoffs.get(peer['member_id'],()):
+            try:basis=json.loads(raw)
             except (TypeError,ValueError):continue
             if (isinstance(basis,dict) and basis.get('member_id')==peer['member_id']
                     and type(basis.get('member_control')) is int
                     and basis['member_control']+1==peer['control_version']):return True
         return False
-
-    _allow_unbound_threads = False
 
     def binding_for(self, owner):
         with self.db.transaction(write=False) as tx:
@@ -52,7 +51,7 @@ class ApplicationStore(Store):
     def bind_account(self,owner_user_id,account_uid,workbench_id,transport='oss'):
         for value,label,size in ((owner_user_id,'owner',160),(account_uid,'account',80),(workbench_id,'workbench',160)):
             identity(value,label,size)
-        if transport not in ('oss','mail'):raise InvalidFact('Unsupported route')
+        if transport!='oss':raise InvalidFact('Unsupported route')
         with self.write(owner_user_id) as tx:
             occupied=tx.execute('SELECT owner_id FROM xj2_binding WHERE account_uid=?',(account_uid,)).fetchone()
             if occupied and occupied['owner_id']!=owner_user_id:raise InvalidFact('Account already belongs to another trader')
@@ -87,51 +86,101 @@ class ApplicationStore(Store):
         retired = {row['entity_id'] for row in tx.execute("SELECT entity_id FROM xj2_audit WHERE owner_id=? AND kind='workspace_group_retired'", (owner,)).fetchall()}
         return [row for row in tx.execute(query, (owner,)).fetchall() if row['group_id'] not in retired]
 
+    def _member_commands(self,tx,peers):
+        pending={p['pending_command_id'] for p in peers if p['pending_command_id']}
+        commands={}
+        for part,marks in self._chunks(pending):
+            commands.update((row['command_id'],row) for row in tx.execute(f'SELECT command_id,state,body_json FROM xj2_command WHERE command_id IN ({marks})',tuple(part)).fetchall())
+        latest={}
+        for part,marks in self._chunks(p['member_id'] for p in peers if not p['pending_command_id']):
+            latest.update((row['member_id'],row) for row in tx.execute(f"""SELECT cm.member_id,c.state,c.body_json FROM xj2_command_member cm
+                JOIN xj2_command c ON c.command_id=cm.command_id WHERE cm.member_id IN ({marks}) AND c.command_id=(
+                SELECT c2.command_id FROM xj2_command c2 JOIN xj2_command_member m2 ON m2.command_id=c2.command_id
+                WHERE m2.member_id=cm.member_id ORDER BY c2.created_at DESC,c2.command_id DESC LIMIT 1)""",tuple(part)).fetchall())
+        return {p['member_id']:commands.get(p['pending_command_id']) if p['pending_command_id'] else latest.get(p['member_id']) for p in peers}
     def group_rows(self,owner,*,tx=None):
         if tx is None:
             with self.db.transaction(write=False) as session:return self.group_rows(owner,tx=session)
         rows = self._visible_group_rows(tx, owner, 'SELECT * FROM xj2_group g WHERE owner_id=? AND (NOT EXISTS (SELECT 1 FROM xj2_binding b WHERE b.owner_id=g.owner_id) OR EXISTS (SELECT 1 FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id JOIN xj2_binding b ON b.owner_id=t.owner_id AND b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id WHERE p.group_id=g.group_id AND t.owner_id=g.owner_id)) AND NOT EXISTS (SELECT 1 FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id JOIN xj2_binding b ON b.owner_id=g.owner_id WHERE p.group_id=g.group_id AND (t.owner_id<>b.owner_id OR t.account_uid<>b.account_uid OR t.workbench_id IS NULL OR t.workbench_id<>b.workbench_id)) ORDER BY created_at,group_id')
+        peers={}
+        for part,marks in self._chunks(row['group_id'] for row in rows):
+            for peer in tx.execute(f'SELECT p.*,t.owner_id,t.peer_uid,t.workbench_id,t.account_uid,t.ingest_revision,t.analyzed_revision FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id WHERE p.group_id IN ({marks}) ORDER BY p.member_id',tuple(part)).fetchall():
+                peers.setdefault(peer['group_id'],[]).append(dict(peer))
+        members=[p for group in peers.values() for p in group]
+        ids=[p['member_id'] for p in members]
+        latest=self._latest_quotes(tx,ids)
+        unresolved=self._unresolved_members(tx,ids)
+        handoffs={}
+        for part,marks in self._chunks(p['member_id'] for p in members if not p['send_allowed']):
+            for row in tx.execute(f"SELECT member_id,basis_json FROM xj2_decision WHERE member_id IN ({marks}) AND state='HANDOFF'",tuple(part)).fetchall():
+                handoffs.setdefault(row['member_id'],[]).append(row['basis_json'])
+        pending=self._threads_pending(tx,[{**p,'thread_id':p['thread_id']} for p in members])
+        commands=self._member_commands(tx,members)
         result=[]
         for row in rows:
             g=decoded_row(row, 'policy', 'boundary', 'valuation', 'plan', 'handoff')
-            g['summary']=self._summary(tx,dict(row))
-            peers=tx.execute('SELECT p.*,t.peer_uid,t.workbench_id,t.account_uid,t.ingest_revision,t.analyzed_revision FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id WHERE p.group_id=? ORDER BY p.member_id',(g['group_id'],)).fetchall()
+            g['summary']=self._summary(tx,dict(row),latest,[p['member_id'] for p in peers.get(g['group_id'],[])],unresolved)
             g['peers']=[]
-            for peer in peers:
-                item=dict(peer)
-                item['member_handoff_pending']=self._member_handoff_pending(tx,item)
+            for item in peers.get(g['group_id'],[]):
+                item.pop('owner_id')
+                item['member_handoff_pending']=self._member_handoff_pending(item,handoffs)
                 item['our_quote']=json.loads(item.pop('our_quote_json'))
-                item['quotes']={side:self._quote(tx,item['member_id'],side).dump() for side in ('bid','ofr')}
-                item['analysis_pending']=self._analysis_pending(tx,{'owner_id':owner,**item})
-                command=(tx.execute('SELECT state,body_json FROM xj2_command WHERE command_id=?',(item['pending_command_id'],)).fetchone()
-                         if item['pending_command_id'] else tx.execute(
-                             'SELECT c.state,c.body_json FROM xj2_command c JOIN xj2_command_member cm ON cm.command_id=c.command_id WHERE cm.member_id=? ORDER BY c.created_at DESC,c.command_id DESC LIMIT 1',
-                             (item['member_id'],)).fetchone())
+                item['quotes']={side:quote.dump() for side,quote in latest[item['member_id']].items()}
+                item['analysis_pending']=pending[item['thread_id']]
+                command=commands[item['member_id']]
                 item['command_state']=command['state'] if command else None
                 item['command_kind']=json.loads(command['body_json']).get('kind') if command else None
                 g['peers'].append(item)
             result.append(g)
         return result
-    def snapshot(self,owner):
+    def projection_version(self,owner):
+        """One-column change probe for streaming clients; no business rows are read."""
         with self.db.transaction(write=False) as tx:
-            # Stable owner snapshot; no event mutation or read-triggered negotiation.
-            lock=' FOR UPDATE' if tx.mysql else ''
-            owner_row=tx.execute('SELECT * FROM xj2_owner WHERE owner_id=?'+lock,(owner,)).fetchone()
+            row=tx.execute('SELECT projection_version FROM xj2_owner WHERE owner_id=?',(owner,)).fetchone()
+        return row['projection_version'] if row else 0
+    def snapshot(self,owner):
+        # One consistent read view; it never locks the owner row writers serialize on.
+        with self.db.transaction(write=False,snapshot=True) as tx:
+            owner_row=tx.execute('SELECT * FROM xj2_owner WHERE owner_id=?',(owner,)).fetchone()
             if not owner_row:return {'engine':'v22','revision':0,'groups':[],'threads':[],'send_allowed':False}
             groups=self.group_rows(owner,tx=tx)
-            threads=[dict(row) for row in tx.execute('SELECT * FROM xj2_thread t WHERE owner_id=? AND (NOT EXISTS (SELECT 1 FROM xj2_binding b WHERE b.owner_id=t.owner_id) OR EXISTS (SELECT 1 FROM xj2_binding b WHERE b.owner_id=t.owner_id AND b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id)) ORDER BY thread_id',(owner,)).fetchall()]
-            active_threads={p['thread_id'] for group in groups for p in group['peers']}
-            current=((t,self.workspace_cut(tx,owner,t['thread_id'])) for t in threads if self.thread_is_current(tx,t))
-            visible=[(t,cut) for t,cut in current if cut<0 or t['thread_id'] in active_threads or tx.execute(
-                'SELECT 1 FROM xj2_message WHERE thread_id=? AND ingest_revision>? AND historical=0 LIMIT 1',
-                (t['thread_id'],cut)).fetchone()]
-            for t,cut in visible:
-                t['analysis_pending']=self._analysis_pending(tx,t)
-                latest=tx.execute('SELECT state,result_json FROM xj2_analysis WHERE thread_id=? AND through_revision>? ORDER BY through_revision DESC LIMIT 1',(t['thread_id'],cut)).fetchone()
+            threads=[dict(row) for row in tx.execute("""SELECT t.*,
+                    (SELECT MAX(m.ingest_revision) FROM xj2_message m WHERE m.thread_id=t.thread_id AND m.historical=0) AS live_rev,
+                    (SELECT MAX(a.through_revision) FROM xj2_analysis a WHERE a.thread_id=t.thread_id) AS latest_rev,
+                    (SELECT MAX(a.through_revision) FROM xj2_analysis a WHERE a.thread_id=t.thread_id
+                     AND a.from_revision=t.analyzed_revision AND a.state='FAILED_REVIEW') AS dead_rev
+                FROM xj2_thread t LEFT JOIN xj2_binding b ON b.owner_id=t.owner_id WHERE t.owner_id=? AND
+                    ((b.account_uid=t.account_uid AND b.workbench_id=t.workbench_id) OR (b.owner_id IS NULL AND ?=1 AND
+                     NOT EXISTS (SELECT 1 FROM xj2_audit r WHERE r.owner_id=t.owner_id AND r.kind='workspace_retired')))
+                ORDER BY t.thread_id""",(owner,int(self._allow_unbound_threads))).fetchall()]
+            active={p['thread_id'] for g in groups for p in g['peers']}
+            cuts=self._workspace_cuts(tx,owner)
+            visible=[]
+            for t in threads:
+                cut=cuts.get(t['thread_id'],-1)
+                live=t.pop('live_rev')
+                if cut<0 or t['thread_id'] in active or (live is not None and live>cut):visible.append(t)
+            pending=self._threads_pending(tx,visible,current=True,cuts=cuts)
+            revisions={(t['thread_id'],rev) for t in visible for rev in (t['latest_rev'],t['dead_rev']) if rev is not None}
+            details={}
+            for part,_ in self._chunks(revisions,200):
+                marks=','.join('(? ,?)' for _ in part)
+                rows=tx.execute(f'SELECT thread_id,analysis_id,from_revision,through_revision,state,attempts,result_json '
+                                f'FROM xj2_analysis WHERE (thread_id,through_revision) IN ({marks})',
+                                tuple(value for pair in part for value in pair)).fetchall()
+                details.update(((r['thread_id'],r['through_revision']),r) for r in rows)
+            for t in visible:
+                tid=t['thread_id']
+                t['analysis_pending']=pending[tid]
+                latest=details.get((tid,t.pop('latest_rev')))
+                if latest and latest['through_revision']<=cuts.get(tid,-1):latest=None
                 t['analysis_state']=latest['state'] if latest else 'IDLE'
+                t['analysis_attempts']=latest['attempts'] if latest else 0
                 t['analysis_result']=json.loads(latest['result_json']) if latest else None
+                dead=details.get((tid,t.pop('dead_rev')))
+                t['analysis_dead_letter']=self._dead_details(dead)
             return {'engine':'v22','revision':owner_row['projection_version'],'groups':groups,
-                    'threads':[t for t,_ in visible],'send_allowed':bool(owner_row['send_allowed'])}
+                    'threads':visible,'send_allowed':bool(owner_row['send_allowed'])}
     @staticmethod
     def _page_contexts(tx, rows):
         """只批量读取本次已核验会话的消息。分块兼容 SQLite 的绑定参数上限。"""
@@ -161,12 +210,14 @@ class ApplicationStore(Store):
             reset=self._account_reset(tx,owner,t['account_uid'],workbench_id=t.get('workbench_id') or '',applied_only=True)
             cut=json.loads(reset['local_cut_json']) if reset else None
             contexts = self._page_contexts(tx, rows)
+            dead = self.dead_letter(tx, t)
             for row in rows:
                 item = dict(row)
                 item['contexts'] = contexts.get(row['message_id'], [])
                 old_reset=bool(cut and (row['ingest_revision']<=cut.get('local_revisions',{}).get(thread_id,0) or row['source_seq']>0 and row['source_seq']<=cut['source_highwater'] or row['historical']))
                 item['analysis_state']='RESET_HISTORY' if old_reset else 'ANALYZED' if row['ingest_revision']<=t['analyzed_revision'] else 'QUEUED'
                 if not old_reset and any(c['relation'] in ('INVALID','UNRESOLVED') for c in item['contexts']):item['analysis_state']='NEEDS_REVIEW'
+                if not old_reset and dead and dead['from_revision']<row['ingest_revision']<=dead['through_revision']:item['analysis_state']='FAILED_REVIEW'
                 item['received']=True
                 messages.append(item)
             version=tx.execute('SELECT projection_version FROM xj2_owner WHERE owner_id=?',(owner,)).fetchone()['projection_version']
@@ -194,13 +245,13 @@ class ApplicationStore(Store):
             })
         return labels,floors
     def switch_transport(self,owner,route,expected_version):
-        if route not in ('oss','mail'):raise InvalidFact('Unsupported transport')
+        if route!='oss':raise InvalidFact('Unsupported transport')
         with self.write(owner) as tx:
             b=self.require_binding(tx,owner)
             if b['version']!=expected_version:raise InvalidFact('Binding version changed')
             if route==b['transport']:return
             reset=self._account_reset(tx,owner,b['account_uid'])
-            if reset and reset['state']!='complete':raise InvalidFact('SESSION_RESET_IN_PROGRESS:'+reset['state'])
+            if reset and reset['state'] not in RESET_TERMINAL:raise InvalidFact('SESSION_RESET_IN_PROGRESS:'+reset['state'])
             control=tx.execute('SELECT send_allowed FROM xj2_owner WHERE owner_id=?',(owner,)).fetchone()
             pending=tx.execute("SELECT c.command_id FROM xj2_command c JOIN xj2_group g ON g.group_id=c.group_id JOIN xj2_thread t ON t.thread_id=c.thread_id WHERE g.owner_id=? AND t.account_uid=? AND t.workbench_id=? AND c.state IN ('QUEUED','PENDING','UNKNOWN') AND NOT (c.state IN ('PENDING','UNKNOWN') AND g.archived=1 AND EXISTS (SELECT 1 FROM xj2_session_reset r WHERE r.owner_id=t.owner_id AND r.account_uid=t.account_uid AND r.workbench_id=t.workbench_id AND r.state='complete' AND r.account_epoch>c.account_epoch AND r.created_at>=c.created_at)) LIMIT 1",(owner,b['account_uid'],b['workbench_id'])).fetchone()
             if control['send_allowed'] or pending:raise InvalidFact('Stop sending and reconcile pending commands before route switch')

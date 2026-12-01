@@ -11,6 +11,7 @@ from tests.cutover.file_gateway_fakes import Gateway, NOW
 from tests.cutover.test_session_reset_protocol import B as ORIGINAL_B
 from tests.institution_test_support import build_harness, AUTH, collector
 from relay.gateway_paths import InstitutionKeys, account_paths
+from tests.negotiation_support import command_basis, store_group
 B=InstitutionKeys.from_auth(AUTH).binding(ORIGINAL_B.workbench_id,ORIGINAL_B.account_uid)
 UP_PATH=account_paths(B.workbench_id,B.account_uid)['uplink_path']
 DOWN_PATH=account_paths(B.workbench_id,B.account_uid)['downlink_path']
@@ -159,7 +160,7 @@ def test_real_signed_handshake_archives_scope_and_preserves_old_unknown_send_bar
     assert completed['state']=='complete' and completed['reset_id']==first['reset_id']
     from relay.protocol import digest
     assert completed['snapshot_hash']==digest(c.receiver.reset_status()['snapshot'])
-    assert store.group(B.owner_user_id,old_group)['archived']==1
+    assert store_group(store, B.owner_user_id,old_group)['archived']==1
     assert commands.get(B.owner_user_id,uncertain['command_id'])['state']=='UNKNOWN'
     assert commands.get(B.owner_user_id,pending['command_id'])['state']=='PENDING'
     with pytest.raises(InvalidFact):service.confirm(B.owner_user_id,old_draft['batch_id'],old_draft['version'],'confirm-after-reset')
@@ -242,7 +243,7 @@ def test_frozen_source_cut_keeps_newer_messages_fence_and_rejects_late_old_work(
     c.app.state.inbox.poll_once()
     old_analysis=store.claim_analysis(B.owner_user_id,tid,force=True)
     assert old_analysis and [x['event_id'] for x in old_analysis['snapshot']['messages']]==['before-in']
-    basis=service.commands_core.basis(B.owner_user_id,mid)
+    basis=command_basis(service.commands_core, B.owner_user_id,mid)
     with store.write(B.owner_user_id) as tx:
         tx.execute("INSERT INTO xj2_reply_job VALUES(?,?,?,?,'RUNNING',?,?,1,'{}',?)",
             ('isolated-old-job',mid,'isolated-old-reply',encoded(basis),'isolated-old-token',c.now[0]+60,c.now[0]))
@@ -308,13 +309,13 @@ def test_frozen_source_cut_keeps_newer_messages_fence_and_rejects_late_old_work(
 def test_first_reset_requires_real_signed_capability_without_pausing_or_persisting(reset_case,unavailable):
     c=setup_wire(reset_case);service=c.app.state.inquiry;store=c.app.state.repository
     result=confirmed(c);cid=result['commands'][0]['command_id'];row=service.commands_core.get(B.owner_user_id,cid)
-    before=store.group(B.owner_user_id,row['group_id'])
+    before=store_group(store, B.owner_user_id,row['group_id'])
     if unavailable=='old-catalog':
         c.source['publish'](B.workbench_id,B.account_uid,'catalog',extra={'capabilities':['negotiation-v22-watermark']});c.source['refresh']()
     else:c.source['advance'](61)
     response=c.client.post('/api/im/session-reset',json=c.body)
     assert response.status_code in (400,403,409,503),response.text
-    assert store.group(B.owner_user_id,row['group_id'])==before
+    assert store_group(store, B.owner_user_id,row['group_id'])==before
     assert service.commands_core.get(B.owner_user_id,cid)==row
     with store.db.transaction(write=False) as tx:assert tx.execute('SELECT COUNT(*) AS n FROM xj2_session_reset').fetchone()['n']==0
     assert c.gateway.queues[DOWN_PATH]==[]

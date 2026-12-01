@@ -5,7 +5,6 @@ The only managed service is an explicitly named xunjia-agent*.service.
 from __future__ import annotations
 import argparse
 import contextlib
-import fcntl
 import json
 import os
 import platform
@@ -20,12 +19,25 @@ import uuid
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (validate_config, DeployError, atomic_json, config_fingerprint, effective_env,
                     fsync_dir, health_url, load_json, read_env, safe_prefix,
-                    safe_service, sha256, snapshot_payload,
+                    safe_service, snapshot_payload,
                     verify_bundle, verify_payload)
+from sysutil import DATABASE, DiskSpaceError, exclusive_lock, require_free_space, tree_bytes, verified_once
+from release_signature import SignatureError, check_bundle
 TERMINAL = {'COMMITTED', 'ABORTED', 'RECOVERED'}
+
+
+def require_business_database(cfg):
+    """Migrations, fresh DDL and QA history are bound to this one schema name."""
+    try:
+        path = urlsplit(cfg.get('XUNJIA_DATABASE_URL', '')).path
+    except ValueError:
+        raise DeployError('CONFIG_DATABASE_URL_INVALID') from None
+    if path != '/' + DATABASE:
+        raise DeployError('CONFIG_DATABASE_MUST_BE_XUNJIA_BUSINESS', 'XUNJIA_DATABASE_URL must select ' + DATABASE)
 def run(command: list[str], *, env=None, timeout=240, pass_fds=()) -> str:
     try:
         result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=timeout, pass_fds=pass_fds)
@@ -39,26 +51,17 @@ def lock_private_file(locks, path, *, unsafe_parent, unsafe_file):
     if path.parent.resolve() != path.parent:
         raise DeployError(unsafe_parent)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    locks.callback(os.close, fd)
-    mode = os.fstat(fd).st_mode
-    if not stat.S_ISREG(mode) or mode & 0o077:
-        raise DeployError(unsafe_file)
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    def private(fd):
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode) or mode & 0o077:
+            raise DeployError(unsafe_file)
+    locks.enter_context(exclusive_lock(path, verify=private))
 
 
 @contextlib.contextmanager
 def deployment_lock(path, nofollow, busy_detail=''):
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | nofollow, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise DeployError('DEPLOY_BUSY', busy_detail) from None
+    with exclusive_lock(path, lambda: DeployError('DEPLOY_BUSY', busy_detail), nofollow=bool(nofollow)):
         yield
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
 
 
 def install_offline_dependencies(bundle, python, env, runner, **install_options):
@@ -101,6 +104,14 @@ class SystemService:
     def __init__(self, name: str, prefix: Path):
         self.name = safe_service(name)
         self.prefix = prefix
+    def prepare_business_account(self):
+        from business_access import account
+        account(create=True)
+
+    def prepare_business_release(self, release, *, fresh=False):
+        from business_access import prepare
+        prepare(self.prefix,release,fresh=fresh)
+
     def exists(self):
         result = subprocess.run(['systemctl', 'show', self.name, '--property=LoadState', '--value'],
                                 capture_output=True, text=True)
@@ -260,17 +271,24 @@ class Manager:
         if libc < (2,28): raise DeployError('GLIBC_TOO_OLD', 'requires glibc 2.28 or newer')
         if not (self.bundle/'wheels'/arch).is_dir(): raise DeployError('WHEELHOUSE_MISSING', arch)
         return arch
-    def preflight(self):
-        version = verify_bundle(self.bundle)
+    def preflight(self, *, check_business=True):
+        version = verified_once(self.bundle, verify_bundle)
+        try:signature = check_bundle(self.bundle, self.prefix)
+        except SignatureError as exc:raise DeployError(str(exc)) from None
         arch = self.platform_check()
         self.service.validate()
         self.ensure_idle()
         envfile, cfg = self.candidate_config()
+        require_business_database(cfg)
         existing = self.current()
-        if existing: self.validate_release(existing)
+        if existing:
+            self.validate_release(existing)
+            if check_business and isinstance(self.service,SystemService):
+                from business_access import transition_required
+                transition_required(self,version)
         elif (self.prefix/'app').exists():
             self.validate_legacy()
-        return {'integrity':'verified','build_id':version['build_id'],'architecture':arch,
+        return {'integrity':'verified','signature':signature['signature'],'build_id':version['build_id'],'architecture':arch,
                 'config_source':str(envfile),'configuration_missing':validate_config(cfg,config_dir=envfile.parent),
                 'service_active':self.service.active(),'database_changes':False}
     def validate_legacy(self):
@@ -310,6 +328,8 @@ class Manager:
             shutil.copy2(self.bundle/'config/xunjia.env', dest/'xunjia.env')
             for p in sorted((self.bundle/'config').rglob('*')):
                 rel = p.relative_to(self.bundle/'config'); q = dest/rel
+                if rel.as_posix() == 'release-signing.pub':
+                    continue  # The install media cannot supply its own independent site trust anchor.
                 if p.is_file() and not q.exists() and not p.is_symlink():
                     q.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(p,q)
         os.chmod(dest,0o700)
@@ -358,7 +378,19 @@ class Manager:
             os.replace(temporary/'python',self.prefix/'python')
             return self.prefix/'python/bin/python3.12'
         finally: shutil.rmtree(temporary,ignore_errors=True)
+    def release_bytes(self):
+        """Upper estimate of one release: copied payload plus unpacked wheels of this platform."""
+        import zipfile
+        total=sum(tree_bytes(self.bundle/name) for name in ('app','deploy','scripts','sql','dify','frontend')
+                  if (self.bundle/name).is_dir())
+        for folder in (self.bundle/'wheels/common', self.bundle/'wheels'/platform.machine()):
+            for wheel in folder.glob('*.whl'):
+                with zipfile.ZipFile(wheel) as archive:
+                    total+=sum(item.file_size for item in archive.infolist())
+        return total
     def prepare_release(self, txn, version):
+        try:require_free_space(self.prefix, self.release_bytes())
+        except DiskSpaceError as exc:raise DeployError(str(exc), 'release staging') from None
         release=Path(txn['target']); release.mkdir(parents=True, mode=0o700)
         app=release/'app'
         shutil.copytree(self.bundle/'app',app)
@@ -475,8 +507,8 @@ class Manager:
             return quote_credentials.recover_for_deployment(
                 Path(cfg.get('QB_CONFIG_DIR') or self.prefix/'config/innodealing'),
                 state_directory=Path(cfg.get('XUNJIA_STATE_DIR') or self.prefix/'state'))
-        except Exception:
-            raise DeployError('QUOTE_CREDENTIAL_RECOVERY_REQUIRED') from None
+        except Exception as exc:
+            raise DeployError('QUOTE_CREDENTIAL_RECOVERY_REQUIRED', type(exc).__name__) from exc
     def restoration_receipt(self,txn,release,before,health):
         """Bind completed restoration to this job and this verified process boot."""
         if not txn.get('upgrade_job') or not release:return
@@ -486,24 +518,42 @@ class Manager:
         txn['restoration']={'job_id':txn['upgrade_job'],'transaction':txn['id'],
             'release':str(release),'config_before_start':before,
             'health':{key:health.get(key) for key in ('build_id','release_id','boot_id','pid')}}
-    def install(self):
+    def pristine_without_systemd(self):
+        """Without a service manager, only a prefix holding just this lock is a first, stopped installation.
+
+        Established before creating any release or journal; never inferred from a
+        partially prepared tree or reused for recovery/rollback.
+        """
+        if not isinstance(self.service, SystemService) or shutil.which('systemctl'):
+            return False
+        unit_roots = ('/etc/systemd/system', '/run/systemd/system', '/run/systemd/transient',
+                      '/usr/lib/systemd/system', '/lib/systemd/system')
+        if (not all(path.name == '.xunjia-deploy.lock' for path in self.prefix.iterdir())
+                or any(os.path.lexists(Path(root) / (self.service.name + suffix))
+                       for root in unit_roots for suffix in ('', '.d'))):
+            raise DeployError('SERVICE_STOP_NOT_CONFIRMED')
+        return True
+    def prepare_candidate(self, txn, version, previous):
+        """Stage the release and commit configuration while the old service still runs unchanged."""
+        sources={str(p):config_fingerprint(p) for p in self.config_sources()}
+        envfile,cfg=self.candidate_config()
+        if txn['active_before']: validate_config(cfg,ready=True,config_dir=envfile.parent)
+        release=self.prepare_release(txn,version)
+        if sources!={str(p):config_fingerprint(p) for p in self.config_sources()}:
+            raise DeployError('CONFIG_CHANGED_DURING_PREPARATION')
+        if self.current()!=previous:raise DeployError('CURRENT_CHANGED_DURING_PREPARATION')
+        self.service.validate()
+        if self.service.active()!=txn['active_before']:raise DeployError('SERVICE_STATE_CHANGED_DURING_PREPARATION')
+        self.commit_config(txn)
+        return release
+    def install(self, *, on_stopped=None):
+        """`on_stopped` runs once after the old service is proven stopped and before the switch."""
         with self.lock():
-            # Without a service manager, only a prefix containing this lock and
-            # nothing else can be a first, stopped installation. Establish this
-            # before creating any release or journal; never infer it from a
-            # partially prepared tree or reuse it for recovery/rollback.
-            pristine_without_systemd = False
-            if isinstance(self.service, SystemService) and not shutil.which('systemctl'):
-                pristine_without_systemd = all(path.name == '.xunjia-deploy.lock'
-                                               for path in self.prefix.iterdir())
-                unit_roots = ('/etc/systemd/system', '/run/systemd/system', '/run/systemd/transient',
-                              '/usr/lib/systemd/system', '/lib/systemd/system')
-                if any(os.path.lexists(Path(root) / (self.service.name + suffix))
-                       for root in unit_roots for suffix in ('', '.d')):
-                    pristine_without_systemd = False
-                if not pristine_without_systemd:raise DeployError('SERVICE_STOP_NOT_CONFIRMED')
-            plan=self.preflight()
+            pristine_without_systemd = self.pristine_without_systemd()
+            self.preflight()
             version=load_json(self.bundle/'VERSION.json')
+            from business_access import transition_required
+            transition = isinstance(self.service, SystemService) and transition_required(self,version)
             previous=self.current()
             rid=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:10]
             txn={'id':rid,'operation':'install','previous':str(previous) if previous else None,
@@ -512,23 +562,37 @@ class Manager:
             self.bind_upgrade(txn)
             self.phase(txn,'PREPARING')
             try:
-                sources={str(p):config_fingerprint(p) for p in self.config_sources()}
-                envfile,cfg=self.candidate_config()
-                if txn['active_before']: validate_config(cfg,ready=True,config_dir=envfile.parent)
-                release=self.prepare_release(txn,version)
-                if sources!={str(p):config_fingerprint(p) for p in self.config_sources()}:
-                    raise DeployError('CONFIG_CHANGED_DURING_PREPARATION')
-                if self.current()!=previous:raise DeployError('CURRENT_CHANGED_DURING_PREPARATION')
-                self.service.validate()
-                if self.service.active()!=txn['active_before']:raise DeployError('SERVICE_STATE_CHANGED_DURING_PREPARATION')
-                self.commit_config(txn)
+                release=self.prepare_candidate(txn,version,previous)
+                if not transition and (self.prefix/'.business').is_dir() and isinstance(self.service, SystemService):
+                    self.service.prepare_business_release(release)
                 (self.prefix/'state').mkdir(mode=0o700,exist_ok=True)
                 cfg=effective_env(read_env(self.prefix/'config/xunjia.env'),self.prefix,release/'app')
                 oldboot=self.old_boot(cfg) if txn['active_before'] else None
                 self.stop_for_switch(txn, txn['active_before'], pristine_without_systemd=pristine_without_systemd)
+                if transition:
+                    from fresh_install import install_unit, verify_service
+                    from business_access import verify_launch_access
+                    verify_service(self)
+                    if self.service.active() or not transition_required(self,version):
+                        raise DeployError('BUSINESS_MIGRATION_SOURCE_CHANGED')
+                    txn['business_user_transition']=True
+                    self.phase(txn,'SERVICE_PRIVILEGE_MIGRATING')
+                    # Disable the old root launch path before transferring any state ownership.
+                    install_unit(self)
+                    self.service.prepare_business_release(release,fresh=True)
+                    verify_launch_access(self.prefix,release)
+                if on_stopped is not None:
+                    # A schema change outlives the process. Record rollback authority
+                    # before entering any migration, including a callback interrupted by power loss.
+                    base = load_json(previous/'RELEASE.json')['build_id'] if previous else None
+                    allowed = version.get('rollback_compatible_builds')
+                    txn['schema_migration'] = {'target_build': version['build_id'], 'previous_build': base,
+                                               'rollback_verified': bool(base and isinstance(allowed, list) and base in allowed)}
+                    self.phase(txn, 'DATABASE_MIGRATING')
+                    on_stopped()
                 self.migrate_layout(txn)
                 atomic_json(release/'RELEASE.json',{'legacy':False,'build_id':version['build_id'],
-                    'release_id':rid,'previous':txn['previous'],'payload':snapshot_payload(release/'app')})
+                    'release_id':rid,'previous':txn['previous'],'schema_migration':txn.get('schema_migration'),'business_user_transition':txn.get('business_user_transition',False),'payload':snapshot_payload(release/'app')})
                 # Journal is durable BEFORE the single atomic current-pointer operation.
                 txn['switched']=True; self.phase(txn,'SWITCHING')
                 self.set_current(release)
@@ -560,6 +624,14 @@ class Manager:
             # Inactive MainPID does not prove the unit's descendants stopped.
             # Recovery must pass the same unit/cgroup gate as forward cutover.
             self.service.stop()
+            if txn.get('business_user_transition'):
+                raise DeployError('LEGACY_ROOT_RESTART_FORBIDDEN')
+            proof = txn.get('schema_migration')
+            if proof is not None:
+                previous_version = Path(txn['previous'])/'RELEASE.json' if txn.get('previous') else None
+                if (not proof['rollback_verified'] or previous_version is None
+                        or load_json(previous_version)['build_id'] != proof['previous_build']):
+                    raise DeployError('MIGRATED_DATABASE_ROLLBACK_UNPROVEN')
             self.recover_quote_credentials()
             txn.pop('restoration',None)
             previous=Path(txn['previous']) if txn.get('previous') else None
@@ -599,9 +671,24 @@ class Manager:
                     self.restoration_receipt(txn,previous,before,health)
                 elif not self.service.active(): raise DeployError('OLD_SERVICE_RESTORE_FAILED')
             self.phase(txn,'ABORTED')
-        except BaseException:
+        except BaseException as error:
+            if isinstance(error,DeployError):txn['recovery_code']=error.code
             txn['phase']='RECOVERY_REQUIRED';atomic_json(self.txn_path(txn['id']),txn)
             raise DeployError('RECOVERY_REQUIRED','automatic restoration did not complete; keep the journal') from None
+    def require_rollback_compatible(self, current, previous_meta):
+        """Rollback switches code only; schema and QA data stay at the current release."""
+        released=current/'RELEASE.json'
+        if released.is_file() and load_json(released).get('business_user_transition'):
+            raise DeployError('LEGACY_ROOT_RESTART_FORBIDDEN')
+        version=current/'app/VERSION.json'
+        declared=load_json(version).get('rollback_compatible_builds') if version.is_file() else None
+        if declared is None:
+            metadata=current/'RELEASE.json'
+            if metadata.is_file() and load_json(metadata).get('schema_migration'):
+                raise DeployError('MIGRATED_DATABASE_ROLLBACK_UNPROVEN')
+            return
+        if not isinstance(declared,list) or previous_meta.get('build_id') not in declared:
+            raise DeployError('ROLLBACK_BELOW_MINIMUM_VERSION','previous build is not declared compatible with migrated data')
     def precheck_rollback_runtime(self, previous, active):
         launcher=previous/'app/deploy/runtime.py'
         if not launcher.is_file(): raise DeployError('ROLLBACK_RUNTIME_MISSING')
@@ -619,7 +706,8 @@ class Manager:
             current_meta=self.validate_release(current)
             if not current_meta.get('previous'): raise DeployError('NO_PREVIOUS_RELEASE')
             previous=Path(current_meta['previous'])
-            self.validate_release(previous)  # Must pass BEFORE stopping anything.
+            previous_meta=self.validate_release(previous)  # Must pass BEFORE stopping anything.
+            self.require_rollback_compatible(current, previous_meta)
             cfg=read_env(self.prefix/'config/xunjia.env')
             active=self.service.active()
             if active:
@@ -682,15 +770,18 @@ def main():
     default_prefix=load_json(local_meta).get('prefix','/home/xunjia') if local_meta.is_file() else '/home/xunjia'
     parser.add_argument('--prefix',type=Path,default=Path(os.getenv('XUNJIA_PREFIX',default_prefix)))
     parser.add_argument('--service',default=os.getenv('XUNJIA_SERVICE','xunjia-agent.service'))
+    parser.add_argument('--confirm-drop',help='fresh-install only: xunjia_business@<database host>')
+    parser.add_argument('--backup-proof',type=Path,help='fresh-install only: verified backup file bound by SHA-256')
     args=parser.parse_args()
     manager=Manager(args.bundle,args.prefix,SystemService(args.service,args.prefix))
-    def interrupted(signum, frame): raise DeployError('DEPLOY_INTERRUPTED',str(signum))
+    def interrupted(signum, _frame): raise DeployError('DEPLOY_INTERRUPTED',str(signum))
     signal.signal(signal.SIGTERM,interrupted)
     try:
         if args.operation=='fresh-install':
             if args.apply and (args.check or args.dry_run):raise DeployError('CONFLICTING_FRESH_MODES')
             from fresh_install import run_fresh_install
-            value=run_fresh_install(manager,apply=args.apply)
+            value=run_fresh_install(manager,apply=args.apply,confirm_drop=args.confirm_drop,
+                                    backup_proof=args.backup_proof)
         elif args.operation=='verify':
             value=({'status':'package_integrity_only',**verify_bundle(args.bundle)}
                    if args.package_only else manager.verify_installed(liveness=args.liveness))

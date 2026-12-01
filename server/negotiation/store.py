@@ -14,6 +14,7 @@ import re
 import time
 import uuid
 from datetime import datetime
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 from ..db import Database
 from .facts import Quote, apply_patch, group_summary
@@ -21,8 +22,17 @@ from .prices import InvalidFact, LimitPolicy, Price, StaleDecision, Valuation, i
 from .schema import statements
 from .settings import Aggregation, Settings
 from .text_roles import non_trading_spans
+from .validation import names_bond
+class CorrectionTargetPending(InvalidFact):
+    """An edit/retract arrived before its target; the intake holds it for later."""
+
+
+def _exact_decimal(value):
+    if isinstance(value, Decimal) and value.is_finite():
+        return format(value, "f")  # Exact model/tool numbers persist as decimal text.
+    raise TypeError(type(value).__name__ + " is not JSON serializable")
 def encoded(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False, default=_exact_decimal)
 def json_digest(value):
     """业务事实、命令和回执使用同一份规范 JSON 字节计算摘要。"""
     return hashlib.sha256(encoded(value).encode()).hexdigest()
@@ -38,11 +48,11 @@ def _required_row(tx, sql, params, missing):
     return dict(row)
 
 
-def rotating_page(tx, query, key, cursor):
-    """Read up to 100 eligible rows in key order, wrapping after the latest known key."""
-    rows = list(tx.execute(query + f'AND {key}>? ORDER BY {key} LIMIT 100', (cursor,)).fetchall())
-    if cursor and len(rows) < 100:
-        rows.extend(tx.execute(query + f'AND {key}<=? ORDER BY {key} LIMIT ?', (cursor, 100-len(rows))).fetchall())
+def rotating_page(tx, query, key, cursor, size=100, params=()):
+    """Read up to one page of eligible rows in key order, wrapping after the latest known key."""
+    rows = list(tx.execute(query + f'AND {key}>? ORDER BY {key} LIMIT ?', (*params, cursor, size)).fetchall())
+    if cursor and len(rows) < size:
+        rows.extend(tx.execute(query + f'AND {key}<=? ORDER BY {key} LIMIT ?', (*params, cursor, size-len(rows))).fetchall())
     return rows
 
 
@@ -90,6 +100,22 @@ def native_sent_at(command):
     if decision.get('active') and (decision.get('status') != 'SENT'
             or decision.get('native_id') != command['native_id']):return None
     return stamp
+def verified_native_send(command, message, *, epoch, trade_day=None):
+    """The single rule that a SENT command produced this current, non-historical native message.
+
+    Returns {'sent_at': trusted native time or None} or None. Callers add
+    their own business checks (price, member scope, question kind).
+    """
+    if not command or not message or not native_delivered(command):return None
+    body = json.loads(command['body_json'])
+    if (body.get('kind') == 'MANUAL' or command['account_epoch'] != epoch
+            or message['direction'] != 'out' or message.get('kind', 'message') != 'message'
+            or message['thread_id'] != command['thread_id'] or message['historical']
+            or message['native_id'] != command['native_id'] or message['text'] != body.get('text')
+            or trade_day is not None and message['trade_day'] != trade_day):
+        return None
+    return {'sent_at': native_sent_at(command)}
+RESET_TERMINAL = ("complete", "superseded")
 REPLY_KEYS = ("state", "text", "source_text", "source_direction", "sender_id", "ts", "source_ext_msg_id")
 _REPLY_LIMITS = {"text": 2000, "source_text": 4000, "sender_id": 128, "source_ext_msg_id": 128, "ts": 64}
 _reply_column_warned = False
@@ -116,8 +142,10 @@ def reply_wire(value):
             result["source_direction"] = direction
     return result
 class Store:
-    def __init__(self, url, *, clock=time.time, settings=None, initialize=False):
-        self.db = Database(url)
+    def __init__(self, url, *, clock=time.time, settings=None, initialize=False, allow_unbound_threads=False, pool=None):
+        self.db = Database(url, **(pool or {}))
+        # Only isolated fixtures without any account binding may opt in.
+        self._allow_unbound_threads = allow_unbound_threads
         self.clock = clock
         self.settings = settings or Settings()
         self._reply_column = None
@@ -178,15 +206,21 @@ class Store:
                 if who == owner:tx.execute(query, (who,))
                 if not tx.execute("SELECT owner_id FROM xj2_owner WHERE owner_id=?" + lock, (who,)).fetchone():
                     raise InvalidFact('Related owner changed; retry the operation')
+            before = tx.changed_rows
             yield tx
-            tx.execute("UPDATE xj2_owner SET projection_version=projection_version+1 WHERE owner_id=?", (owner,))
+            # An idle poll that changed no row is not a new projection revision.
+            if tx.changed_rows > before:
+                tx.execute("UPDATE xj2_owner SET projection_version=projection_version+1 WHERE owner_id=?", (owner,))
     def _account_reset(self,tx,owner,account_uid,*,workbench_id=None,applied_only=False):
         if workbench_id is None:
             binding=tx.execute('SELECT account_uid,workbench_id FROM xj2_binding WHERE owner_id=?',(owner,)).fetchone()
             if not binding or binding['account_uid']!=account_uid:return None
             workbench_id=binding['workbench_id']
         if not workbench_id:return None # Unattributed legacy threads never inherit a selected collector.
-        state=" AND r.state IN ('local_applied','complete')" if applied_only else ''
+        # A reset superseded before it applied never fenced anything; one superseded after
+        # local application keeps its message cut but is no longer in progress.
+        state=(" AND (r.state IN ('local_applied','complete') OR (r.state='superseded' AND r.snapshot_hash<>''))" if applied_only
+               else " AND NOT (r.state='superseded' AND r.snapshot_hash='')")
         rows=tx.execute('SELECT r.* FROM xj2_session_reset r WHERE r.owner_id=? AND r.account_uid=? AND r.workbench_id=?'+state+' ORDER BY r.account_epoch DESC',(owner,account_uid,workbench_id)).fetchall()
         binding=tx.execute('SELECT config_json FROM xj2_binding WHERE owner_id=? AND account_uid=? AND workbench_id=?',(owner,account_uid,workbench_id)).fetchone()
         context=json.loads(binding['config_json']).get('context_id') if binding else None
@@ -195,18 +229,29 @@ class Store:
         return None
     def account_epoch(self,tx,owner,account_uid,*,workbench_id=None,require_complete=False):
         reset=self._account_reset(tx,owner,account_uid,workbench_id=workbench_id)
-        if reset and require_complete and reset['state']!='complete':
+        if reset and require_complete and reset['state'] not in RESET_TERMINAL:
             raise InvalidFact('SESSION_RESET_IN_PROGRESS:'+reset['state'])
         if reset:return reset['account_epoch']
         binding=tx.execute('SELECT config_json FROM xj2_binding WHERE owner_id=? AND account_uid=?',(owner,account_uid)).fetchone()
         return int(json.loads(binding['config_json']).get('context_epoch',0)) if binding else 0
-    _allow_unbound_threads = True
+    def thread_epoch(self, tx, thread, *, applied_only=False, require_complete=False):
+        """Epoch of the thread's own collector/account.
 
-    @classmethod
-    def thread_is_current(cls,tx,thread):
+        applied_only ignores a requested but not yet locally applied reset: it
+        decides whether an existing command is retired, not whether a new one may start.
+        """
+        if not applied_only:
+            return self.account_epoch(tx, thread['owner_id'], thread['account_uid'],
+                                      workbench_id=thread.get('workbench_id') or '', require_complete=require_complete)
+        reset = self._account_reset(tx, thread['owner_id'], thread['account_uid'],
+                                    workbench_id=thread.get('workbench_id') or '', applied_only=True)
+        if reset:return reset['account_epoch']
+        binding = tx.execute('SELECT config_json FROM xj2_binding WHERE owner_id=?', (thread['owner_id'],)).fetchone()
+        return int(json.loads(binding['config_json']).get('context_epoch', 0)) if binding else 0
+    def thread_is_current(self,tx,thread):
         binding=tx.execute('SELECT account_uid,workbench_id FROM xj2_binding WHERE owner_id=?',(thread['owner_id'],)).fetchone()
         if binding is None:
-            return cls._allow_unbound_threads and not tx.execute("SELECT 1 FROM xj2_audit WHERE owner_id=? AND kind='workspace_retired' LIMIT 1",(thread['owner_id'],)).fetchone()
+            return self._allow_unbound_threads and not tx.execute("SELECT 1 FROM xj2_audit WHERE owner_id=? AND kind='workspace_retired' LIMIT 1",(thread['owner_id'],)).fetchone()
         return thread.get('workbench_id') is not None and (thread['account_uid'],thread['workbench_id'])==(binding['account_uid'],binding['workbench_id'])
     @staticmethod
     def workspace_cut(tx,owner,thread_id):
@@ -228,24 +273,64 @@ class Store:
             peer=json.loads(binding['config_json']).get('context_peers',{}).get(peer_uid,{})
         tx.execute('UPDATE xj2_thread SET source_watermark=?,dispatch_version=?,receiver_fence_id=?,receiver_fence_version=? WHERE thread_id=?',
             (peer.get('source_watermark',0),max(0,peer.get('min_control_version',1)-1),peer.get('receiver_fence_id',''),peer.get('receiver_fence_version',0),thread_id))
-    def _reset_message_filter(self,tx,thread,alias=''):
+    _UNSET=object()
+    def _reset_message_filter(self,tx,thread,alias='',*,applied=_UNSET):
         prefix=alias+'.' if alias else ''
         workspace_cut=self.workspace_cut(tx,thread['owner_id'],thread['thread_id'])
         clause,args=(' AND '+prefix+'ingest_revision>? AND '+prefix+'historical=0',[workspace_cut]) if workspace_cut>=0 else ('',[])
-        reset=self._account_reset(tx,thread['owner_id'],thread['account_uid'],workbench_id=thread.get('workbench_id') or '',applied_only=True)
+        reset=self._account_reset(tx,thread['owner_id'],thread['account_uid'],workbench_id=thread.get('workbench_id') or '',applied_only=True) if applied is self._UNSET else applied
         if not reset:return clause,args
         cut=json.loads(reset['local_cut_json'])
         return (clause+' AND '+prefix+'ingest_revision>? AND ('+prefix+'source_seq<=0 OR '+prefix+'source_seq>?) AND '+prefix+'historical=0',
             args+[cut.get('local_revisions',{}).get(thread['thread_id'],0),cut['source_highwater']])
-    def _eligible_messages(self,tx,thread,after,limit=100):
-        clause,args=self._reset_message_filter(tx,thread)
+    def _eligible_messages(self,tx,thread,after,limit=100,*,applied=_UNSET):
+        clause,args=self._reset_message_filter(tx,thread,applied=applied)
         return [self.message_row(r) for r in tx.execute('SELECT * FROM xj2_message WHERE thread_id=? AND ingest_revision>?'+clause+' ORDER BY ingest_revision LIMIT ?',
             (thread['thread_id'],after,*args,limit)).fetchall()]
     def _analysis_pending(self,tx,thread):
         if not self.thread_is_current(tx,thread):return False
         reset=self._account_reset(tx,thread['owner_id'],thread['account_uid'],workbench_id=thread.get('workbench_id') or '')
-        if reset and reset['state']!='complete':return False
+        if reset and reset['state'] not in RESET_TERMINAL:return False
         return bool(self._eligible_messages(tx,thread,thread['analyzed_revision'],1))
+    @staticmethod
+    def _workspace_cuts(tx,owner):
+        cuts={}
+        for row in tx.execute("SELECT entity_id,data_json FROM xj2_audit WHERE owner_id=? AND kind='workspace_thread_retired'",(owner,)).fetchall():
+            tid=row['entity_id']
+            cuts[tid]=max(cuts.get(tid,-1),json.loads(row['data_json'])['through_revision'])
+        return cuts
+
+    def _threads_pending(self,tx,threads,*,current=False,cuts=None):
+        """Probe indexed messages in bounded batches using each thread's exact reset/retirement fence."""
+        unique={t['thread_id']:t for t in threads}
+        pending=dict.fromkeys(unique,False)
+        account_cache={}
+        cut_cache={}
+        ready=[]
+        for tid,t in unique.items():
+            if t['analyzed_revision']>=t['ingest_revision']:continue
+            owner,uid,wb=t['owner_id'],t['account_uid'],t.get('workbench_id') or ''
+            key=(owner,uid,wb)
+            if key not in account_cache:
+                active=current or self.thread_is_current(tx,t)
+                reset=self._account_reset(tx,owner,uid,workbench_id=wb) if active else None
+                active=active and (not reset or reset['state'] in RESET_TERMINAL)
+                applied=self._account_reset(tx,owner,uid,workbench_id=wb,applied_only=True) if active else None
+                account_cache[key]=(active,json.loads(applied['local_cut_json']) if applied else {})
+            active,local=account_cache[key]
+            if not active:continue
+            if owner not in cut_cache:cut_cache[owner]=cuts if cuts is not None else self._workspace_cuts(tx,owner)
+            retired=cut_cache[owner].get(tid,-1)
+            through=max(t['analyzed_revision'],retired,local.get('local_revisions',{}).get(tid,0))
+            ready.append((tid,through,int(bool(local) or retired>=0),local.get('source_highwater',-1)))
+        for part,_ in self._chunks(ready,100):
+            criteria=' UNION ALL '.join('SELECT ? AS tid,? AS rev,? AS fresh,? AS cut' for row in part)
+            rows=tx.execute('SELECT q.tid FROM ('+criteria+') q WHERE EXISTS (SELECT 1 FROM xj2_message m '
+                            'WHERE m.thread_id=q.tid AND m.ingest_revision>q.rev AND (q.fresh=0 OR m.historical=0) '
+                            'AND (m.source_seq<=0 OR m.source_seq>q.cut))',tuple(value for row in part for value in row)).fetchall()
+            pending.update((r['tid'],True) for r in rows)
+        return pending
+
     def source_before_reset(self,tx,thread,source_seq):
         reset=self._account_reset(tx,thread['owner_id'],thread['account_uid'],workbench_id=thread.get('workbench_id') or '',applied_only=True)
         return bool(reset and type(source_seq) is int and source_seq>0 and source_seq<=json.loads(reset['local_cut_json'])['source_highwater'])
@@ -258,21 +343,66 @@ class Store:
     def _member(self, tx, owner, member_id):
         sql = "SELECT p.* FROM xj2_peer p JOIN xj2_group g ON g.group_id=p.group_id WHERE p.member_id=? AND g.owner_id=?"
         return _required_row(tx, sql, (member_id, owner), "Unknown bond/counterparty member")
-    def _quote(self, tx, member_id, side):
+    @staticmethod
+    def _raw_quote(tx, member_id, side):
         if side not in ("bid", "ofr"):
             raise InvalidFact("Quote side must be bid or ofr")
         row = tx.execute("SELECT state_json FROM xj2_quote WHERE member_id=? AND side=? ORDER BY revision DESC LIMIT 1", (member_id, side)).fetchone()
         return Quote.load(json.loads(row["state_json"])) if row else Quote(side)
+    def _quote(self, tx, member_id, side):
+        key=(member_id,side)
+        quotes={key:self._raw_quote(tx,member_id,side)}
+        self._restore_cash_yields(tx,quotes)
+        return quotes[key]
+
+    def _restore_cash_yields(self,tx,quotes):
+        """Older stored prices may contain a rounded yield. Only their original calculation proves the comparison."""
+        wanted={(mid,q.price.calculation_ref) for (mid,_),q in quotes.items() if q.price and q.price.calculation_ref and q.price.exact_yield is None}
+        exact={}
+        for part,marks in self._chunks(sorted({mid for mid,_ in wanted})):
+            rows=tx.execute(f"""SELECT DISTINCT a.audit_id,a.data_json FROM xj2_quote q
+                JOIN xj2_peer p ON p.member_id=q.member_id JOIN xj2_group g ON p.group_id=g.group_id
+                JOIN xj2_audit a ON a.owner_id=g.owner_id AND a.kind='cash_conversion_evidence' AND a.entity_id=q.analysis_id
+                WHERE q.member_id IN ({marks})""",tuple(part)).fetchall()
+            for row in rows:
+                for item in json.loads(row['data_json']).get('calculations',[]):
+                    key=(item.get('member_id'),item.get('calculation_ref'))
+                    if key not in wanted or item.get('status')!='VERIFIED':continue
+                    result=((item.get('response') or {}).get('data') or {}).get('result') or {}
+                    if result.get('solver_status')=='converged' and result.get('yield_pct') is not None:
+                        exact[key]=result['yield_pct']
+        for key,quote in quotes.items():
+            price=quote.price
+            if price and price.calculation_ref and price.exact_yield is None:
+                value=exact.get((key[0],price.calculation_ref))
+                quotes[key]=replace(quote,price=replace(price,computed_yield=value,exact_yield=value,calculation_ref=price.calculation_ref if value is not None else None))
+
+    @staticmethod
+    def _chunks(values, size=500):
+        values = list(values)
+        for start in range(0, len(values), size):
+            part = values[start:start + size]
+            yield part, ','.join('?' for _ in part)
+    def _latest_quotes(self, tx, member_ids):
+        """Latest bid/ofr per member in bounded batches instead of two queries per member."""
+        latest = {}
+        for part, marks in self._chunks(sorted(set(member_ids))):
+            for row in tx.execute(f"""SELECT q.member_id,q.side,q.state_json FROM xj2_quote q
+                    WHERE q.member_id IN ({marks}) AND q.revision=(SELECT MAX(r.revision) FROM xj2_quote r
+                    WHERE r.member_id=q.member_id AND r.side=q.side)""", tuple(part)).fetchall():
+                latest[row['member_id'], row['side']] = Quote.load(json.loads(row['state_json']))
+        self._restore_cash_yields(tx,latest)
+        return {mid: {side: latest.get((mid, side)) or Quote(side) for side in ('bid', 'ofr')} for mid in member_ids}
     def cash_evidence_missing(self, tx, owner, member_id, side, quote=None):
-        quote = quote or self._quote(tx, member_id, side)
+        quote = quote or self._raw_quote(tx, member_id, side)
         price = quote.price
         if price is None or not price.calculation_ref:
             return False
         # 后续只更新数量/有效期的修订仍会引用最初的换算，按该券侧反查原分析凭据。
-        rows = tx.execute("""SELECT a.data_json FROM xj2_quote q
-            JOIN xj2_audit a ON a.entity_id=q.analysis_id AND a.owner_id=? AND a.kind='cash_conversion_evidence'
-            WHERE q.member_id=? AND q.side=? AND a.data_json LIKE ?""",
-            (owner, member_id, side, '%' + price.calculation_ref + '%')).fetchall()
+        # Exact (owner_id,kind,entity_id) index lookups per quote revision; no LONGTEXT scan.
+        rows = tx.execute("""SELECT a.data_json FROM (SELECT DISTINCT analysis_id FROM xj2_quote
+            WHERE member_id=? AND side=?) q JOIN xj2_audit a ON a.owner_id=? AND a.kind='cash_conversion_evidence'
+            AND a.entity_id=q.analysis_id""", (member_id, side, owner)).fetchall()
         return not any(item.get('calculation_ref') == price.calculation_ref and item.get('member_id') == member_id
                        for row in rows for item in json.loads(row['data_json']).get('calculations',[]))
 
@@ -389,7 +519,7 @@ class Store:
         target = number(target_volume, "target volume")
         if target <= 0 or not isinstance(policy, LimitPolicy):
             raise InvalidFact("Positive target quantity and explicit limit policy required")
-        boundary = policy.resolve(bond_code=bond_code, expected_valuation_date=expected_valuation_date, valuation=valuation)
+        boundary = policy.resolve(bond_code=bond_code, expected_valuation_date=expected_valuation_date, valuation=valuation, our_side=our_side)
         with self.write(owner) as tx:
             return self._create_group(tx, owner, bond_code=bond_code, our_side=our_side,
                 target_volume=format(target, "f"), trade_day=trade_day, policy=policy,
@@ -407,7 +537,6 @@ class Store:
         identity(peer_uid, "counterparty")
         with self.write(owner) as tx:
             return self._add_member(tx,owner,group_id,account_uid=account_uid,peer_uid=peer_uid,workbench_id=workbench_id)
-    MAX_ACTIVE_COUNTERPARTIES = 50
     def _active_peers(self, tx, owner, account_uid):
         # A pause keeps analysis alive and therefore keeps the slot. Only a
         # closed/handoff/archived final group releases that peer's last slot.
@@ -420,18 +549,19 @@ class Store:
         existing = self._active_peers(tx, owner, account_uid)
         requested = set(incoming)
         total = len(existing | requested)
-        if total > self.MAX_ACTIVE_COUNTERPARTIES:
-            raise InvalidFact('ACTIVE_COUNTERPARTY_LIMIT: 同一企点账号最多维持50个活跃对手；'
+        limit = self.settings.max_active_counterparties
+        if total > limit:
+            raise InvalidFact(f'ACTIVE_COUNTERPARTY_LIMIT: 同一企点账号最多维持{limit}个活跃对手；'
                               f'当前{len(existing)}人，本次新增{len(requested-existing)}人。'
                               '同一对手多券只计一人；暂停仍占名额，请先完成人工交付或归档。')
-        return {'active':len(existing),'requested_total':total,'limit':self.MAX_ACTIVE_COUNTERPARTIES}
+        return {'active':len(existing),'requested_total':total,'limit':limit}
     def counterparty_capacity(self, owner, account_uid):
         with self.db.transaction(write=False) as tx:
             active = len(self._active_peers(tx,owner,account_uid))
-        return {'active':active,'limit':self.MAX_ACTIVE_COUNTERPARTIES,
-                'available':max(0,self.MAX_ACTIVE_COUNTERPARTIES-active),
+        limit = self.settings.max_active_counterparties
+        return {'active':active,'limit':limit,'available':max(0,limit-active),
                 'unit':'distinct_counterparties','paused_counts':True}
-    def _add_member(self,tx,owner,group_id,*,account_uid,peer_uid,workbench_id=None):
+    def _add_member(self,tx,owner,group_id,*,account_uid,peer_uid,workbench_id=None,capacity_checked=False):
         binding=tx.execute('SELECT account_uid,workbench_id FROM xj2_binding WHERE owner_id=?',(owner,)).fetchone()
         if binding:
             if account_uid!=binding['account_uid'] or workbench_id is not None and workbench_id!=binding['workbench_id']:
@@ -443,7 +573,7 @@ class Store:
         existing_pairs=tx.execute('SELECT t.account_uid,t.workbench_id FROM xj2_peer p JOIN xj2_thread t ON t.thread_id=p.thread_id WHERE p.group_id=?',(group_id,)).fetchall()
         if any((p['account_uid'],p['workbench_id'])!=(account_uid,workbench_id) for p in existing_pairs):
             raise InvalidFact('A bond group cannot mix collector/account identities')
-        if group["state"] == "OPEN" and not group["archived"]:
+        if group["state"] == "OPEN" and not group["archived"] and not capacity_checked:
             self._ensure_peer_capacity(tx,owner,account_uid,[peer_uid])
         thread = tx.execute("SELECT thread_id FROM xj2_thread WHERE owner_id=? AND account_uid=? AND peer_uid=? AND (workbench_id=? OR (workbench_id IS NULL AND ? IS NULL))", (owner, account_uid, peer_uid,workbench_id,workbench_id)).fetchone()
         if thread:
@@ -534,7 +664,7 @@ class Store:
             target_id=None
             if target_event_id:
                 target=tx.execute("SELECT message_id FROM xj2_message WHERE thread_id=? AND event_id=?",(thread_id,target_event_id)).fetchone()
-                if not target:raise InvalidFact("Correction target is not in this counterparty thread")
+                if not target:raise CorrectionTargetPending("Correction target is not in this counterparty thread")
                 target_id=target['message_id']
             old_source = self.source_before_reset(tx, thread, source_seq)
             if control_only:
@@ -600,10 +730,89 @@ class Store:
                 return previous_message
         # A trusted new manual event has already committed its idempotent pause.
         # Reject oversized storage without undoing that control or relaxing the cap.
-        if len(text) > 20000:
-            raise InvalidFact("Invalid raw message")
-        with (self.write(owner) if _tx is None else nullcontext(_tx)) as tx:
-            return ingest_tx(tx)
+        try:
+            if len(text) > 20000:
+                raise InvalidFact("Invalid raw message")
+            with (self.write(owner) if _tx is None else nullcontext(_tx)) as tx:
+                return ingest_tx(tx)
+        except Exception as exc:
+            if separate_control:exc.native_fence_committed=True
+            raise
+    def quarantine_inbound(self, owner, binding, envelope, source_token, *, reason, state='QUARANTINED', target_event_id=None):
+        """Keep the complete rejected/held envelope and its source token for replay."""
+        try:
+            stored = encoded({'envelope': envelope, 'source_token': source_token})
+        except (TypeError, ValueError):
+            stored = encoded({'unserializable_envelope': ascii(envelope), 'source_token': ascii(source_token)})
+        digest = hashlib.sha256(stored.encode()).hexdigest()
+        payload = envelope.get('payload') if isinstance(envelope, dict) else None
+        peer = payload.get('peer_id') if isinstance(payload, dict) and isinstance(payload.get('peer_id'), str) else None
+        now = self.clock()
+        with self.write(owner) as tx:
+            old = tx.execute('SELECT quarantine_id FROM xj2_inbound_quarantine WHERE owner_id=? AND envelope_hash=?', (owner, digest)).fetchone()
+            if old:
+                tx.execute('UPDATE xj2_inbound_quarantine SET attempts=attempts+1,reason=?,updated_at=? WHERE quarantine_id=?',
+                           (reason[:160], now, old['quarantine_id']))
+                return old['quarantine_id']
+            qid = new_id()
+            tx.execute('INSERT INTO xj2_inbound_quarantine(quarantine_id,owner_id,workbench_id,account_uid,peer_uid,target_event_id,state,reason,envelope_hash,envelope_json,attempts,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?)',
+                       (qid, owner, getattr(binding, 'workbench_id', None), getattr(binding, 'account_uid', None), peer and peer[:160],
+                        target_event_id if isinstance(target_event_id, str) else None, state, reason[:160], digest, stored, now, now))
+            self.audit(tx, owner, 'inbound_quarantine', qid, {'reason': reason[:160], 'state': state, 'envelope_hash': digest})
+        return qid
+    @staticmethod
+    def _held_row(row):
+        item=dict(row)
+        saved=json.loads(item.pop('envelope_json'))
+        item.update(envelope=saved.get('envelope',saved),source_token=saved.get('source_token'))
+        return item
+
+    @staticmethod
+    def public_quarantine(owner,binding,item):
+        public={k:v for k,v in item.items() if k not in ('envelope','source_token')}
+        envelope=item.get('envelope')
+        if not binding or not isinstance(envelope,dict) or envelope.get('kind')!='event':
+            return public
+        payload=envelope.get('payload')
+        if (envelope.get('owner_user_id')!=owner or envelope.get('channel','qidian')!='qidian'
+                or any(envelope.get(k)!=binding.get(k) or item.get(k)!=binding.get(k) for k in ('account_uid','workbench_id'))
+                or not isinstance(payload,dict) or not item.get('peer_uid') or item['peer_uid']!=envelope.get('peer_id')):
+            return public
+        session=payload.get('session')
+        if session is not None and (not isinstance(session,dict) or session.get('kind')!='private'):return public
+        if item['peer_uid'].startswith('g_') or item['peer_uid'].endswith('@chatroom'):return public
+        if envelope.get('context_id') and envelope['context_id']!=binding.get('context_id'):
+            return public
+        text=payload.get('text')
+        if isinstance(text,str):
+            public['text_preview']=text[:500]
+            public['preview_truncated']=len(text)>500
+        return public
+
+    def quarantine_item(self, tx, owner, qid):
+        row=tx.execute('SELECT * FROM xj2_inbound_quarantine WHERE owner_id=? AND quarantine_id=?',(owner,qid)).fetchone()
+        return self._held_row(row) if row else None
+
+    def quarantined(self, owner, *, state=None, peer_uid=None, target_event_id=None, limit=100, after=None):
+        query, args = 'SELECT * FROM xj2_inbound_quarantine WHERE owner_id=?', [owner]
+        for column, value in (('state', state), ('peer_uid', peer_uid), ('target_event_id', target_event_id)):
+            if value is not None:
+                query += ' AND ' + column + '=?'; args.append(value)
+        with self.db.transaction(write=False) as tx:
+            if after:
+                cursor=tx.execute('SELECT created_at FROM xj2_inbound_quarantine WHERE owner_id=? AND quarantine_id=?',(owner,after)).fetchone()
+                if not cursor:raise InvalidFact('QUARANTINE_CURSOR_INVALID')
+                query+=' AND (created_at>? OR (created_at=? AND quarantine_id>?))'
+                args.extend((cursor['created_at'],cursor['created_at'],after))
+            rows=tx.execute(query+' ORDER BY created_at,quarantine_id LIMIT ?',(*args,limit)).fetchall()
+        return [self._held_row(row) for row in rows]
+    def resolve_quarantine(self, owner, quarantine_id, state):
+        if state not in ('REPLAYED', 'DISCARDED'):raise InvalidFact('Unknown quarantine resolution')
+        with self.write(owner) as tx:
+            changed = tx.execute("UPDATE xj2_inbound_quarantine SET state=?,updated_at=? WHERE quarantine_id=? AND owner_id=? AND state IN ('QUARANTINED','WAITING_TARGET')",
+                                 (state, self.clock(), quarantine_id, owner)).rowcount
+            if changed:self.audit(tx, owner, 'inbound_quarantine_' + state.lower(), quarantine_id, {'state': state})
+        return bool(changed)
     def messages(self, owner, thread_id, *, after_revision=0, limit=200):
         if type(limit) is not int or not 1 <= limit <= 500:
             raise InvalidFact("Raw message page size must be 1..500")
@@ -614,22 +823,24 @@ class Store:
         with self.db.transaction(write=False) as tx:
             self._member(tx, owner, member_id)
             return self._quote(tx, member_id, side)
-    def _summary(self, tx, group):
-        members = tx.execute("SELECT member_id FROM xj2_peer WHERE group_id=? ORDER BY member_id", (group["group_id"],)).fetchall()
+    def _unresolved_members(self,tx,members):
+        result = set()
+        for part, marks in self._chunks(members):
+            result.update(row['member_id'] for row in tx.execute(f"SELECT DISTINCT member_id FROM xj2_scope WHERE member_id IN ({marks}) AND relation IN ('INVALID','UNRESOLVED')", tuple(part)).fetchall())
+        return result
+
+    def _summary(self, tx, group, latest=None, members=None, blocked=None):
+        if members is None:members = [row['member_id'] for row in tx.execute("SELECT member_id FROM xj2_peer WHERE group_id=? ORDER BY member_id", (group["group_id"],)).fetchall()]
+        latest = self._latest_quotes(tx, members) if latest is None else latest
+        if blocked is None:blocked=self._unresolved_members(tx,members)
         quotes=[]
-        for member in members:
-            mid=member['member_id']
-            blocked=tx.execute("SELECT 1 FROM xj2_scope WHERE member_id=? AND relation IN ('INVALID','UNRESOLVED') LIMIT 1",(mid,)).fetchone()
+        for mid in members:
             for side in ('bid','ofr'):
-                quote=self._quote(tx,mid,side)
-                if blocked:quote=replace(quote,validity='UNCONFIRMED')
+                quote=latest[mid][side]
+                if mid in blocked:quote=replace(quote,validity='UNCONFIRMED')
                 quotes.append((mid,quote))
         return group_summary(our_side=group["our_side"], target_volume=group["target_volume"],
                              trade_day=group["trade_day"], boundary=json.loads(group["boundary_json"]), quotes=quotes)
-    def group(self, owner, group_id):
-        with self.db.transaction(write=False) as tx:
-            group = self._group(tx, owner, group_id)
-            return {**group, "summary": self._summary(tx, group)}
     def _cancel_commands(self, tx, *, group_id=None, member_id=None, owner=None, reason):
         if group_id:
             condition, values = '(c.group_id=? OR participant.group_id=?)', (group_id,group_id)
@@ -800,8 +1011,7 @@ class Store:
                     or message['occurred_at']<question['sent_at'] or message['received_at']<message['occurred_at']):
                 raise InvalidFact('Settlement reply must occur after the actual question on the same trading day')
             def named_in(text):
-                return {member['member_id'] for member in snapshot['members'] if member.get('bond_code')
-                        and re.search(r'(?<![a-zA-Z0-9_.-])'+re.escape(member['bond_code'])+r'(?![a-zA-Z0-9_.-])',text,re.I)}
+                return {member['member_id'] for member in snapshot['members'] if names_bond(text,member.get('bond_code'))}
             named=named_in(message['text'])
             if named and observation['member_id'] not in named or not named and question['ambiguous']:
                 raise InvalidFact('Settlement reply does not uniquely identify its question')
@@ -814,18 +1024,18 @@ class Store:
         """Snapshot native-send associations, not current permission to send or confirm."""
         current={member['member_id'] for member in members}
         known={}
-        thread=tx.execute('SELECT owner_id,account_uid,workbench_id FROM xj2_thread WHERE thread_id=?',(thread_id,)).fetchone()
+        thread=tx.execute('SELECT thread_id,owner_id,account_uid,workbench_id FROM xj2_thread WHERE thread_id=?',(thread_id,)).fetchone()
         if not thread:return known
-        epoch=self.account_epoch(tx,thread['owner_id'],thread['account_uid'],workbench_id=thread['workbench_id'] or '')
+        epoch=self.thread_epoch(tx,dict(thread))
         for message in messages:
             if message['kind']!='message' or message['direction']!='out' or message['historical'] or not message['native_id']:
                 continue
             commands=tx.execute("SELECT * FROM xj2_command WHERE thread_id=? AND native_id=? AND state='SENT' AND account_epoch=?",
                                 (thread_id,message['native_id'],epoch)).fetchall()
             if len(commands)!=1:continue
-            command=commands[0];body=json.loads(command['body_json'])
-            if (native_sent_at(command) is None or body['kind']=='MANUAL' or body['text']!=message['text'] or command['native_id']!=message['native_id']
-                    or json_digest(body)!=command['content_hash']):continue
+            command=commands[0]
+            verified=verified_native_send(command,message,epoch=epoch)
+            if verified is None or verified['sent_at'] is None:continue
             # Captured native events and command bodies hash different objects.
             # A receipt may reuse an earlier raw row; that raw hash stays intact.
             scoped=[row['member_id'] for row in tx.execute("""SELECT cm.member_id FROM xj2_command_member cm
@@ -856,6 +1066,10 @@ class Store:
             if old:
                 if old["lease_until"] > now:
                     return None
+                if old["attempts"] >= self.settings.analysis_max_attempts:
+                    # A lease that keeps expiring (crashing worker) is dead-lettered too.
+                    self._dead_letter_analysis(tx, owner, dict(old), 'LEASE_EXPIRED')
+                    return None
                 token = new_id()
                 tx.execute("UPDATE xj2_analysis SET state='RUNNING',lease_token=?,lease_until=?,attempts=attempts+1 WHERE analysis_id=?", (token, now + lease_seconds, old["analysis_id"]))
                 return {"analysis_id": old["analysis_id"], "lease_token": token,
@@ -865,6 +1079,9 @@ class Store:
             raw = self._eligible_messages(tx,thread,thread['analyzed_revision'])
             if not raw:return None
             through = raw[-1]["ingest_revision"]
+            dead = self.dead_letter(tx, thread)
+            # Only newly arrived input may rebuild a snapshot over a dead-lettered range.
+            if dead and through <= dead['through_revision']:return None
             peers = [dict(r) for r in tx.execute("""SELECT p.*,g.bond_code,g.trade_day,g.plan_json,g.our_side
                 FROM xj2_peer p JOIN xj2_group g ON g.group_id=p.group_id
                 WHERE p.thread_id=? AND g.archived=0 AND NOT EXISTS (
@@ -886,7 +1103,7 @@ class Store:
             snapshot = {"thread_id": thread_id, "from_revision": thread["analyzed_revision"],
                         "through_revision": through, "messages": raw, "members": peers,
                         "context_messages": self.settings.context_messages,
-                        "account_epoch": self.account_epoch(tx,owner,thread['account_uid'],workbench_id=thread.get('workbench_id') or '',require_complete=True)}
+                        "account_epoch": self.thread_epoch(tx,thread,require_complete=True)}
             known=self._known_outbound_scopes(tx,thread_id,raw,peers) if include_known_outbound_scopes else {}
             if known:snapshot['known_outbound_scopes']=known
             analysis_id, token = new_id(), new_id()
@@ -901,6 +1118,7 @@ class Store:
             raise StaleDecision("Analysis lease is not active")
         return dict(row)
     def fail_analysis(self, owner, analysis_id, token, *, reason, retry_after_seconds=1):
+        """Back off a failed attempt; at analysis_max_attempts the snapshot becomes FAILED_REVIEW."""
         if not isinstance(reason, str) or not 1 <= len(reason) <= 1000:
             raise InvalidFact("A bounded failure reason is required")
         if type(retry_after_seconds) is not int or not 0 <= retry_after_seconds <= 600:
@@ -909,8 +1127,77 @@ class Store:
             row = self._analysis(tx, owner, analysis_id, token)
             if row["state"] == "COMMITTED":
                 raise StaleDecision("Cannot fail an already committed analysis")
+            if row["attempts"] >= self.settings.analysis_max_attempts:
+                self._dead_letter_analysis(tx, owner, row, reason)
+                return 'FAILED_REVIEW'
             tx.execute("UPDATE xj2_analysis SET state='RETRY',lease_until=?,result_json=? WHERE analysis_id=?",
                        (self.clock() + retry_after_seconds, encoded({"failure": reason}), analysis_id))
+            return 'RETRY'
+    def _dead_letter_analysis(self, tx, owner, row, reason):
+        result = {"failure": reason, "attempts": row["attempts"], "dead_letter": True}
+        tx.execute("UPDATE xj2_analysis SET state='FAILED_REVIEW',lease_until=?,result_json=? WHERE analysis_id=?",
+                   (self.clock(), encoded(result), row["analysis_id"]))
+        self.audit(tx, owner, 'analysis_failed_review', row["analysis_id"],
+                   {"thread_id": row["thread_id"], "through_revision": row["through_revision"], **result})
+    @staticmethod
+    def dead_letter(tx, thread):
+        """The dead-lettered analysis blocking this thread's current watermark, if any."""
+        row = tx.execute("SELECT analysis_id,from_revision,through_revision,attempts,result_json FROM xj2_analysis "
+                         "WHERE thread_id=? AND from_revision=? AND state='FAILED_REVIEW' ORDER BY through_revision DESC LIMIT 1",
+                         (thread['thread_id'], thread['analyzed_revision'])).fetchone()
+        return Store._dead_details(row)
+    @staticmethod
+    def _dead_details(row):
+        if not row:return None
+        return {'analysis_id': row['analysis_id'], 'from_revision': row['from_revision'], 'through_revision': row['through_revision'],
+                'attempts': row['attempts'], 'failure': json.loads(row['result_json']).get('failure')}
+    def skip_failed_analysis(self, owner, thread_id, *, analysis_id, through_revision, reason):
+        """Human acknowledgement: mark a dead-lettered range as read without inventing facts."""
+        identity(reason, 'skip reason', 1000)
+        with self.write(owner) as tx:
+            thread = self.require_current_thread(tx, owner, thread_id)
+            dead = self.dead_letter(tx, thread)
+            if not dead or dead['analysis_id'] != analysis_id or through_revision != dead['through_revision']:
+                raise InvalidFact('ANALYSIS_NOT_FAILED_REVIEW: refresh the thread before skipping')
+            following = tx.execute("SELECT MIN(received_at) AS t FROM xj2_message WHERE thread_id=? AND ingest_revision>?",
+                                   (thread_id, through_revision)).fetchone()["t"]
+            tx.execute("UPDATE xj2_thread SET analyzed_revision=?,pending_since=? WHERE thread_id=? AND analyzed_revision=?",
+                       (through_revision, following, thread_id, dead['from_revision']))
+            skipped = {**dead, 'skipped_by': owner, 'reason': reason, 'facts_committed': False}
+            tx.execute("UPDATE xj2_analysis SET state='SKIPPED',result_json=?,committed_at=? WHERE analysis_id=?",
+                       (encoded(skipped), self.clock(), analysis_id))
+            self.audit(tx, owner, 'analysis_skipped', analysis_id, skipped)
+        return {'thread_id': thread_id, 'analysis_id': analysis_id, 'analyzed_revision': through_revision, 'state': 'SKIPPED'}
+    PRUNABLE_AUDITS = ('analysis_duration', 'reply_text_repair', 'reply_stage_result', 'analysis_evidence_repair')
+    def prune_retention(self, *, batch=500):
+        """Retention for diagnostics only.
+
+        Deletes only PRUNABLE_AUDITS rows older than audit_retention_days; gate,
+        reset, workspace-cut, receipt and control audits are never selected.
+        Terminal analyses older than snapshot_retention_days keep their hash,
+        message/member IDs and result; the latest committed watermark is kept whole.
+        """
+        now = self.clock()
+        audit_cut = now - self.settings.audit_retention_days * 86400
+        snapshot_cut = now - self.settings.snapshot_retention_days * 86400
+        marks = ','.join('?' for _ in self.PRUNABLE_AUDITS)
+        with self.db.transaction() as tx:
+            ids = [row['audit_id'] for row in tx.execute(f'SELECT audit_id FROM xj2_audit WHERE kind IN ({marks}) AND created_at<? LIMIT ?',
+                                                        (*self.PRUNABLE_AUDITS, audit_cut, batch)).fetchall()]
+            for part, id_marks in self._chunks(ids):
+                tx.execute(f'DELETE FROM xj2_audit WHERE audit_id IN ({id_marks})', tuple(part))
+            rows = tx.execute("""SELECT a.analysis_id,a.thread_id,a.from_revision,a.through_revision,a.snapshot_json FROM xj2_analysis a
+                JOIN xj2_thread t ON t.thread_id=a.thread_id WHERE a.state IN ('COMMITTED','SKIPPED') AND a.committed_at<?
+                AND a.through_revision<t.analyzed_revision AND a.snapshot_json NOT LIKE ? LIMIT ?""",
+                (snapshot_cut, '{"_pruned"%', batch)).fetchall()
+            for row in rows:
+                snapshot = json.loads(row['snapshot_json'])
+                pruned = {'_pruned': True, 'snapshot_hash': json_digest(snapshot), 'thread_id': row['thread_id'],
+                          'from_revision': row['from_revision'], 'through_revision': row['through_revision'],
+                          'messages': [{'message_id': m['message_id']} for m in snapshot.get('messages', [])],
+                          'members': [{'member_id': m['member_id']} for m in snapshot.get('members', [])]}
+                tx.execute('UPDATE xj2_analysis SET snapshot_json=? WHERE analysis_id=?', (encoded(pruned), row['analysis_id']))
+        return {'audits': len(ids), 'snapshots': len(rows)}
     @staticmethod
     def _reconfirm_sent_at(tx, member):
         row = tx.execute("SELECT * FROM xj2_command WHERE command_id=? AND member_id=? AND state='SENT'",
@@ -992,6 +1279,44 @@ class Store:
         for other bonds/sides. The Chatflow's semantic interpretation is NOT
         proven merely by accepting this structural/evidence contract.
         """
+        unresolved, corrections, public_tool_results = self._analysis_envelope(
+            scopes, observations, unresolved, corrections, public_tool_results, reconfirm_current_quotes)
+        digest = self.analysis_digest(scopes,observations,unresolved,corrections,public_tool_results,reconfirm_current_quotes)
+        calculation_hash = json_digest(calculations) if calculations else None
+        with self.write(owner) as tx:
+            analysis = self._analysis(tx, owner, analysis_id, token)
+            if analysis["state"] == "COMMITTED":
+                saved = json.loads(analysis["result_json"])
+                if saved["input_hash"] != digest or ('calculation_hash' in saved and saved['calculation_hash'] != calculation_hash):
+                    raise InvalidFact("Analysis replay differs from committed facts")
+                return saved
+            snapshot = json.loads(analysis["snapshot_json"])
+            self._check_analysis_round(tx, owner, analysis, snapshot, scopes, unresolved)
+            touched = self._commit_scopes(tx, owner, analysis, snapshot, scopes, unresolved)
+            self._commit_corrections(tx, owner, analysis, snapshot, corrections)
+            if calculations:
+                self.audit(tx, owner, 'cash_conversion_evidence', analysis_id, {'calculations': calculations})
+            accepted, rejected, invalid_members, reconfirmed_members = self._commit_observations(
+                tx, owner, analysis, snapshot, observations, touched, reconfirm_current_quotes)
+            self._close_analysis_round(tx, owner, analysis, snapshot, touched, invalid_members, reconfirmed_members)
+            result = {"input_hash": digest, "accepted": accepted, "rejected": rejected, "unresolved": unresolved,
+                      "through_revision": analysis["through_revision"], "facts_committed": True}
+            if public_tool_results:
+                result['public_tool_results']=public_tool_results
+            # 报价、审计凭据与水位在同一事务提交；重放直接返回已保存的完整结果。
+            if repair is not None:
+                repair = dict(repair)
+                if repair['succeeded'] and ({entry['index'] for entry in rejected}
+                        & {target['index'] for target in repair['targets']}):
+                    repair.update(succeeded=False, repair_error='Repaired evidence was rejected by the final Store contract')
+                result['repair'] = repair
+                self.audit(tx, owner, 'analysis_evidence_repair', analysis_id, repair)
+            if calculations:result['calculation_hash'] = calculation_hash
+            tx.execute("UPDATE xj2_analysis SET state='COMMITTED',result_json=?,committed_at=? WHERE analysis_id=?", (encoded(result), self.clock(), analysis_id))
+            return result
+    @staticmethod
+    def _analysis_envelope(scopes, observations, unresolved, corrections, public_tool_results, reconfirm_current_quotes):
+        """Shape checks before any lock; returns normalized unresolved/corrections/public results."""
         unresolved = {} if unresolved is None else unresolved
         if type(reconfirm_current_quotes) is not bool:
             raise InvalidFact('Invalid automatic reconfirmation policy')
@@ -1006,150 +1331,139 @@ class Store:
                     or not isinstance(entry['request'],dict) or not isinstance(entry['result'],dict)
                     for entry in public_tool_results)):
             raise InvalidFact('Invalid captured public tool results')
-        public_tool_results=json.loads(encoded(public_tool_results))
-        digest = self.analysis_digest(scopes,observations,unresolved,corrections,public_tool_results,reconfirm_current_quotes)
-        calculation_hash = json_digest(calculations) if calculations else None
-        with self.write(owner) as tx:
-            analysis = self._analysis(tx, owner, analysis_id, token)
-            if analysis["state"] == "COMMITTED":
-                saved = json.loads(analysis["result_json"])
-                if saved["input_hash"] != digest or ('calculation_hash' in saved and saved['calculation_hash'] != calculation_hash):
-                    raise InvalidFact("Analysis replay differs from committed facts")
-                return saved
-            snapshot = json.loads(analysis["snapshot_json"])
-            raw_messages={m['message_id']:m for m in snapshot['messages']}
-            raw_ids = set(raw_messages)
-            current_members={p['member_id'] for p in snapshot['members']}
-            if set(scopes) != raw_ids or set(unresolved) - raw_ids:
-                raise InvalidFact("Each raw message needs an explicit bond association (possibly empty)")
-            for ref,expected in snapshot.get('known_outbound_scopes',{}).items():
-                if (not isinstance(scopes[ref],list) or len(scopes[ref])!=len(expected)
-                        or set(scopes[ref])!=set(expected) or unresolved.get(ref)):
-                    raise InvalidFact('Cannot replace the application-owned outbound association')
-            thread = self._thread(tx, owner, analysis["thread_id"])
-            if not self.thread_is_current(tx,thread):raise StaleDecision('Analysis belongs to another selected collector/account')
-            if self.account_epoch(tx,owner,thread['account_uid'],workbench_id=thread.get('workbench_id') or '',require_complete=True)!=snapshot.get('account_epoch',0):
-                raise StaleDecision('Analysis belongs to a reset authorization round')
-            if thread["analyzed_revision"] != analysis["from_revision"]:
-                raise StaleDecision("This analysis no longer follows the committed message watermark")
-            touched = {}
-            for message_id, members in scopes.items():
-                unclear = unresolved.get(message_id, [])
-                if (not isinstance(members, list) or not isinstance(unclear, list)
-                        or len(members) + len(unclear) > 100 or set(members) & set(unclear)):
-                    raise InvalidFact("Invalid message-to-bond associations")
-                for member_id, relation in [(m, "MENTION") for m in set(members)] + [(m, "UNRESOLVED") for m in set(unclear)]:
-                    message=raw_messages[message_id]
-                    if member_id not in current_members and (message['direction']!='out' or not message['native_id']):
-                        raise InvalidFact('Current inbound associations cannot target a retired round')
-                    member = self._member(tx, owner, member_id)
-                    if member["thread_id"] != analysis["thread_id"]:
-                        raise InvalidFact("Message cannot be assigned to a different counterparty")
-                    current = tx.execute("SELECT relation FROM xj2_scope WHERE message_id=? AND member_id=?", (message_id, member_id)).fetchone()
-                    if current and current["relation"] != relation:
-                        raise InvalidFact("Cannot silently rewrite an existing message association")
-                    if current is None:
-                        tx.execute("INSERT INTO xj2_scope(message_id,member_id,relation) VALUES(?,?,?)", (message_id, member_id, relation))
-                    touched[member_id] = member["group_id"]
-            for correction in corrections:
-                if not isinstance(correction,dict) or set(correction)!={'message_id','member_ids','evidence'}:
-                    raise InvalidFact('Invalid correction envelope')
-                refs=correction['evidence']
-                if not isinstance(refs,list) or not refs or any(ref not in raw_ids for ref in refs):
-                    raise InvalidFact('Correction needs fresh clarification in this snapshot')
-                for ref in refs:
-                    msg=next(m for m in snapshot['messages'] if m['message_id']==ref)
-                    if msg['direction']!='in' or msg['historical']:
-                        raise InvalidFact('Correction requires actual inbound clarification')
-                self._correct_association(tx,owner,analysis['thread_id'],correction['message_id'],correction['member_ids'],'analysis:'+analysis_id)
-            accepted, rejected, invalid_members, reconfirmed_members = [], [], set(), set()
-            for index, observation in enumerate(observations):
-                try:
-                    if isinstance(observation,dict) and isinstance(observation.get('validation_error'),str):
-                        raise InvalidFact(observation['validation_error'])
-                    bound=isinstance(observation,dict) and 'settlement_binding' in observation
-                    fields={"member_id", "side", "changes", "evidence"}|({'settlement_binding'} if bound else set())
-                    if not isinstance(observation, dict) or set(observation) != fields:
-                        raise InvalidFact("Invalid quote observation fields")
-                    mid = observation["member_id"]
-                    if mid not in current_members:
-                        raise InvalidFact('Current quote facts cannot update a retired round')
-                    member = self._member(tx, owner, mid)
-                    if member["thread_id"] != analysis["thread_id"]:
-                        raise InvalidFact("Quote cannot cross counterparty threads")
-                    if reconfirm_current_quotes and not bound:
-                        observation = self._reconfirmed_observation(tx, member, analysis, observation, raw_messages)
-                    previous = self._quote(tx, mid, observation["side"])
-                    if bound:
-                        self._settlement_sources(snapshot,observation,self._settlement_question(tx,owner,member))
-                        price=Price.load(observation['changes']['price'])
-                        if previous.price is None or (price.kind,price.value)!=(previous.price.kind,previous.price.value):
-                            raise InvalidFact('Settlement answer changed the bound cash price')
-                        for ref in previous.evidence.get('price',[]):
-                            if tx.execute("SELECT message_id FROM xj2_message WHERE target_id=? AND historical=0 LIMIT 1",(ref,)).fetchone():
-                                raise InvalidFact('Settlement question price source has been edited or withdrawn')
-                    updated = apply_patch(previous, observation["changes"], evidence=observation["evidence"])
-                    self._evidence(tx, member, analysis, observation["changes"], observation["evidence"], previous)
-                    if bound:
-                        updated=replace(updated,evidence={**updated.evidence,'price':list(dict.fromkeys(
-                            previous.evidence.get('price',[])+updated.evidence['price']))})
-                except (InvalidFact, TypeError, KeyError) as exc:
-                    mid=observation.get('member_id') if isinstance(observation,dict) else None
-                    side=observation.get('side') if isinstance(observation,dict) else None
-                    rejected.append({'index':index,'reason':str(exc),'member_id':mid,'side':side})
-                    if isinstance(observation,dict) and isinstance(observation.get('validation_path'),str):
-                        rejected[-1]['validation_path']=observation['validation_path']
-                    affected=set(observation.get('affected_members',[])) if isinstance(observation,dict) else set()
-                    if mid:affected.add(mid)
-                    for bad_member in affected & set(touched):
-                        group=self._group(tx,owner,touched[bad_member])
-                        relevant='ofr' if group['our_side']=='BUY' else 'bid'
-                        if side not in (None,relevant):continue
-                        invalid_members.add(bad_member)
-                    continue
-                self._save_quote(tx, mid, updated, analysis_id)
-                if 'price' in observation['changes'] or observation['changes'].get('validity')=='WITHDRAWN':
-                    tx.execute("UPDATE xj2_scope SET relation='MENTION' WHERE member_id=? AND relation='INVALID' AND message_id IN (SELECT message_id FROM xj2_message WHERE thread_id=? AND ingest_revision<=?)",(mid,analysis['thread_id'],analysis['from_revision']))
-                touched[mid] = member["group_id"]
-                if "confirmed_day" in observation["changes"] and updated.confirmed_day is not None:
-                    reconfirmed_members.add(mid)
-                accepted.append({"index": index, "member_id": mid, "side": updated.side, "revision": updated.revision})
-            # Both sides in one analysis must see the same confirmation gate.
-            # Clearing it early can either miss a later valid side or let an
-            # earlier, pre-question reply bypass the gate after its sibling.
-            for mid in sorted(reconfirmed_members):
-                tx.execute("UPDATE xj2_peer SET reconfirm_day=NULL WHERE member_id=?", (mid,))
-            # Close automation only after every sibling observation has checked
-            # its own evidence. A bad A fragment cannot destroy a valid B fact.
-            for bad_member in invalid_members:
-                for source in raw_ids:
-                    tx.execute("UPDATE xj2_scope SET relation='INVALID' WHERE message_id=? AND member_id=? AND relation='MENTION'",(source,bad_member))
-            for mid in touched:
-                tx.execute("UPDATE xj2_peer SET version=version+1 WHERE member_id=?", (mid,))
-                answered = tx.execute("SELECT m.message_id FROM xj2_message m JOIN xj2_scope s ON s.message_id=m.message_id JOIN xj2_peer p ON p.member_id=s.member_id WHERE p.member_id=? AND m.message_id IN (SELECT message_id FROM xj2_message WHERE thread_id=? AND ingest_revision>? AND ingest_revision<=?) AND s.relation='MENTION' AND m.direction='in' AND m.historical=0 AND p.waiting_since IS NOT NULL AND m.received_at>=p.waiting_since LIMIT 1",
-                                      (mid, analysis["thread_id"], analysis["from_revision"], analysis["through_revision"])).fetchone()
-                if answered:
-                    tx.execute("UPDATE xj2_peer SET response_state='REPLIED',waiting_command_id=NULL,waiting_since=NULL WHERE member_id=?", (mid,))
-            self._refresh_groups(tx, owner, touched.values())
-            following = tx.execute("SELECT MIN(received_at) AS t FROM xj2_message WHERE thread_id=? AND ingest_revision>?", (analysis["thread_id"], analysis["through_revision"])).fetchone()["t"]
-            tx.execute("UPDATE xj2_thread SET analyzed_revision=?,pending_since=? WHERE thread_id=?", (analysis["through_revision"], following, analysis["thread_id"]))
-            result = {"input_hash": digest, "accepted": accepted, "rejected": rejected, "unresolved": unresolved,
-                      "through_revision": analysis["through_revision"], "facts_committed": True}
-            if public_tool_results:
-                result['public_tool_results']=public_tool_results
-            # 报价、审计凭据与水位在同一事务提交；重放直接返回已保存的完整结果。
-            if repair is not None:
-                repair = dict(repair)
-                if repair['succeeded'] and ({entry['index'] for entry in rejected}
-                        & {target['index'] for target in repair['targets']}):
-                    repair.update(succeeded=False, repair_error='Repaired evidence was rejected by the final Store contract')
-                result['repair'] = repair
-                self.audit(tx, owner, 'analysis_evidence_repair', analysis_id, repair)
-            if calculations:
-                result['calculation_hash'] = calculation_hash
-                self.audit(tx, owner, 'cash_conversion_evidence', analysis_id, {'calculations': calculations})
-            tx.execute("UPDATE xj2_analysis SET state='COMMITTED',result_json=?,committed_at=? WHERE analysis_id=?", (encoded(result), self.clock(), analysis_id))
-            return result
+        return unresolved, corrections, json.loads(encoded(public_tool_results))
+    def _check_analysis_round(self, tx, owner, analysis, snapshot, scopes, unresolved):
+        raw_ids = {m['message_id'] for m in snapshot['messages']}
+        if set(scopes) != raw_ids or set(unresolved) - raw_ids:
+            raise InvalidFact("Each raw message needs an explicit bond association (possibly empty)")
+        for ref,expected in snapshot.get('known_outbound_scopes',{}).items():
+            if (not isinstance(scopes[ref],list) or len(scopes[ref])!=len(expected)
+                    or set(scopes[ref])!=set(expected) or unresolved.get(ref)):
+                raise InvalidFact('Cannot replace the application-owned outbound association')
+        thread = self._thread(tx, owner, analysis["thread_id"])
+        if not self.thread_is_current(tx,thread):raise StaleDecision('Analysis belongs to another selected collector/account')
+        if self.thread_epoch(tx,thread,require_complete=True)!=snapshot.get('account_epoch',0):
+            raise StaleDecision('Analysis belongs to a reset authorization round')
+        if thread["analyzed_revision"] != analysis["from_revision"]:
+            raise StaleDecision("This analysis no longer follows the committed message watermark")
+    def _commit_scopes(self, tx, owner, analysis, snapshot, scopes, unresolved):
+        """Record each raw message's associations; returns touched {member_id: group_id}."""
+        raw_messages={m['message_id']:m for m in snapshot['messages']}
+        current_members={p['member_id'] for p in snapshot['members']}
+        touched = {}
+        for message_id, members in scopes.items():
+            unclear = unresolved.get(message_id, [])
+            if (not isinstance(members, list) or not isinstance(unclear, list)
+                    or len(members) + len(unclear) > 100 or set(members) & set(unclear)):
+                raise InvalidFact("Invalid message-to-bond associations")
+            for member_id, relation in [(m, "MENTION") for m in set(members)] + [(m, "UNRESOLVED") for m in set(unclear)]:
+                message=raw_messages[message_id]
+                if member_id not in current_members and (message['direction']!='out' or not message['native_id']):
+                    raise InvalidFact('Current inbound associations cannot target a retired round')
+                member = self._member(tx, owner, member_id)
+                if member["thread_id"] != analysis["thread_id"]:
+                    raise InvalidFact("Message cannot be assigned to a different counterparty")
+                current = tx.execute("SELECT relation FROM xj2_scope WHERE message_id=? AND member_id=?", (message_id, member_id)).fetchone()
+                if current and current["relation"] != relation:
+                    raise InvalidFact("Cannot silently rewrite an existing message association")
+                if current is None:
+                    tx.execute("INSERT INTO xj2_scope(message_id,member_id,relation) VALUES(?,?,?)", (message_id, member_id, relation))
+                touched[member_id] = member["group_id"]
+        return touched
+    def _commit_corrections(self, tx, owner, analysis, snapshot, corrections):
+        raw_ids = {m['message_id'] for m in snapshot['messages']}
+        for correction in corrections:
+            if not isinstance(correction,dict) or set(correction)!={'message_id','member_ids','evidence'}:
+                raise InvalidFact('Invalid correction envelope')
+            refs=correction['evidence']
+            if not isinstance(refs,list) or not refs or any(ref not in raw_ids for ref in refs):
+                raise InvalidFact('Correction needs fresh clarification in this snapshot')
+            for ref in refs:
+                msg=next(m for m in snapshot['messages'] if m['message_id']==ref)
+                if msg['direction']!='in' or msg['historical']:
+                    raise InvalidFact('Correction requires actual inbound clarification')
+            self._correct_association(tx,owner,analysis['thread_id'],correction['message_id'],correction['member_ids'],'analysis:'+analysis['analysis_id'])
+    def _observed_quote(self, tx, owner, analysis, snapshot, observation, reconfirm_current_quotes):
+        """Validate one observation against current facts; returns (member, updated quote) or raises."""
+        raw_messages={m['message_id']:m for m in snapshot['messages']}
+        current_members={p['member_id'] for p in snapshot['members']}
+        if isinstance(observation,dict) and isinstance(observation.get('validation_error'),str):
+            raise InvalidFact(observation['validation_error'])
+        bound=isinstance(observation,dict) and 'settlement_binding' in observation
+        fields={"member_id", "side", "changes", "evidence"}|({'settlement_binding'} if bound else set())
+        if not isinstance(observation, dict) or set(observation) != fields:
+            raise InvalidFact("Invalid quote observation fields")
+        mid = observation["member_id"]
+        if mid not in current_members:
+            raise InvalidFact('Current quote facts cannot update a retired round')
+        member = self._member(tx, owner, mid)
+        if member["thread_id"] != analysis["thread_id"]:
+            raise InvalidFact("Quote cannot cross counterparty threads")
+        if reconfirm_current_quotes and not bound:
+            observation = self._reconfirmed_observation(tx, member, analysis, observation, raw_messages)
+        previous = self._quote(tx, mid, observation["side"])
+        if bound:
+            self._settlement_sources(snapshot,observation,self._settlement_question(tx,owner,member))
+            price=Price.load(observation['changes']['price'])
+            if previous.price is None or (price.kind,price.value)!=(previous.price.kind,previous.price.value):
+                raise InvalidFact('Settlement answer changed the bound cash price')
+            for ref in previous.evidence.get('price',[]):
+                if tx.execute("SELECT message_id FROM xj2_message WHERE target_id=? AND historical=0 LIMIT 1",(ref,)).fetchone():
+                    raise InvalidFact('Settlement question price source has been edited or withdrawn')
+        updated = apply_patch(previous, observation["changes"], evidence=observation["evidence"])
+        self._evidence(tx, member, analysis, observation["changes"], observation["evidence"], previous)
+        if bound:
+            updated=replace(updated,evidence={**updated.evidence,'price':list(dict.fromkeys(
+                previous.evidence.get('price',[])+updated.evidence['price']))})
+        return member, observation, updated
+    def _commit_observations(self, tx, owner, analysis, snapshot, observations, touched, reconfirm_current_quotes):
+        accepted, rejected, invalid_members, reconfirmed_members = [], [], set(), set()
+        for index, observation in enumerate(observations):
+            try:
+                member, observation, updated = self._observed_quote(tx, owner, analysis, snapshot, observation, reconfirm_current_quotes)
+            except (InvalidFact, TypeError, KeyError) as exc:
+                mid=observation.get('member_id') if isinstance(observation,dict) else None
+                side=observation.get('side') if isinstance(observation,dict) else None
+                rejected.append({'index':index,'reason':str(exc),'member_id':mid,'side':side})
+                if isinstance(observation,dict) and isinstance(observation.get('validation_path'),str):
+                    rejected[-1]['validation_path']=observation['validation_path']
+                affected=set(observation.get('affected_members',[])) if isinstance(observation,dict) else set()
+                if mid:affected.add(mid)
+                for bad_member in affected & set(touched):
+                    group=self._group(tx,owner,touched[bad_member])
+                    relevant='ofr' if group['our_side']=='BUY' else 'bid'
+                    if side not in (None,relevant):continue
+                    invalid_members.add(bad_member)
+                continue
+            mid = member['member_id']
+            self._save_quote(tx, mid, updated, analysis['analysis_id'])
+            if 'price' in observation['changes'] or observation['changes'].get('validity')=='WITHDRAWN':
+                tx.execute("UPDATE xj2_scope SET relation='MENTION' WHERE member_id=? AND relation='INVALID' AND message_id IN (SELECT message_id FROM xj2_message WHERE thread_id=? AND ingest_revision<=?)",(mid,analysis['thread_id'],analysis['from_revision']))
+            touched[mid] = member["group_id"]
+            if "confirmed_day" in observation["changes"] and updated.confirmed_day is not None:
+                reconfirmed_members.add(mid)
+            accepted.append({"index": index, "member_id": mid, "side": updated.side, "revision": updated.revision})
+        return accepted, rejected, invalid_members, reconfirmed_members
+    def _close_analysis_round(self, tx, owner, analysis, snapshot, touched, invalid_members, reconfirmed_members):
+        # Both sides in one analysis must see the same confirmation gate.
+        # Clearing it early can either miss a later valid side or let an
+        # earlier, pre-question reply bypass the gate after its sibling.
+        for mid in sorted(reconfirmed_members):
+            tx.execute("UPDATE xj2_peer SET reconfirm_day=NULL WHERE member_id=?", (mid,))
+        # Close automation only after every sibling observation has checked
+        # its own evidence. A bad A fragment cannot destroy a valid B fact.
+        for bad_member in invalid_members:
+            for source in (m['message_id'] for m in snapshot['messages']):
+                tx.execute("UPDATE xj2_scope SET relation='INVALID' WHERE message_id=? AND member_id=? AND relation='MENTION'",(source,bad_member))
+        for mid in touched:
+            tx.execute("UPDATE xj2_peer SET version=version+1 WHERE member_id=?", (mid,))
+            answered = tx.execute("SELECT m.message_id FROM xj2_message m JOIN xj2_scope s ON s.message_id=m.message_id JOIN xj2_peer p ON p.member_id=s.member_id WHERE p.member_id=? AND m.message_id IN (SELECT message_id FROM xj2_message WHERE thread_id=? AND ingest_revision>? AND ingest_revision<=?) AND s.relation='MENTION' AND m.direction='in' AND m.historical=0 AND p.waiting_since IS NOT NULL AND m.received_at>=p.waiting_since LIMIT 1",
+                                  (mid, analysis["thread_id"], analysis["from_revision"], analysis["through_revision"])).fetchone()
+            if answered:
+                tx.execute("UPDATE xj2_peer SET response_state='REPLIED',waiting_command_id=NULL,waiting_since=NULL WHERE member_id=?", (mid,))
+        self._refresh_groups(tx, owner, touched.values())
+        following = tx.execute("SELECT MIN(received_at) AS t FROM xj2_message WHERE thread_id=? AND ingest_revision>?", (analysis["thread_id"], analysis["through_revision"])).fetchone()["t"]
+        tx.execute("UPDATE xj2_thread SET analyzed_revision=?,pending_since=? WHERE thread_id=?", (analysis["through_revision"], following, analysis["thread_id"]))
     def refresh_valuation(self, owner, group_id, *, valuation, expected_valuation_date, expected_policy_version=None):
         """Same-day recovery/update of OUR BP boundary. Never edits peer facts.
         Repeated equal economics is a no-op. A competing refresh/round may not
@@ -1159,7 +1473,7 @@ class Store:
             policy=LimitPolicy(**json.loads(group['policy_json']))
             if group['archived'] or policy.mode!='CHINABOND_BP':return None
             if expected_policy_version is not None and group['policy_version']!=expected_policy_version:return None
-            boundary=policy.resolve(bond_code=group['bond_code'],valuation=valuation,expected_valuation_date=expected_valuation_date)
+            boundary=policy.resolve(bond_code=group['bond_code'],valuation=valuation,expected_valuation_date=expected_valuation_date,our_side=group['our_side'])
             if boundary is None:raise InvalidFact('A sourced ChinaBond valuation is required for refresh')
             previous=json.loads(group['valuation_json'])
             if (json.loads(group['boundary_json'])==boundary and previous
@@ -1191,7 +1505,7 @@ class Store:
             if trade_day <= group["trade_day"]:
                 raise InvalidFact("Rollover must advance the trading date")
             policy = LimitPolicy(**json.loads(group["policy_json"]))
-            boundary = policy.resolve(bond_code=group["bond_code"], valuation=valuation, expected_valuation_date=expected_valuation_date)
+            boundary = policy.resolve(bond_code=group["bond_code"], valuation=valuation, expected_valuation_date=expected_valuation_date, our_side=group["our_side"])
             tx.execute("UPDATE xj2_group SET trade_day=?,boundary_json=?,valuation_json=?,policy_version=policy_version+1,control_version=control_version+1 WHERE group_id=?", (trade_day, encoded(boundary), encoded(asdict(valuation) if valuation else None), group_id))
             for member in tx.execute("SELECT member_id FROM xj2_peer WHERE group_id=?", (group_id,)).fetchall():
                 mid = member["member_id"]

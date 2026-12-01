@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS xj2_message (
         occurred_at DOUBLE NOT NULL, received_at DOUBLE NOT NULL,
         trade_day VARCHAR(10) NOT NULL,
         historical INTEGER NOT NULL, reply_json LONGTEXT, UNIQUE(thread_id,event_id),
-        UNIQUE(thread_id,ingest_revision), KEY idx_xj2_message_order (thread_id,source_seq,message_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+        UNIQUE(thread_id,ingest_revision), KEY idx_xj2_message_order (thread_id,source_seq,message_id), KEY idx_xj2_message_target (target_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS xj2_scope (
         message_id VARCHAR(64) NOT NULL, member_id VARCHAR(64) NOT NULL,
@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS xj2_quote (
         quote_id VARCHAR(64) PRIMARY KEY, member_id VARCHAR(64) NOT NULL,
         side VARCHAR(8) NOT NULL, revision BIGINT NOT NULL,
         analysis_id VARCHAR(64) NOT NULL, state_json LONGTEXT NOT NULL,
-        created_at DOUBLE NOT NULL, UNIQUE(member_id,side,revision), KEY idx_xj2_quote_current (member_id,side,revision)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+        created_at DOUBLE NOT NULL, UNIQUE(member_id,side,revision)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS xj2_analysis (
         analysis_id VARCHAR(64) PRIMARY KEY, thread_id VARCHAR(64) NOT NULL,
@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS xj2_command (
         cancel_requested INTEGER NOT NULL, sent_at DOUBLE, native_id VARCHAR(160),
         created_at DOUBLE NOT NULL, expires_at DOUBLE NOT NULL,
         account_epoch BIGINT NOT NULL DEFAULT 0,
-        UNIQUE(member_id,request_id), KEY idx_xj2_cmd_pending (thread_id,state,created_at), KEY idx_xj2_cmd_group (group_id,state)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+        UNIQUE(member_id,request_id), KEY idx_xj2_cmd_pending (thread_id,state,created_at), KEY idx_xj2_cmd_group (group_id,state), KEY idx_xj2_cmd_expiry (state,expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS xj2_decision (
         decision_id VARCHAR(64) PRIMARY KEY, member_id VARCHAR(64) NOT NULL,
@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS xj2_batch (
 CREATE TABLE IF NOT EXISTS xj2_audit (
         audit_id VARCHAR(64) PRIMARY KEY, owner_id VARCHAR(160) NOT NULL,
         kind VARCHAR(64) NOT NULL, entity_id VARCHAR(160) NOT NULL,
-        created_at DOUBLE NOT NULL, data_json LONGTEXT NOT NULL, KEY idx_xj2_audit_owner (owner_id,created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+        created_at DOUBLE NOT NULL, data_json LONGTEXT NOT NULL, KEY idx_xj2_audit_owner (owner_id,created_at), KEY idx_xj2_audit_entity (owner_id,kind,entity_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS xj2_command_member (
         command_id VARCHAR(64) NOT NULL, member_id VARCHAR(64) NOT NULL,
@@ -123,7 +123,7 @@ CREATE TABLE IF NOT EXISTS xj2_reply_job (
         state VARCHAR(24) NOT NULL, lease_token VARCHAR(64) NOT NULL,
         lease_until DOUBLE NOT NULL, attempts BIGINT NOT NULL,
         result_json LONGTEXT NOT NULL, created_at DOUBLE NOT NULL,
-        UNIQUE(member_id,request_id), KEY idx_xj2_reply_job (state,lease_until)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+        UNIQUE(member_id,request_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS xj2_session_reset (
         reset_id VARCHAR(64) PRIMARY KEY, owner_id VARCHAR(160) NOT NULL,
@@ -134,4 +134,12 @@ CREATE TABLE IF NOT EXISTS xj2_session_reset (
         request_json LONGTEXT NOT NULL, snapshot_hash VARCHAR(64) NOT NULL,
         snapshot_json LONGTEXT NOT NULL, local_cut_json LONGTEXT NOT NULL,
         created_at DOUBLE NOT NULL, updated_at DOUBLE NOT NULL,
-        UNIQUE(owner_id,request_id), UNIQUE(owner_id,workbench_id,account_uid,account_epoch), KEY idx_xj2_reset_scope (owner_id,account_uid,state)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+        UNIQUE(owner_id,request_id), UNIQUE(owner_id,workbench_id,account_uid,account_epoch), KEY idx_xj2_reset_scope (owner_id,account_uid,state), KEY idx_xj2_reset_state (state,created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS xj2_inbound_quarantine (
+        quarantine_id VARCHAR(64) PRIMARY KEY, owner_id VARCHAR(160) NOT NULL,
+        workbench_id VARCHAR(160), account_uid VARCHAR(80), peer_uid VARCHAR(160),
+        target_event_id VARCHAR(160), state VARCHAR(24) NOT NULL, reason VARCHAR(160) NOT NULL,
+        envelope_hash VARCHAR(64) NOT NULL, envelope_json LONGTEXT NOT NULL,
+        attempts BIGINT NOT NULL, created_at DOUBLE NOT NULL, updated_at DOUBLE NOT NULL,
+        UNIQUE(owner_id,envelope_hash), KEY idx_xj2_quarantine_owner (owner_id,state,created_at), KEY idx_xj2_quarantine_target (owner_id,peer_uid,target_event_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

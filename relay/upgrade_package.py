@@ -99,11 +99,60 @@ def capsule_metadata(source: bytes) -> dict:
         raise UpgradePackageError('UPGRADE_CAPSULE_INVALID') from None
 
 
-def _private_key(pem):
+def capsule_sequence(source: bytes):
+    """Monotonic CAPSULE['release_sequence'] or None for capsules built before sequencing.
+
+    It is read from the signed capsule body (bound by manifest.upgrade_sha256), not
+    the manifest, because deployed verifiers require the exact manifest field set.
+    Callers pass only sources already accepted by verify_package().
+    """
+    try:
+        tree = ast.parse(source.decode('utf-8-sig'))
+        nodes = [node for node in tree.body if isinstance(node, ast.Assign)
+                 and any(isinstance(target, ast.Name) and target.id == 'CAPSULE' for target in node.targets)]
+        meta = ast.literal_eval(nodes[0].value) if len(nodes) == 1 else None
+    except (ValueError, TypeError, SyntaxError, UnicodeError, RecursionError, MemoryError, AttributeError):
+        meta = None
+    value = meta.get('release_sequence') if isinstance(meta, dict) else None
+    _require(value is None or type(value) is int and 1 <= value < 2 ** 53, 'UPGRADE_CAPSULE_INVALID')
+    return value
+
+
+PASSPHRASE_ENV = 'XUNJIA_UPGRADE_KEY_PASSPHRASE'
+
+
+def signing_passphrase(pem):
+    """Passphrase for an encrypted signing key: environment first, then an interactive prompt."""
+    try:
+        serialization.load_pem_private_key(pem, password=None)
+        return None
+    except TypeError:
+        pass
+    except ValueError:
+        raise UpgradePackageError('UPGRADE_SIGNING_KEY_INVALID') from None
+    import os
+    import sys
+    value = os.environ.get(PASSPHRASE_ENV)
+    if value:
+        return value.encode('utf-8')
+    if sys.stdin.isatty():
+        import getpass
+        return getpass.getpass('Signing key passphrase: ').encode('utf-8')
+    raise UpgradePackageError('UPGRADE_SIGNING_KEY_PASSPHRASE_REQUIRED')
+
+
+def load_signing_key(pem):
+    return _private_key(pem, signing_passphrase(pem))
+
+
+def _private_key(pem, password=None):
     _require(isinstance(pem, bytes) and 0 < len(pem) <= 16384, 'UPGRADE_SIGNING_KEY_INVALID')
     try:
-        key = serialization.load_pem_private_key(pem, password=None)
-    except (ValueError, TypeError):
+        key = serialization.load_pem_private_key(pem, password=password)
+    except TypeError:
+        raise UpgradePackageError('UPGRADE_SIGNING_KEY_PASSPHRASE_REQUIRED' if password is None
+                                  else 'UPGRADE_SIGNING_KEY_INVALID') from None
+    except ValueError:
         raise UpgradePackageError('UPGRADE_SIGNING_KEY_INVALID') from None
     _require(isinstance(key, Ed25519PrivateKey), 'UPGRADE_SIGNING_KEY_INVALID')
     return key
@@ -190,7 +239,7 @@ def verify_package(blob: bytes, public_key_pem: bytes, site_id: str, current_bui
     return manifest, source
 
 
-def build_package(source: bytes, private_key_pem: bytes, site_id: str, now=None, ttl_days=30) -> bytes:
+def build_package(source: bytes, private_key_pem: bytes, site_id: str, now=None, ttl_days=30, *, password=None) -> bytes:
     """Sign a literal incremental capsule into the fixed three-member ZIP format."""
     _site(site_id)
     _require(type(ttl_days) is int and 1 <= ttl_days <= 30, 'UPGRADE_TTL_INVALID')
@@ -200,7 +249,7 @@ def build_package(source: bytes, private_key_pem: bytes, site_id: str, now=None,
                 'expires_at': created + ttl_days * 86400, 'upgrade_sha256': hashlib.sha256(source).hexdigest()}
     raw = json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode('ascii')
     _require(len(raw) <= MAX_MANIFEST_BYTES, 'UPGRADE_MANIFEST_INVALID')
-    signature = _private_key(private_key_pem).sign(raw)
+    signature = _private_key(private_key_pem, password).sign(raw)
     output = io.BytesIO()
     with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for name, value in (('manifest.json', raw), ('signature.bin', signature), ('upgrade.py', source)):

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import hashlib
 import time
-import zlib
 from urllib.parse import quote
 
 
@@ -86,24 +85,20 @@ def decode_packet(b: bytes) -> dict:
     return result
 
 
-def maybe_inflate(data: bytes) -> bytes:
-    if data[:1] == b"\x78":
-        try:
-            return zlib.decompress(data)
-        except zlib.error:
-            pass
-    return data
-
-
 # ---------------- 握手 ----------------
 ORIGIN = "https://web.innodealing.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36")
+# Quote/trade frames are a few KB of protobuf; this bounds one hostile or broken frame.
+MAX_FRAME_BYTES = 8 * 1024 * 1024
+# Application PING period; a connection silent for STALL_HEARTBEATS periods is dead.
+HEARTBEAT_SECONDS = 20
+STALL_HEARTBEATS = 3
 
 
 def ws_connect_options(cookie, token, timeout, *, user_agent=UA):
     return dict(subprotocols=[quote(token, safe="")], open_timeout=timeout, ping_interval=None,
-                max_size=None, additional_headers={"Origin": ORIGIN, "User-Agent": user_agent,
+                max_size=MAX_FRAME_BYTES, additional_headers={"Origin": ORIGIN, "User-Agent": user_agent,
                                                   "Cookie": cookie, "Accept-Language": "zh-CN,zh;q=0.9"})
 
 
@@ -151,6 +146,7 @@ def decode_group_message(data: bytes) -> dict:
     return result
 
 
+# QB broker ids subscribed by default (quote group 1_<id>, trade group 5_<id>).
 DEFAULT_BROKERS = (1, 2, 3, 6, 7, 8, 9)
 
 

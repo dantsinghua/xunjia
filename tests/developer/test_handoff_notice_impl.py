@@ -13,6 +13,7 @@ from server.negotiation.engine import Engine
 from server.negotiation.prices import InvalidFact, LimitPolicy, Price
 from server.negotiation.reply_render import render_reply_plan, reply_requirements
 from server.negotiation.store import encoded
+from tests.negotiation_support import command_basis
 
 DAY='2026-10-27'
 OWNER='synthetic-notice-owner'
@@ -125,7 +126,7 @@ class Desk:
         with self.store.write(OWNER) as tx:
             tx.execute('UPDATE xj2_group SET plan_json=? WHERE group_id=?',
                        (encoded({'opening_yield_pct':'1.98','step_bp':'1','volume_wan':'2000'}),self.group))
-        initial=self.commands.propose(OWNER,self.member,basis=self.commands.basis(OWNER,self.member),request_id='own-quote',
+        initial=self.commands.propose(OWNER,self.member,basis=command_basis(self.commands, OWNER,self.member),request_id='own-quote',
                                      proposal={'kind':'REPLY','text':'SYN-A 2.12%出','our_price':Price('YIELD','2.12').dump()},
                                      validator=lambda value:value,expires_at=self.now+120)
         self.commands.claim(OWNER,initial['command_id']);self.receipt(initial['command_id'],'SENT','native-own')

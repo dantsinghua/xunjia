@@ -67,6 +67,8 @@ _CODES = {
     'UPGRADE_ROLLBACK_SUCCEEDED': '升级失败，已恢复升级前版本并通过健康检查',
     'UPGRADE_ROLLBACK_FAILED': '升级失败，自动恢复未通过检查，请联系技术支持',
     'UPGRADE_WORKER_INTERRUPTED': '升级进程中断，正在核对结果',
+    'UPGRADE_FINALIZATION_UNCONFIRMED': '安装完成记录待核对，将复查安装回执和当前运行版本',
+    'CONFIG_PERMISSIONS': '本地配置文件权限不符合要求',
 }
 # Fixed migration producer codes; never infer codes from subprocess text.
 _QA_HISTORY_CODES = frozenset({
@@ -79,6 +81,7 @@ _QA_HISTORY_CODES = frozenset({
     'QA_HISTORY_DDL_OUTCOME_UNKNOWN',
     'QA_HISTORY_DDL_PERMISSION_DENIED',
     'QA_HISTORY_DDL_REQUIRES_DBA_RECONCILIATION',
+    'QA_HISTORY_DDL_VERIFIED_AFTER_TIMEOUT_RETRY',
     'QA_HISTORY_IMPORT_COUNT_MISMATCH',
     'QA_HISTORY_INDEX_INCOMPATIBLE',
     'QA_HISTORY_JOURNAL_IDENTITY_MISMATCH',
@@ -114,6 +117,30 @@ _CODES.update(dict.fromkeys({
     'PHYSICAL_INDEX_OUTCOME_UNKNOWN_RETRY_CHECK_FIRST', 'PHYSICAL_INDEX_DATABASE_CHECK_FAILED',
     'PHYSICAL_THREAD_INDEX_INCOMPATIBLE', 'PHYSICAL_THREAD_INDEX_NOT_READY',
 }, '物理会话索引迁移检查未通过'))
+_CODES.update({
+    'UPGRADE_NOTICE_PUBLISH_DEFERRED': '结果通知暂未发布，将在下次巡检重试',
+    'UPGRADE_LOG_DELIVERY_DEFERRED': '诊断日志回传暂未完成，将在下次巡检重试',
+    'UPGRADE_PROGRESS_REPORT_FAILED': '安装进度记录失败，不影响安装进程',
+    'UPGRADE_LOG_RETURN_ARM_FAILED': '诊断日志回传未能预先登记，将由升级控制服务补传',
+    'UPGRADE_RECOVERY_DIAGNOSTIC_FAILED': '恢复诊断记录失败，请查看控制服务状态',
+    'UPGRADE_DOWNGRADE_REJECTED': '升级包发布序号不高于已安装序号，已拒绝以防降级',
+    'UPGRADE_SEQUENCE_REQUIRED': '已启用防降级序号后不再接受无序号的升级包',
+    'QA_HISTORY_DDL_VERIFIED_AFTER_TIMEOUT_RETRY': '建表语句超时后已确认完成，可直接重试升级',
+    'REVIEW_QUARANTINE_TABLE_INCOMPATIBLE': '隔离表结构与版本不符，请核对列、主键和唯一索引',
+    'REVIEW_SCHEMA_NOT_READY': '入站隔离表或评审索引尚未就绪，未切换版本',
+    'REVIEW_INDEX_INCOMPATIBLE': '数据库中已有同名但列不同的评审索引，请联系 DBA 核对',
+    'QUOTE_INDEX_INCOMPATIBLE': '行情库已有同名但列不同的索引，请联系 DBA 核对',
+    'QUOTE_INDEX_COLUMNS_MISSING': '行情表缺少建索引所需的列，请核对行情表结构',
+    'QUOTE_INDEX_NOT_READY': '行情库索引尚未就绪，未切换版本',
+    'INSUFFICIENT_DISK_SPACE': '磁盘可用空间不足，未开始安装',
+    'ROLLBACK_BELOW_MINIMUM_VERSION': '上一版本不在本版声明的可回退范围内，已拒绝回退',
+    'BUNDLE_SIGNATURE_REQUIRED': '现场已配置发布签名锚点，未签名的安装包被拒绝',
+    'BUNDLE_SIGNATURE_INVALID': '安装包签名校验失败，未执行安装',
+    'RELEASE_SEQUENCE_INVALID': '升级包发布序号无效，未执行安装',
+    'CONFIG_DATABASE_MUST_BE_XUNJIA_BUSINESS': '业务库名必须为 xunjia_business',
+    'CONTROL_ACTIVATION_JOURNAL_INVALID': '升级控制服务激活记录损坏，已保持当前控制服务',
+    'CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED': '升级包更换控制引导文件但未获授权，已拒绝',
+})
 _CODES['UPGRADE_PYMYSQL_REQUIRED']='升级解释器缺少数据库驱动'
 _CODES['UPGRADE_EXECUTION_PYTHON312_REQUIRED']='升级需要使用已安装的 Python 3.12 环境'
 for _kind in _ERROR_TYPES:
@@ -301,20 +328,60 @@ def _public_event(job_id, phase, code, details, secrets, *, at=None):
             'message': _CODES.get(code, _MESSAGES[phase]), 'details': _metadata(details, secrets)}
 
 
+def _append_event(db, safe):
+    job_id=safe['job_id']
+    if db.execute('SELECT id FROM job WHERE id=?',(job_id,)).fetchone() is None:
+        raise ValueError('UPGRADE_JOB_NOT_FOUND')
+    _schema(db)
+    cursor=db.execute('INSERT INTO upgrade_event(job_id,at,phase,code,message,details) VALUES(?,?,?,?,?,?)',
+        (job_id,safe['at'],safe['phase'],safe['code'],safe['message'],json.dumps(safe['details'],ensure_ascii=False)))
+    safe['id']=cursor.lastrowid
+    return safe
+
+
 def event(store, job_id, phase, code, message='', **details):
     """Append one safe event. Free-form messages/stderr are deliberately not persisted."""
     _validate_job(job_id)
-    secrets = _secrets(store)
-    safe = _public_event(job_id, phase, code, details, secrets)
+    safe=_public_event(job_id,phase,code,details,_secrets(store))
     with store.db() as db:
-        if db.execute('SELECT id FROM job WHERE id=?', (job_id,)).fetchone() is None:
-            raise ValueError('UPGRADE_JOB_NOT_FOUND')
-        _schema(db)
-        cursor = db.execute('''INSERT INTO upgrade_event(job_id,at,phase,code,message,details)
-            VALUES(?,?,?,?,?,?)''', (job_id, safe['at'], phase, code, safe['message'],
-                                   json.dumps(safe['details'], ensure_ascii=False)))
-        safe['id'] = cursor.lastrowid
-    return safe
+        return _append_event(db,safe)
+
+
+def error_kind(exc):
+    return next((cls.__name__ for cls in type(exc).__mro__ if cls.__name__ in _ERROR_TYPES), 'Exception')
+
+
+def record_exception(store, job_id, phase, code, exc):
+    """Best-effort event for a deliberately tolerated failure; never raises."""
+    try:
+        event(store, job_id, phase, code, error_type=error_kind(exc))
+    except Exception:
+        return False
+    return True
+
+
+def publish_terminal_notice(store, job_id):
+    """Finish the diagnostic side of an already committed outcome, at most once."""
+    key='terminal_notice:'+job_id
+    notice=store.get(key)
+    if notice is None:
+        return
+    safe=_public_event(job_id,notice['phase'],notice['code'],notice['details'],_secrets(store),at=notice['at'])
+    with store.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        row=db.execute('SELECT value FROM setting WHERE key=?',(key,)).fetchone()
+        if row is not None and json.loads(row[0])==notice:
+            _append_event(db,safe)
+            db.execute('DELETE FROM setting WHERE key=?',(key,))
+
+
+def try_terminal_notice(store, job_id):
+    """The report writer retries persisted notices after a diagnostic write failure."""
+    try:
+        publish_terminal_notice(store, job_id)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning('Upgrade terminal event deferred for job %s', job_id)
 
 
 def _object(value):

@@ -1,5 +1,6 @@
 """ACT/365F 贴现、应计利息和有界的到期收益率求根。"""
 from decimal import Decimal, localcontext
+import time
 
 from .bond_tool_values import (
     CONVENTION, InputError, closed, decimal_text, enum, integer, iso_date, missing_inputs, number, unsupported,
@@ -7,6 +8,13 @@ from .bond_tool_values import (
 
 CASHFLOW_FIELDS = ('bond_type', 'settlement_date', 'cashflows', 'convention',
                    'compounding_frequency', 'yield_basis', 'settlement_cashflow')
+MAX_CASHFLOWS = 1000
+# Wall-clock budget for one discounting/root-finding request on the token-free tool path.
+COMPUTE_BUDGET_SECONDS = 2.0
+
+
+class _BudgetExceeded(Exception):
+    pass
 
 
 def accrued_interest(inputs):
@@ -50,7 +58,7 @@ def price_cashflows(operation, inputs, response):
     frequency = integer(inputs['compounding_frequency'], 1, 12)
     settlement = iso_date(inputs['settlement_date'])
     enum(inputs['settlement_cashflow'], ('include', 'exclude'))
-    if not isinstance(inputs['cashflows'], list) or not 1 <= len(inputs['cashflows']) <= 1000:
+    if not isinstance(inputs['cashflows'], list) or not 1 <= len(inputs['cashflows']) <= MAX_CASHFLOWS:
         raise InputError('现金流须为1至1000项完整数组')
     cashflows = []
     for flow in inputs['cashflows']:
@@ -67,9 +75,19 @@ def price_cashflows(operation, inputs, response):
         if missing_inputs(inputs, ('accrued_interest_settlement_date',), response):
             return
         accrued = accrued_interest(inputs)
+    deadline = time.monotonic() + COMPUTE_BUDGET_SECONDS
+    try:
+        return _priced(operation, inputs, response, frequency, cashflows, accrued, deadline)
+    except _BudgetExceeded:
+        return unsupported(response, 'COMPUTE_BUDGET_EXCEEDED', ['cashflows'])
+
+
+def _priced(operation, inputs, response, frequency, cashflows, accrued, deadline):
     with localcontext() as context:
         context.prec = 40
         def present_value(yield_pct):
+            if time.monotonic() > deadline:
+                raise _BudgetExceeded()
             base = 1 + yield_pct / (100 * frequency)
             if base <= 0:
                 raise InputError('复利基数须为正')

@@ -2,7 +2,7 @@
 
 本包自带独立 CPython 3.12 和锁定的生产依赖、已构建前端、OceanBase驱动、SQL及静态ARM解包工具。目标机无需 Python、tar、Node、pip、编译器、Docker 或外网软件仓库。使用麒麟自身的 Bash、coreutils、glibc 2.28及systemd。应用与前端同进程提供服务，不额外安装nginx。
 
-**`07-fresh-install.sh --apply` 是全新重置，不是保留数据升级。它清空 `xunjia_business` 的旧表／视图并建立新版结构，替换专用询价目录内的旧配置和运行状态。成功后删除旧询价安装目录。南银 `deposit` 库、`njcb-all.service` 和南银安装目录不在操作范围。失败时停止并保留执行证据，不自动回旧代码或重放不确定DDL。**
+**`07-fresh-install.sh --apply` 是全新重置，不是保留数据升级。它清空 `xunjia_business` 的旧表／视图并建立新版结构，替换专用询价目录内的旧配置和运行状态。旧询价安装目录不会当场删除：成功后整体移到新目录的 `state/quarantine/` 保留30天。执行前必须输入目标库确认，库内或旧目录可能有数据时必须提供备份证明。南银 `deposit` 库、`njcb-all.service` 和南银安装目录不在操作范围。失败时停止并保留执行证据，不自动回旧代码或重放不确定DDL。**
 
 ## 1. 解包及填写新配置
 
@@ -53,12 +53,16 @@ chmod 600 config/institution-connection.json config/institution-auth.yaml config
 默认前缀 `/home/xunjia`、独立端口 `18770`、服务 `xunjia-agent.service`。新模板监听 `0.0.0.0`，按现场网络要求调整。安装脚本不会修改防火墙或南银nginx。
 
 ```bash
-# Read-only local plan; does not reset the database or start/stop services.
+# Read-only local plan; prints confirm_drop and whether backup_proof is required.
 bash deploy/07-fresh-install.sh --check
 
-# Destructive fresh deployment explicitly requested for xunjia_business.
-sudo bash deploy/07-fresh-install.sh --apply
+# Back up xunjia_business first (DBA procedure), then pass the resulting file.
+sudo bash deploy/07-fresh-install.sh --apply \
+  --confirm-drop xunjia_business@158.188.2.206 \
+  --backup-proof /root/xunjia-business-backup.sql.gz
 ```
+
+`--confirm-drop` 必须与 `--check` 输出的 `confirm_drop` 完全一致（库名@数据库主机）。旧询价目录存在，或数据库中任一表已有数据时，必须用 `--backup-proof` 指向已完成的备份文件（非空、不在询价目录内）；其 SHA-256 记入执行证据，不读取内容。旧目录成功后位于 `/home/xunjia/state/quarantine/fresh-<时间>-<随机>`，保留期满前请勿手工删除其中的 UNKNOWN 台账。
 
 自定义目录：先将env中 `/home/xunjia/config/` 的绝对路径改为实际新目录，再用 `--prefix /home/实际询价目录`。目标目录必须是可证明归属询价的专用目录。旧服务的入口、目录或端口归属不明确时，预检会报具体错误；不要指向南银前缀或随意删除守卫文件。
 
@@ -78,7 +82,7 @@ systemctl status xunjia-agent.service --no-pager
 
 ## 字典的两条路径
 
-新模板已启用 `XUNJIA_QUOTE_SOURCE=qb` 和 `QB_DICTIONARY_SOURCE=innodealing`，空的 `QB_MYSQL_*` 仅从这份新env的业务DSN派生，行情与询价使用同一个 `xunjia_business`。全新部署创建16张询价表、4张行情表及1个视图。
+新模板已启用 `XUNJIA_QUOTE_SOURCE=qb` 和 `QB_DICTIONARY_SOURCE=innodealing`，空的 `QB_MYSQL_*` 仅从这份新env的业务DSN派生，行情与询价使用同一个 `xunjia_business`。全新部署创建17张询价表、4张行情表及1个视图。
 
 没有外部字典时，`QB_DICTIONARY_CONFIG` 保持空。实际行情先落库，缺失的真实券ID由后台最多100个一批向Innodealing查询编码、简称并缓存。不会使用数字ID虚构债券代码；认证或源接口失败时保留待补项并在后续重试。新库尚未收到行情时页面没有报价是正常空状态。
 

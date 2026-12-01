@@ -10,7 +10,7 @@ import pytest
 from dify.negotiation_v22.build import build
 from server.negotiation import text_roles
 from server.negotiation.engine import Engine
-from server.negotiation.chatflow import _http_error_code, ChatflowClient
+from server.negotiation.chatflow import _http_failure, ChatflowClient
 from server.negotiation.prices import InvalidFact
 from test_literal_fact_binding_impl import current
 
@@ -42,7 +42,7 @@ def test_generated_code_rejects_the_same_public_error_through_the_existing_priva
         trace=traceback.format_exc()
         body={'code':'invalid_param','status':400,'message':'Run failed: '+trace+'error: exit status 255\n'}
         assert error in trace
-        assert _http_error_code(400,json.dumps(body).encode())=='DIFY_MODEL_CONTRACT_PUBLIC_SCOPE'
+        assert _http_failure(400,json.dumps(body).encode())[0]=='DIFY_MODEL_CONTRACT_PUBLIC_SCOPE'
     else:pytest.fail('A forbidden public sentence must fail inside Code before a candidate leaves the workflow')
 
 

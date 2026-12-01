@@ -187,6 +187,7 @@ def test_late_contact_response_from_unmounted_old_pair_cannot_overwrite_new_pair
     expect(page.get_by_test_id('collector-connect')).to_be_disabled()
     assert len(s['held']) == 1
     page.goto(selector[1] + '/#/quote')
+    expect(page.locator('.quote-wrap')).to_be_visible()
     s['selected'] = {'workbench_id': 'wb-b', 'account_uid': 'other-account', 'version': 2}
     s['hold_contacts'] = False
     page.goto(selector[1] + '/#/link')

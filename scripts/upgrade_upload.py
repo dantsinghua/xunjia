@@ -32,8 +32,9 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from relay.file_gateway import FileGatewayClient, FileGatewayError, GatewayAuth
 from relay.file_gateway_connection import connection_client, protected_auth_path, resolve_tls_files
-from relay.upgrade_package import (MAX_PACKAGE_BYTES, MAX_SOURCE_BYTES,
-                                   build_package, capsule_metadata, verify_package, _read_archive)
+from relay.upgrade_package import (MAX_PACKAGE_BYTES, MAX_SOURCE_BYTES, PASSPHRASE_ENV,
+                                   build_package, capsule_metadata, load_signing_key, signing_passphrase,
+                                   verify_package, _read_archive)
 
 
 def private_read(path, limit):
@@ -138,9 +139,7 @@ def upload(config, package):
         blob = stream.read(MAX_PACKAGE_BYTES + 1)
     if len(blob) > MAX_PACKAGE_BYTES:
         raise ValueError('UPGRADE_PACKAGE_SIZE_INVALID')
-    key = serialization.load_pem_private_key(private_read(config['private_key'], 16384), password=None)
-    if not isinstance(key, Ed25519PrivateKey):
-        raise ValueError('UPGRADE_SIGNING_KEY_INVALID')
+    key = load_signing_key(private_read(config['private_key'], 16384))
     public = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
     # This uploader has no live site version; the receiver verifies its real base.
     claimed = json.loads(_read_archive(blob)['manifest.json'])
@@ -194,6 +193,8 @@ def main():
     keygen = commands.add_parser('keygen')
     keygen.add_argument('--private-key', type=Path, required=True)
     keygen.add_argument('--public-key', type=Path, required=True)
+    keygen.add_argument('--encrypt', action='store_true',
+                        help='protect the private key with a passphrase from ' + PASSPHRASE_ENV + ' or a prompt')
     pack = commands.add_parser('pack')
     pack.add_argument('--config', type=Path, required=True)
     pack.add_argument('--source', type=Path, required=True)
@@ -207,7 +208,18 @@ def main():
         if args.private_key.exists() or args.public_key.exists() or args.private_key.absolute() == args.public_key.absolute():
             raise ValueError('UPGRADE_KEY_OUTPUT_EXISTS')
         key = Ed25519PrivateKey.generate()
-        private = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        encryption = serialization.NoEncryption()
+        if args.encrypt:
+            passphrase = os.environ.get(PASSPHRASE_ENV, '').encode('utf-8')
+            if not passphrase and sys.stdin.isatty():
+                import getpass
+                passphrase = getpass.getpass('New signing key passphrase: ').encode('utf-8')
+                if passphrase != getpass.getpass('Repeat passphrase: ').encode('utf-8'):
+                    raise ValueError('UPGRADE_KEY_PASSPHRASE_MISMATCH')
+            if len(passphrase) < 12:
+                raise ValueError('UPGRADE_KEY_PASSPHRASE_TOO_SHORT')
+            encryption = serialization.BestAvailableEncryption(passphrase)
+        private = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, encryption)
         public = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
         exclusive_write(args.private_key, private)
         exclusive_write(args.public_key, public)
@@ -218,7 +230,8 @@ def main():
             raise ValueError('UPGRADE_SOURCE_SIZE_INVALID')
         with args.source.open('rb') as stream:
             source = stream.read(MAX_SOURCE_BYTES + 1)
-        blob = build_package(source, private_read(config['private_key'], 16384), config['site_id'], ttl_days=args.ttl_days)
+        pem = private_read(config['private_key'], 16384)
+        blob = build_package(source, pem, config['site_id'], ttl_days=args.ttl_days, password=signing_passphrase(pem))
         exclusive_write(args.output, blob)
         result = {'state': 'package_created', 'sha256': hashlib.sha256(blob).hexdigest(),
                   'bytes': len(blob), **capsule_metadata(source)}

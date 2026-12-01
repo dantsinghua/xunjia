@@ -1,25 +1,21 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { api } from '../api'
-interface SourceState {
-  account?: string; revision?: string; password_set?: boolean; sid_set?: boolean; cookie_set?: boolean; device_id_set?: boolean
-  configured?: boolean; reader_configured?: boolean
-  collector_state?: string; collector_active?: boolean; note?: string; code?: string
-  stats?: { quotes_received?:number; quotes_written?:number; trades_written?:number; decode_errors?:number; last_quote_at?:number|null }
-  database?: {ok:boolean;note:string}|null
-  reader?: {ok:boolean;note:string;last_poll_at:number|null}
-}
-interface Probe {ok:boolean;wss_open:boolean;note:string;database?:{ok:boolean;note:string};saved?:boolean}
-const state=ref<SourceState|null>(null)
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { api, type QuoteSourceProbe, type QuoteSourceState } from '../api'
+import { pageHidden, pollDelay, useVisiblePoll } from '../lib/polling'
+import { shanghaiDateTime } from '../lib/format'
+const props=withDefaults(defineProps<{active?:boolean}>(),{active:true})
+const state=ref<QuoteSourceState|null>(null)
 const form=reactive({account:'',password:''})
 const busy=ref(false),loading=ref(false),error=ref(''),notice=ref('')
-const tested=ref<Probe|null>(null)
-let timer:number|undefined,disposed=false,version=0,readId=0,actionId=0
+const tested=ref<QuoteSourceProbe|null>(null)
+let disposed=false,version=0,readId=0,actionId=0
+// 旧后端不返回 can_manage 时按可维护处理。
+const canManage=computed(()=>state.value?.can_manage!==false)
 let pendingKind='',actionController:AbortController|undefined
 const requests=new Set<AbortController>()
 const labels:Record<string,string>={waiting_upgrade:'等待升级完成',stopped:'已停止',starting:'正在启动',connecting:'正在连接',subscribing:'订阅待确认',subscribed:'订阅已确认，等待行情',streaming:'已收到行情',retrying:'断线重试中',auth_failed:'认证失效',error:'采集失败'}
 function clearSecrets(){form.password=''}
-function when(value?:number|null){return value?new Date(value*1000).toLocaleString():'尚未收到'}
+function when(value?:number|null){return value?shanghaiDateTime(new Date(value*1000)):'尚未收到'}
 async function bounded<T>(call:(signal:AbortSignal)=>Promise<T>,controller=new AbortController()):Promise<T>{
   requests.add(controller)
   let deadline:ReturnType<typeof setTimeout>|undefined
@@ -41,7 +37,7 @@ async function refresh(quiet=false){
   loading.value=true
   const current=++readId,epoch=version
   try{
-    const response=await bounded(signal=>api.quoteSource(signal)) as unknown as {ok:boolean;data:SourceState;hint?:string}
+    const response=await bounded(signal=>api.quoteSource(signal))
     if(disposed || current!==readId || epoch!==version)return
     if(!response.ok || !response.data || Array.isArray(response.data))throw Error(response.hint||'行情配置读取失败')
     const changed=state.value && (state.value.revision!==response.data.revision || state.value.account!==response.data.account)
@@ -51,11 +47,11 @@ async function refresh(quiet=false){
     }
     state.value=response.data
     if(!quiet)error.value=''
-  }catch(e){if(!disposed && current===readId && epoch===version)error.value=e instanceof Error?e.message:'行情配置读取失败'}
+  }catch(e){if(!disposed && current===readId && epoch===version)error.value=e instanceof Error?e.message:'行情配置读取失败'; return false }
   finally{if(current===readId)loading.value=false}
 }
 async function act(kind:'save'|'test'|'start'|'stop'){
-  if(busy.value || !state.value || disposed)return
+  if(busy.value || !state.value || disposed || !canManage.value)return
   const current=++actionId
   ++version
   const controller=new AbortController();actionController=controller;pendingKind=kind
@@ -63,13 +59,13 @@ async function act(kind:'save'|'test'|'start'|'stop'){
   const body={...form,expected_revision:state.value.revision||''}
   try{
     if(kind==='test'){
-      const response=await bounded(signal=>api.testQuoteSource(body,signal),controller) as {ok:boolean;data?:Probe;hint?:string}
+      const response=await bounded(signal=>api.testQuoteSource(body,signal),controller)
       if(disposed || current!==actionId)return
       if(!response.ok || !response.data)throw Error(response.hint||'连接测试没有返回结果')
       tested.value=response.data
       notice.value='测试不会保存新凭据，也不会启动常驻采集。'
     }else{
-      const response=await bounded(signal=>kind==='save'?api.saveQuoteSource(body,signal):kind==='start'?api.startQuoteSource(body.expected_revision,signal):api.stopQuoteSource(signal),controller) as {ok:boolean;data?:SourceState;hint?:string}
+      const response=await bounded(signal=>kind==='save'?api.saveQuoteSource(body,signal):kind==='start'?api.startQuoteSource(body.expected_revision,signal):api.stopQuoteSource(signal),controller)
       if(disposed || current!==actionId)return
       if(!response.ok || !response.data)throw Error(response.hint||'行情操作未完成')
       ++version;state.value=response.data
@@ -79,8 +75,11 @@ async function act(kind:'save'|'test'|'start'|'stop'){
   }catch(e){if(!disposed && current===actionId)error.value=e instanceof Error?e.message:'行情操作失败'}
   finally{if(current===actionId){busy.value=false;pendingKind='';actionController=undefined}}
 }
-onMounted(()=>{void refresh();timer=window.setInterval(()=>void refresh(true),3000)})
-onBeforeUnmount(()=>{disposed=true;++actionId;++readId;if(timer)clearInterval(timer);for(const request of requests)request.abort();clearSecrets()})
+// 设置页各面板常驻挂载以保留未保存输入;只有当前面板且标签可见时轮询。
+const poll=useVisiblePoll(()=>refresh(true),()=>pollDelay({visibleMs:3000},{hidden:pageHidden(),active:props.active}))
+watch(()=>props.active,active=>{if(active)void poll.now();else poll.reschedule()})
+onMounted(()=>{void refresh();poll.start()})
+onBeforeUnmount(()=>{disposed=true;++actionId;++readId;poll.stop();for(const request of requests)request.abort();clearSecrets()})
 </script>
 <template>
   <section class="quote-source" aria-labelledby="inno-title" data-testid="inno-config">
@@ -95,18 +94,19 @@ onBeforeUnmount(()=>{disposed=true;++actionId;++readId;if(timer)clearInterval(ti
         <span>行情读取：{{ !state.reader_configured ? '未配置' : state.reader?.ok ? '正常' : '待就绪' }}</span>
       </div>
       <p>{{ state.note }}</p>
+      <p v-if="!canManage" role="status" data-testid="inno-readonly">仅配置维护者可修改</p>
       <p v-if="!state.reader_configured" class="warning">行情读取尚未接入。服务端须配置 XUNJIA_QUOTE_SOURCE=qb、QB_MYSQL_* 和 XUNJIA_QUOTE_CACHE；连接测试通过不等于行情已进入工作台。</p>
       <form @submit.prevent="act('save')" autocomplete="off">
-        <fieldset :disabled="busy || !!state.collector_active">
+        <fieldset :disabled="busy || !!state.collector_active || !canManage">
           <label>Innodealing 用户名<input v-model="form.account" name="inno-account" maxlength="256" autocomplete="off" /></label>
           <label>密码<input v-model="form.password" name="inno-password" type="password" autocomplete="new-password" :placeholder="state.password_set ? '已保存，留空不修改' : '填写 Innodealing 登录密码'" /></label>
         </fieldset>
         <p class="hint">用户名和密码只写入服务端受保护配置，不回显、不存入浏览器。保存时会登录并换取会话；会话失效后后台会自动重新登录。运行中修改凭据须先停止采集；测试新密码不会覆盖已保存配置。</p>
         <div class="controls settings-actions">
-          <button class="btn-primary" type="submit" :disabled="busy || !!state.collector_active" data-testid="inno-save">保存配置</button>
-          <button class="btn-ghost" type="button" :disabled="busy" @click="act('test')" data-testid="inno-test">测试连接</button>
-          <button class="btn-primary" type="button" :disabled="busy || !!state.collector_active || !state.configured || !state.reader_configured" @click="act('start')" data-testid="inno-start">启动采集</button>
-          <button class="btn-ghost" type="button" :disabled="busy || !state.collector_active" @click="act('stop')" data-testid="inno-stop">停止采集</button>
+          <button class="btn-primary" type="submit" :disabled="busy || !!state.collector_active || !canManage" data-testid="inno-save">保存配置</button>
+          <button class="btn-ghost" type="button" :disabled="busy || !canManage" @click="act('test')" data-testid="inno-test">测试连接</button>
+          <button class="btn-primary" type="button" :disabled="busy || !!state.collector_active || !state.configured || !state.reader_configured || !canManage" @click="act('start')" data-testid="inno-start">启动采集</button>
+          <button class="btn-ghost" type="button" :disabled="busy || !state.collector_active || !canManage" @click="act('stop')" data-testid="inno-stop">停止采集</button>
           <button class="btn-ghost" type="button" :disabled="loading" @click="refresh()">刷新行情状态</button>
         </div>
       </form>

@@ -117,18 +117,26 @@ def main_env(mount,layout,tmp_path,monkeypatch):
     proc=tmp_path/'proc';(proc/'424242').mkdir(parents=True)
     (proc/'424242/cmdline').write_bytes((str(binary)+'\0-c\0'+str(layout.config/'nginx.conf')+'\0').encode())
     expected={'version':'synthetic-fixed-version','source_hash':'a'*64}
-    installed=tmp_path/'installed.json';installed.write_text(json.dumps(expected))
-    mapping={'/etc/nginx':layout.config,'/run/nginx.pid':pidfile,'/proc':proc,
-             '/home/xunjia/app/frontend/dist/assets/build-version.json':installed,'/home/xunjia/state/nginx-mount':layout.backup}
+    prefix=layout.backup.parent.parent
+    installed=prefix/'app/frontend/dist/assets/build-version.json'
+    installed.parent.mkdir(parents=True);installed.write_text(json.dumps(expected))
+    mapping={'/etc/nginx':layout.config,'/run/nginx.pid':pidfile,'/proc':proc}
     def safe_path(value,*parts):
         return Path(mapping.get(str(value),value),*parts)
     monkeypatch.setattr(mount,'Path',safe_path)
     monkeypatch.setattr(mount,'__file__',str(layout.snippets/'mount_xunjia.py'))
     monkeypatch.setattr(mount.os,'geteuid',lambda:0)
-    monkeypatch.setattr(mount.os,'readlink',lambda path:str(binary) if path==proc/'424242/exe' else pytest.fail('unexpected readlink'))
+    real_readlink=mount.os.readlink
+    def readlink(path):
+        if path==proc/'424242/exe':return str(binary)
+        # Only the synthetic process table is guarded; pytest itself may resolve its own symlinks.
+        if str(path).startswith(str(proc)):pytest.fail('unexpected readlink')
+        return real_readlink(path)
+    monkeypatch.setattr(mount.os,'readlink',readlink)
     monkeypatch.setattr(mount.shutil,'which',lambda name:str(binary) if name=='nginx' else None)
     monkeypatch.setitem(sys.modules,'common',SimpleNamespace(verify_bundle=lambda root:{'frontend_build':dict(expected)}))
-    monkeypatch.setattr(sys,'argv',['mount_xunjia.py','--apply'])
+    argv=['mount_xunjia.py','--prefix',str(prefix)]
+    monkeypatch.setattr(sys,'argv',argv+['--apply'])
     calls=[]
     monkeypatch.setattr(mount,'nginx_run',lambda binary,main,op:calls.append(op))
     state={'prefix':dict(expected),'backend':dict(expected),'ticks':0}
@@ -139,11 +147,12 @@ def main_env(mount,layout,tmp_path,monkeypatch):
         state['ticks']+=seconds
         if state['ticks']>20:raise RuntimeError('INDEPENDENT_BOUND_GUARD')
     monkeypatch.setattr(mount.time,'sleep',sleep)
-    return SimpleNamespace(**vars(layout),state=state,calls=calls,proc=proc,binary=binary,expected=expected)
+    return SimpleNamespace(**vars(layout),state=state,calls=calls,proc=proc,binary=binary,expected=expected,
+                           installed=installed,argv=argv)
 
 
 def test_check_only_never_runs_nginx_or_http(mount,main_env,monkeypatch,capsys):
-    monkeypatch.setattr(sys,'argv',['mount_xunjia.py'])
+    monkeypatch.setattr(sys,'argv',main_env.argv)
     before=snapshot(main_env)
     mount.main()
     assert json.loads(capsys.readouterr().out)['status']=='CHECK_ONLY'
@@ -192,9 +201,8 @@ def test_bundle_verification_failure_prevents_any_runtime_or_write(mount,main_en
     assert snapshot(main_env)==before and not main_env.calls and not main_env.backup.exists()
 
 
-def test_installed_frontend_source_mismatch_prevents_any_runtime_or_write(mount,main_env,tmp_path):
-    installed=tmp_path/'installed.json'
-    installed.write_text(json.dumps({**main_env.expected,'source_hash':'c'*64}))
+def test_installed_frontend_source_mismatch_prevents_any_runtime_or_write(mount,main_env):
+    main_env.installed.write_text(json.dumps({**main_env.expected,'source_hash':'c'*64}))
     before=snapshot(main_env)
     with pytest.raises(mount.MountError,match='INSTALL_THIS_FRONTEND_BEFORE_MOUNTING'):
         mount.main()

@@ -10,9 +10,9 @@ from relay.file_gateway import FileGatewayClient, FileGatewayError, GatewayAuth
 from relay.file_gateway_connection import connection_client, resolve_tls_files, TLS_FIELDS
 from relay.gateway_paths import CONTRACT, InstitutionKeys, account_paths, HISTORY_SECONDS
 from relay.institution_codec import InstitutionCodec, retarget
-from relay.protocol import Codec, EnvelopeExpired, EnvelopeRejected, ProtocolError, canonical, digest, envelope, result, token
+from relay.protocol import Codec, EnvelopeNotReady, EnvelopeRejected, ProtocolError, canonical, digest, envelope, result, token
 from .file_gateway_transport import FileGatewayTransport, require_collector_ready
-from .receiver_ledger import ContextShapeError, _replica_locked, ReplicaExpired
+from .receiver_ledger import ContextShapeError, replica_locked, ReplicaExpired
 
 class InstitutionTransport(FileGatewayTransport):
     def __init__(self, binding, inbound, outbound, path, *, role, institution_owner, clock=time.time, channel=None):
@@ -42,6 +42,67 @@ class InstitutionTransport(FileGatewayTransport):
                 file_key TEXT NOT NULL,recovered_at REAL NOT NULL,
                 PRIMARY KEY(scope,id,fingerprint,blob_sha256))""")
 
+        self._wire_key_tag=hashlib.sha256(b'institution-wire-v1'+binding.sign_key).hexdigest() if role=='collector' else None
+        self._wire_event_floor=self._collector_wire_epoch() if self._wire_key_tag else 0
+
+    def _collector_wire_epoch(self):
+        """Retain native event numbering and freeze transport attempts signed with former keys."""
+        scope=self.store.scope
+        key_tag=self._wire_key_tag
+        wire_tables=('tx_packet','tx_publication','tx_outbox','tx_message','tx_source','tx_cursor',
+                     'fg_upload','fg_download','ip_delivery','ip_ack','ip_recovery')
+        with self.store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('CREATE TABLE IF NOT EXISTS ip_wire_key(scope TEXT PRIMARY KEY,tag TEXT NOT NULL,event_floor INTEGER NOT NULL)')
+            old=db.execute('SELECT tag,event_floor FROM ip_wire_key WHERE scope=?',(scope,)).fetchone()
+            if old and old['tag']==key_tag:
+                return old['event_floor']
+            if old is None:
+                # Existing installations have no key tag. Authenticate their stored packet
+                # bytes once before treating outstanding old publications as current.
+                confirmed=False
+                packets=db.execute('SELECT blob FROM tx_packet WHERE scope=? AND length(blob)>0',(scope,))
+                for packet in packets:
+                    try:self.codec._authenticated(bytes(packet['blob']))
+                    except EnvelopeRejected:
+                        confirmed=False
+                        break
+                    confirmed=True
+                has_attempts=any(db.execute(f'SELECT 1 FROM {name} WHERE scope=? LIMIT 1',(scope,)).fetchone()
+                                 for name in wire_tables)
+                rotate=has_attempts and not confirmed
+            else:
+                rotate=True
+            floor=0
+            if rotate:
+                archived=scope+':retired:'+uuid.uuid4().hex
+                for table in wire_tables:
+                    db.execute(f'UPDATE {table} SET scope=? WHERE scope=?',(archived,scope))
+                # Preserve the native sequence, fingerprints and receipt guard across key changes.
+                floor=db.execute('SELECT COALESCE(MAX(seq),0) FROM tx_event WHERE scope=?',(scope,)).fetchone()[0]
+                db.execute('UPDATE tx_event_route SET uploaded=2 WHERE scope=? AND uploaded=0',(scope,))
+            db.execute('INSERT OR REPLACE INTO ip_wire_key VALUES(?,?,?)',(scope,key_tag,floor))
+            return floor
+
+    def _check_wire_key(self):
+        if self._wire_key_tag:
+            with self.store.db() as db:
+                key=db.execute('SELECT tag FROM ip_wire_key WHERE scope=?',(self.store.scope,)).fetchone()
+            if not key or key[0]!=self._wire_key_tag:
+                raise ProtocolError('INSTITUTION_WIRE_KEY_CHANGED')
+
+    def queue_event(self,event,*,routes=None,control=None):
+        self._check_wire_key()
+        if self._wire_event_floor:
+            with self.store.db() as db:
+                old=db.execute('SELECT seq FROM tx_event WHERE scope=? AND id=? AND seq<=?',
+                               (self.store.scope,event.get('event_id'),self._wire_event_floor)).fetchone()
+            if old:
+                # A crash may re-deliver a pre-rotation native event to this host. Prove
+                # its identity and return its original sequence without re-uploading.
+                return self.store.event(event,control)['source_seq']
+        return super().queue_event(event,routes=routes,control=control)
+
     @classmethod
     def from_institution_config(cls, binding, config, path, *, role, config_dir, channel=None):
         allowed = {"contract","base_url","auth_file","hostname","addresses",*TLS_FIELDS}
@@ -61,6 +122,7 @@ class InstitutionTransport(FileGatewayTransport):
         return cls(binding, up if role == "service" else down, down if role == "service" else up, path, role=role, institution_owner=keys.owner_id, channel=channel)
 
     def _require_ready(self):
+        self._check_wire_key()
         require_collector_ready(self.readiness_guard)
 
     def _fingerprint(self, data):
@@ -70,8 +132,9 @@ class InstitutionTransport(FileGatewayTransport):
     def _safe_retry(self, data):
         return data["kind"] in ("event","receipt") or (data["kind"] == "manifest" and data["payload"].get("op") != "data_ack")
 
-    @_replica_locked
+    @replica_locked
     def _publish(self, data, blob):
+        self._check_wire_key()
         require_collector_ready(self.publication_guard)
         if data["kind"] in ("receipt", "session_reset_ack") or (
                 data["kind"] == "manifest" and data["payload"].get("op") == "data_ack"):
@@ -131,7 +194,7 @@ class InstitutionTransport(FileGatewayTransport):
         self.store.ack(source_token, db=db, reason=reason)
         self._require_ready()
 
-    @_replica_locked
+    @replica_locked
     def _stage_downloads(self):
         self._require_ready()
         with self.store.db() as db:
@@ -142,7 +205,7 @@ class InstitutionTransport(FileGatewayTransport):
             try:
                 if not row['blob'] or self.store.blob_expired(row['blob']):continue
                 data = self.codec.unpack(bytes(row["blob"]))
-            except EnvelopeRejected:
+            except (EnvelopeRejected, EnvelopeNotReady):
                 continue
             with self.store.db() as db:
                 saved = db.execute("SELECT acked,data FROM tx_message WHERE scope=? AND kind=? AND id=?", (self.store.scope,data["kind"],data["message_id"])).fetchone()
@@ -155,17 +218,12 @@ class InstitutionTransport(FileGatewayTransport):
         # Staging authenticates the bytes, but a manifest may expire while a
         # handler is unavailable. Only retire this control; commands still use
         # the Bridge's existing expiry and native-outcome settlement path.
-        for row in self.store.pending(self.stream):
-            if row["kind"] != "manifest":
-                continue
-            try:
-                self.codec._validate(row["envelope"])
-            except EnvelopeExpired:
-                self.ack(row["source_token"], reason="ENVELOPE_EXPIRED")
+        self._admit([row for row in self.store.pending(self.stream) if row["kind"] == "manifest"])
         return super()._poll_pending(limit, control_intake)
 
-    @_replica_locked
+    @replica_locked
     def publish_manifest(self, payload, *, message_id=None, retained_media_refs=()):
+        self._check_wire_key()
         if not isinstance(payload,dict) or payload.get("contract") != CONTRACT: raise ProtocolError("PATH_MANIFEST_CONTRACT_REQUIRED")
         if message_id is None and payload.get("op") in ("activate_context","context_ready"):
             message_id = "ip-context-" + digest(payload)
@@ -225,7 +283,7 @@ class InstitutionTransport(FileGatewayTransport):
                 db.execute("UPDATE ip_delivery SET acked=1 WHERE scope=? AND id=? AND fingerprint=?",(self.store.scope,item["id"],item["fingerprint"]))
             self._require_ready()
 
-    @_replica_locked
+    @replica_locked
     def retry_data(self, limit=4):
         self._require_ready()
         if type(limit) is not int or not 1 <= limit <= 4:

@@ -92,9 +92,10 @@ def test_index_capsule_migrates_after_real_stop_boundary_before_switch(tmp_path,
         if failure:
             raise ValueError('PHYSICAL_INDEX_OUTCOME_UNKNOWN_RETRY_CHECK_FIRST')
         return {'status': 'MIGRATION_VERIFIED', 'ddl_executed': True}
-    def install():
+    def install(*, on_stopped):
         try:
             ctl.service.stop()
+            on_stopped()
             events.append('switch')
             ctl.service.start()
             return {'release_id': 'new'}
@@ -214,10 +215,16 @@ def test_readonly_preflight_then_verified_apply_and_repeat_execute_one_additive_
 def test_lost_ddl_ack_never_replays_and_only_verified_index_resolves_unknown(database, failure):
     prefix, db, connect = database
     db.failure = failure
-    with pytest.raises(ValueError, match='OUTCOME_UNKNOWN'):
-        migration.run(prefix, apply=True, connect=connect)
     journal = prefix / 'deployments/physical-thread-index/journal.json'
-    assert json.loads(journal.read_text())['status'] == 'UNKNOWN'
+    if failure == 'before-ddl':
+        with pytest.raises(ValueError, match='OUTCOME_UNKNOWN'):
+            migration.run(prefix, apply=True, connect=connect)
+        assert json.loads(journal.read_text())['status'] == 'UNKNOWN'
+    else:
+        # A fresh session proves the index landed; the lost ACK is not an unknown outcome.
+        report = migration.run(prefix, apply=True, connect=connect)
+        assert report['status'] == 'MIGRATION_VERIFIED' and report['verified_after_failure'] is True
+        assert json.loads(journal.read_text())['status'] == 'VERIFIED'
     assert db.ddl == [migration.DDL]
     db.failure = None
     if failure == 'before-ddl':

@@ -118,6 +118,17 @@ def test_database_gate_precedes_install_and_service_is_restored_on_failure(chang
     old, new, output = change
     write(new, 'deploy/incremental_database.py', Path(db.__file__).read_bytes())
     seal(new, 'target-release')
+    from hashlib import sha256
+    import json
+    import re
+    metadata = json.loads((new / 'VERSION.json').read_bytes())
+    metadata['rollback_compatible_builds'] = [json.loads((old / 'VERSION.json').read_bytes())['build_id']]
+    (new / 'VERSION.json').write_text(json.dumps(metadata))
+    sums = new / 'SHA256SUMS.txt'
+    digest = sha256((new / 'VERSION.json').read_bytes()).hexdigest()
+    lines, matched = re.subn(r'(?m)^[a-f0-9]{64}  VERSION\.json$', digest + '  VERSION.json', sums.read_text())
+    assert matched == 1
+    sums.write_text(lines)
     builder.build([old], new, output, automatic_reply_migration=True)
     capsule = load(output)
     case = SimpleNamespace(module=capsule, old=old, root=output.parent)

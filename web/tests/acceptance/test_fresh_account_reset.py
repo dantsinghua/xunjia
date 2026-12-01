@@ -78,24 +78,34 @@ def test_ui_account_switch_retains_unknown_and_isolates_old_conversation_without
     assert [call for call in seen if call[0]!='GET']==[('POST','/api/im/binding/select')]
 
 
-def test_ui_replacing_connection_clears_old_selection_and_requests_new_selection(ui,selection):
+def test_browser_refuses_new_gateway_without_server_credentials_and_preserves_binding(ui,selection):
     page,base,*_=ui;s=selection;group,member,thread=seed_command(s)
-    before=facts(s,thread)
+
+
     with s['repository'].write(OWNER) as tx:tx.execute('UPDATE xj2_owner SET send_allowed=1 WHERE owner_id=?',(OWNER,))
+    before=facts(s,thread)
+    before_binding = s['repository'].binding_for(OWNER)
     seen=connect(page,s['api']);page.goto(base+'/#/link')
     page.locator('#settings-nav-account').click()
     expect(page.get_by_test_id('collector-current')).to_contain_text('account-a')
     page.locator('#settings-nav-transfer').click()
     page.locator('[name=mq-base-url]').fill('https://new-configuration.invalid')
-    page.get_by_test_id('mq-save').click()
-    expect(page.get_by_test_id('collector-current')).to_have_count(0)
-    expect(page.get_by_test_id('mq-config')).to_contain_text('已更新配置并归档旧工作区')
-    expect(page.get_by_test_id('mq-config')).to_contain_text('历史事实和待核对记录保留')
-    assert s['repository'].binding_for(OWNER) is None
-    assert s['app'].state.transport.adapters=={}
-    assert_retired(page,s,group,member,thread,before)
-    assert [call for call in seen if call[0]!='GET']==[
-        ('PUT','/api/im/mq-config'),('POST','/api/im/catalog/refresh')]
+    expect(page.get_by_test_id('mq-save')).to_be_disabled()
+    expect(page.get_by_test_id('mq-test')).to_be_disabled()
+    expect(page.get_by_test_id('mq-config')).to_contain_text('运维')
+    assert before_binding is not None
+    after_binding = s['repository'].binding_for(OWNER)
+
+    assert after_binding == before_binding
+    assert facts(s, thread) == before
+    assert [call for call in seen if call[0] != 'GET'] == []
+
+
+
+
+
+
+
 
 
 def test_ui_offline_read_is_available_and_keeps_same_binding_and_unknown(ui,selection):

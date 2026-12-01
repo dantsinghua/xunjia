@@ -56,8 +56,6 @@ def source_row(index, *, bid=2.10, ofr=2.20, broker=2, valuation=2.15, when=None
 def market(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "_conn", None)
     connection = db.init_db(path=str(tmp_path / "quotes.db"))
-    monkeypatch.setattr(qb_source, "DIRTY", set())
-    monkeypatch.setattr(qb_source, "INTENT", {})
     monkeypatch.setattr(qb_source, "REPLAY", 0)
     source = qb_source.QBSource()
     source.dict = {100: ("000100.IB", "合成债券")}

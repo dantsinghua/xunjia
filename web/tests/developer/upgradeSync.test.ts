@@ -131,7 +131,7 @@ test('upgrade GET and POST keep auth, empty request body and application subpath
   assert.deepEqual(calls.map(call => call.url), ['/xunjia/api/system/upgrade', '/xunjia/api/system/upgrade'])
   for (const call of calls) {
     assert.equal(new Headers(call.init?.headers).get('Authorization'), 'Bearer synthetic-upgrade-token')
-    assert.equal(new Headers(call.init?.headers).get('X-Auth-Token'), 'synthetic-upgrade-token')
+    assert.equal(new Headers(call.init?.headers).get('X-Auth-Token'), null)
   }
   assert.equal(calls[1].init?.method, 'POST')
   assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {})

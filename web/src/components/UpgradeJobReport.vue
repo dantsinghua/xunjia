@@ -1,16 +1,19 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { UpgradeDiagnostics, UpgradeJobState, UpgradeSyncStatus } from '../api'
+import { shanghaiStamp } from '../lib/format'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   state: UpgradeSyncStatus
   unknown: boolean
   diagnostics: UpgradeDiagnostics | null
+  /** 非操作员不展示诊断入口与相关引导 */
+  diagnosticsVisible?: boolean
   diagnosticsOpen: boolean
   diagnosticsLoading: boolean
   diagnosticsError: string
   logError: string
-}>()
+}>(), { diagnosticsVisible: true })
 
 // 阶段、恢复提示和时间线只依赖服务端快照；读取、恢复及提交锁由设置页维护。
 const labels: Record<UpgradeJobState, string> = {
@@ -27,6 +30,7 @@ const phaseLabels: Record<string, string> = {
 }
 function phaseLabel(phase: string) { return phaseLabels[phase] || '状态待核对' }
 const detail = computed(() => props.state.job?.detail)
+const support = computed(() => props.diagnosticsVisible ? '请下载诊断日志并联系技术支持' : '请联系升级操作员处理')
 const recovery = computed(() => {
   const job = props.state.job
   const phase = job?.recovery
@@ -37,17 +41,17 @@ const recovery = computed(() => {
 
   const rollback = detail.value?.rollback
   if (rollback === 'running') return { stage: '升级失败，正在恢复旧版', message: '正在自动恢复升级前版本，请等待恢复结果。' }
-  if (rollback === 'failed') return { stage: '升级失败，自动恢复失败', message: '自动恢复未通过检查，请下载诊断日志并联系技术支持。' }
+  if (rollback === 'failed') return { stage: '升级失败，自动恢复失败', message: `自动恢复未通过检查，${support.value}。` }
   if (rollback === 'restored') {
-    let message = '已回退到升级前版本，服务健康状态尚待确认。请查看诊断记录。'
-    if (detail.value?.health === 'failed') message = '已回退到升级前版本，但旧版服务健康检查未通过，请下载诊断日志并联系技术支持。'
-    if (detail.value?.health === 'ready') message = '已回退到升级前版本，旧版服务健康检查通过。可继续使用旧版，并下载诊断日志交给技术支持。'
+    let message = '已回退到升级前版本，服务健康状态尚待确认。' + (props.diagnosticsVisible ? '请查看诊断记录。' : '请联系升级操作员核对。')
+    if (detail.value?.health === 'failed') message = `已回退到升级前版本，但旧版服务健康检查未通过，${support.value}。`
+    if (detail.value?.health === 'ready') message = props.diagnosticsVisible ? '已回退到升级前版本，旧版服务健康检查通过。可继续使用旧版，并下载诊断日志交给技术支持。' : '已回退到升级前版本，旧版服务健康检查通过，可继续使用旧版。'
     return { stage: '升级失败，已回退旧版', message }
   }
   const stage = job ? labels[job.state] || '状态待确认' : '尚无升级任务'
-  return { stage, message: rollback === 'unknown' ? '旧版恢复结果尚未确认，请查看诊断记录，等待结果核对。' : '' }
+  return { stage, message: rollback === 'unknown' ? `旧版恢复结果尚未确认，${props.diagnosticsVisible ? '请查看诊断记录，' : ''}等待结果核对。` : '' }
 })
-function when(value?: number) { return value ? new Date(value * 1000).toLocaleString() : '尚无记录' }
+function when(value?: number) { return shanghaiStamp(value, '尚无记录') }
 </script>
 
 <template>
@@ -65,9 +69,9 @@ function when(value?: number) { return value ? new Date(value * 1000).toLocaleSt
   <p v-if="state.hint">{{ state.hint }}</p>
   <p v-if="!state.enabled" class="warning">升级通道尚未启用，请联系运维完成配置。</p>
   <p v-else-if="!state.can_upgrade">当前暂不能执行升级，请查看后台返回的状态提示。</p>
-  <p v-if="unknown" class="warning" role="status">升级结果尚未确认，已暂停再次同步。可查看诊断或下载日志交给技术支持，系统不会重复下载或安装。</p>
+  <p v-if="unknown" class="warning" role="status">升级结果尚未确认，已暂停再次同步。{{ diagnosticsVisible ? '可查看诊断或下载日志交给技术支持' : '请联系升级操作员核对' }}，系统不会重复下载或安装。</p>
   <p v-if="state.job?.state === 'succeeded'">升级已完成，可刷新页面加载新版本。</p>
-  <div v-if="state.job" class="diagnostics" data-testid="upgrade-diagnostics">
+  <div v-if="state.job && diagnosticsVisible" class="diagnostics" data-testid="upgrade-diagnostics">
     <p v-if="logError" role="alert" class="error">{{ logError }}</p>
     <div v-if="diagnosticsOpen" id="upgrade-timeline" :aria-busy="diagnosticsLoading">
       <p>这里展示已脱敏的升级阶段和结果，可直接下载日志交给技术支持。</p>

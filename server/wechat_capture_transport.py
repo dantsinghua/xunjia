@@ -6,7 +6,7 @@ import hashlib
 from relay.gateway_paths import HISTORY_SECONDS
 from relay.protocol import ProtocolError
 from .institution_transport import InstitutionTransport
-from .receiver_ledger import _replica_locked
+from .receiver_ledger import replica_locked
 
 
 class CaptureTransport(InstitutionTransport):
@@ -25,7 +25,7 @@ class CaptureTransport(InstitutionTransport):
             raise ProtocolError("CAPTURE_PUBLICATION_NOT_AUTHORIZED")
         return super()._publish(data, blob)
 
-    @_replica_locked
+    @replica_locked
     def retry_data(self, limit=4):
         # Preserve the existing immutable-data retry contract, but recheck the
         # current grant/lease for each packet instead of replaying retired scope.

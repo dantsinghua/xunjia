@@ -7,8 +7,9 @@ import zhCN from 'ant-design-vue/es/locale/zh_CN'
 import { useRoute, useRouter } from 'vue-router'
 import { antdTheme } from './theme'
 import { clearImState, imBoundAccount, setImBinding } from './lib/imLink'
-import { authToken, requestJson, setAuthToken, setAuthUserId } from './lib/http'
+import { AUTH_TOKEN_KEY, authToken, requestJson, revokeAuthToken, setAuthToken, setAuthUserId } from './lib/http'
 import { appPath } from './lib/appBase'
+import { shanghaiDateTime } from './lib/format'
 
 import LoginGate from "./components/LoginGate.vue"
 import { consumeSsoLocation, type SsoProof } from "./lib/sso"
@@ -22,8 +23,10 @@ const authError = ref('')
 const identity = ref<{user_id:string;display_name:string;account_uid:string|null;binding:unknown}|null>(null)
 provide('authenticatedDisplayName', computed(() => identity.value?.display_name?.trim() || ''))
 provide('authenticatedUserId', computed(() => identity.value?.user_id || ''))
+// 登录进行中又收到 storage 变化或重试:不丢弃,当前一轮结束后按最新一次参数重跑。
+let queuedAuth: { provided?: SsoProof; destination?: string } | null = null
 async function authenticate(provided?: SsoProof, destination?: string) {
-  if (authBusy.value) return
+  if (authBusy.value) { queuedAuth = { provided, destination }; return }
   authBusy.value = true; authReady.value = false; authError.value = ""
   let fromPortal = false
   try {
@@ -49,14 +52,20 @@ async function authenticate(provided?: SsoProof, destination?: string) {
   } catch (e) {
     identity.value = null; clearImState(); setAuthUserId(""); portalFailure.value = fromPortal
     authError.value = e instanceof Error ? e.message : "登录失败"
-  } finally { authBusy.value = false }
+  } finally {
+    authBusy.value = false
+    const next = queuedAuth; queuedAuth = null
+    if (next) void authenticate(next.provided, next.destination)
+  }
 }
 function expired() { clearImState(); setAuthUserId(""); authReady.value = false; identity.value = null; authError.value = "登录已失效，请重新登录或从门户进入" }
 function logout() {
+  void revokeAuthToken()
   clearImState(); setAuthToken(""); setAuthUserId(""); identity.value = null; authReady.value = false; portalFailure.value = false; authError.value = ""
 }
 
-function storageChanged(event: StorageEvent) { if (event.key === 'xj_auth_token') { expired(); void authenticate() } }
+// key 为 null 表示其他标签执行了 localStorage.clear()。
+function storageChanged(event: StorageEvent) { if (event.key === AUTH_TOKEN_KEY || event.key === null) { expired(); void authenticate() } }
 
 const now = ref('')
 let timer: number | undefined
@@ -69,10 +78,7 @@ const NAVS = [
 ]
 const activePath = computed(() => route.path)
 
-function tick() {
-  const d = new Date(), p = (n: number) => String(n).padStart(2, '0')
-  now.value = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
-}
+function tick() { now.value = shanghaiDateTime() }
 onMounted(() => { tick(); timer = window.setInterval(tick, 1000); window.addEventListener('xj-auth-expired', expired); window.addEventListener('storage', storageChanged); void authenticate() })
 onBeforeUnmount(() => { if (timer) clearInterval(timer); window.removeEventListener('xj-auth-expired', expired); window.removeEventListener('storage', storageChanged) })
 </script>
