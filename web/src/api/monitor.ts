@@ -14,7 +14,7 @@ export function emptySummary(): ReturnType<typeof normSummary> {
   }
 }
 
-const STAGE_STEP: Record<string, number> = { 待询价: 0, 询价中: 1, 还价中: 1, 已报价: 1, 挂起: 1, 已暂停: 0, 转人工: 2, 待人工确认: 2, 已成交: 2 }
+const STAGE_STEP: Record<string, number> = { 待询价: 0, 询价中: 1, 询价失败: 0, 询价完成: 2 }
 
 function projectCpBond(b: Dict) {
   const stage = textOr(b.stage ?? b.quote ?? b.phase ?? b.state, '—')

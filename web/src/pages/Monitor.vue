@@ -492,12 +492,12 @@ function onJump(cpId: string, bondName: string) {
       <aside class="panel bond-panel">
         <div class="panel-hd"><b>当前在聊债券</b><span class="cnt">{{ currentBonds.length }} 只</span></div>
         <details v-if="resumableBonds.length" class="resume-menu" data-testid="paused-bond-actions">
-          <summary>{{ resumableBonds.some(b => b.stage === '待人工确认') ? '待人工确认 / 恢复本券' : '恢复本券' }}</summary>
+          <summary>恢复本券</summary>
           <button v-for="b in resumableBonds" :key="b.sessionId" class="rba" type="button"
-            :disabled="bondControlBusy(b)" @click="toggleBondNegotiation(b)">{{ b.name }} · {{ b.stage === '待人工确认' ? '待人工确认 · 交回机器' : '恢复本券' }}</button>
+            :disabled="bondControlBusy(b)" @click="toggleBondNegotiation(b)">{{ b.name }} · 恢复本券</button>
         </details>
         <div class="panel-body">
-          <p v-if="!currentBonds.length" class="empty-real" data-testid="current-bonds-empty">今日暂无询价中债券，历史消息及识券结果仍保留在对话中。</p>
+          <p v-if="!currentBonds.length" class="empty-real" data-testid="current-bonds-empty">暂无询价中的债券，历史消息及识券结果仍保留在对话中。</p>
           <div v-for="b in currentBonds" :key="b.sessionId || b.code" class="rb-card" :class="{ act: b.code === activeBond }">
             <div class="rb-hd" @click="toggleBond(b.code || '')">
               <span class="rb-name mono" @click.stop="openBondModal(b.code || '')">{{ b.name }}</span>
@@ -505,9 +505,10 @@ function onJump(cpId: string, bondName: string) {
               <svg class="caret" :style="{ transform: `rotate(${openBonds[b.code || ''] ? 180 : 0}deg)` }" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#8A7F76" stroke-width="2.4" stroke-linecap="round"><path d="M6 9l6 6 6-6" /></svg>
             </div>
             <div v-if="openBonds[b.code || '']" class="rb-body">
+              <p v-if="b.memberSendAllowed === false || b.groupSendAllowed === false" class="analysis-note" data-testid="sending-paused">自动回复已暂停；接收与解析继续。恢复相应发送开关后继续谈价。</p>
               <p v-if="b.analysisPending" class="analysis-note" data-testid="analysis-pending">新原文解析中；以下仍是最近已确认的结构化事实。</p>
               <p v-if="b.responseState === 'NO_RESPONSE' || b.responseState === 'UNRESPONSIVE'" class="analysis-note">对手一小时未响应；不代表最终实价或确认成交。</p>
-              <p v-if="b.pendingCommandId" class="analysis-note" data-testid="command-state">{{ b.commandState === 'UNKNOWN' ? '结果未知，仅等待对账，不自动重发' : '发送处理中，等待原生回执' }} · <span class="mono">{{ b.pendingCommandId }}</span></p>
+              <p v-if="b.pendingCommandId" class="analysis-note" data-testid="command-state">{{ b.commandState === 'UNKNOWN' ? '该条消息的发送回执待确认' : '该条消息正在发送' }} · <span class="mono">{{ b.pendingCommandId }}</span></p>
               <!-- 三步进度 -->
               <div class="steps">
                 <div class="steps-line" />
@@ -539,7 +540,7 @@ function onJump(cpId: string, bondName: string) {
                   :disabled="!b.sessionId || b.memberSendAllowed == null || bondControlBusy(b) || (b.memberSendAllowed === false && b.groupState === 'HANDOFF')"
                   :title="b.memberSendAllowed === false ? '沿用本券原会话、报价及谈价进度；不重发旧指令' : '只暂停与当前对手的本券谈价，其他债券和对手不受影响'"
                   @click="toggleBondNegotiation(b)">{{ bondControlBusy(b) ? '正在更新…' : b.memberSendAllowed === false ? '恢复本券' : '放弃本轮' }}</button>
-                <button v-if="b.sessionId" class="rba" :disabled="!['已暂停','已放弃'].includes(b.stage)" @click="archiveSession(b.sessionId)">归档此会话</button>
+                <button v-if="b.sessionId" class="rba" :disabled="b.groupSendAllowed !== false" @click="archiveSession(b.sessionId)">归档此会话</button>
               </div>
               <p class="rb-confirm">放弃/恢复仅作用于当前对手的本券，保留原会话、报价和谈价进度；主动撤价停止该券组发送。接收与分析继续，其他债券不受影响。</p>
             </div>

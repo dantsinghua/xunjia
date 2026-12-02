@@ -416,8 +416,8 @@ def native_evidence(run_dir, source, all_attempts):
         if version == 2:
             trace = attempt['request_trace_id']
             need(entry.get('request_trace_id') == trace, 'NATIVE_REQUEST_TRACE_MISMATCH')
-            expected_query = ('Execute the current versioned '+attempt['stage']+
-                ' stage and return its JSON contract. [xunjia_recovery_trace='+trace+']')
+            from server.negotiation.chatflow import stage_query
+            expected_query = stage_query(attempt['stage'], parse(request['context_json']))+' [xunjia_recovery_trace='+trace+']'
             need(request.get('sys.query') == expected_query, 'NATIVE_QUERY_TRACE_MISMATCH')
             indexes = [node.get('index') for node in nodes]
             need(all(type(index) is int and index >= 0 for index in indexes) and

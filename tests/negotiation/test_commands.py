@@ -58,7 +58,7 @@ def test_at_most_one_parallel_claim_gets_the_native_execution_envelope(world):
     with ThreadPoolExecutor(max_workers=5) as pool:
         values=list(pool.map(claim,range(5)))
     assert sum(v is not None for v in values)==1
-def test_unknown_receipt_blocks_send_but_does_not_block_analysis(world):
+def test_new_analyzed_inbound_authorizes_distinct_reply_without_resolving_unknown(world):
     g,m,t=world.make()
     cid=world.queue(m)['command_id']
     assert world.commands.claim(world.owner,cid)
@@ -66,8 +66,10 @@ def test_unknown_receipt_blocks_send_but_does_not_block_analysis(world):
     world.quote(m,t,price='3.15',volume='500')
     assert world.store.quote(world.owner,m,'ofr').price.value=='3.15'
     assert world.commands.get(world.owner,cid)['state']=='UNKNOWN'
-    denied=world.queue(m)
-    assert denied['state']=='REJECTED' and denied['error']['reason']=='MEMBER_HAS_PENDING_COMMAND'
+    accepted=world.queue(m)
+    assert accepted['state']=='QUEUED' and accepted['command_id']!=cid
+    assert world.commands.get(world.owner,cid)['state']=='UNKNOWN'
+    assert world.commands.claim(world.owner,cid) is None
 @pytest.mark.parametrize('terminal',['FAILED','CANCELLED'])
 def test_definite_failure_or_cancel_releases_only_its_pending_reference(world,terminal):
     g,m,t=world.make()

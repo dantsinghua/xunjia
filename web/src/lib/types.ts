@@ -1,7 +1,7 @@
 import type { ProjectedBond } from '../api/bondRows'
 import type { ProjectedCpBond } from '../api/monitor'
 /** 工作台业务DTO与未保存表单的建议初始值。这里不生成行情或业务结果。 */
-export type BondStatus = '待询价' | '询价中' | '待回执' | '发送失败' | '转人工' | '已报价' | '还价中' | '待人工确认' | '已成交' | '已暂停' | '未成交' | '已撤价' | '已放弃' | '待核对' | '停止中'
+export type BondStatus = '待询价' | '询价中' | '询价失败' | '询价完成'
 
 export interface QtColumn { key: string; label: string; tag: string }
 // Project fields in their declaration order, including optional client-side metadata.

@@ -13,12 +13,14 @@ from relay.protocol import Codec,envelope,ProtocolError
 from server.app import create_app
 from server.auth import AuthConfig,AuthUser
 from server.quote_control import QuoteControl
-from tests.institution_test_support import build_harness,BASE,YAML,AUTH,OWNER
+from tests.institution_test_support import build_harness,BASE,YAML,AUTH,OWNER,select_and_wait,selection_readback
 from tests.tls_material import tls_config
 
 @pytest.fixture
 def bootstrap(tmp_path,monkeypatch):
     s=build_harness(tmp_path,monkeypatch,configured=False,selected=False)
+    from tests.institution_test_support import enable_control_peer
+    enable_control_peer(s)
     try:yield s
     finally:s['stack'].close()
 
@@ -34,9 +36,9 @@ def discover(s):
     return response.json()['data']
 
 def select(s,wb='wb-a',uid='account-a',version=0):
-    response=s['client'].post('/api/im/binding/select',json={'workbench_id':wb,'account_uid':uid,'expected_version':version})
+    response=select_and_wait(s,wb,uid,version)
     assert response.status_code==200,response.text
-    return response.json()['data']
+    return selection_readback(s,response)
 
 def wait_for(predicate,timeout=5):
     deadline=time.monotonic()+timeout
@@ -72,7 +74,7 @@ def test_explicit_discovery_real_signed_four_pairs_first_selection_and_restart_p
     assert {(w['workbench_id'],a['account_uid']) for w in data['workbenches'] for a in w['accounts']}=={
         ('wb-a','account-a'),('wb-a','account-b'),('wb-b','account-c'),('wb-b','account-d')}
     chosen=select(s,'wb-b','account-c');s['runtime'].tick()
-    assert chosen['selected']=={'workbench_id':'wb-b','account_uid':'account-c','version':1}
+    assert chosen['selected']=={'workbench_id':'wb-b','account_uid':'account-c','version':1,'claim_state':'claimed'}
     assert s['client'].get('/api/im/contacts').json()['data']['contacts'][0]['uin']=='peer-wb-b-account-c'
     with TestClient(s['make_app']()) as reopened:
         reopened.headers['Authorization']='Bearer '+s['token']

@@ -160,8 +160,9 @@ def test_stop_a_uses_group_endpoint_and_preserves_b_sending(ui, v22_api):
     page, card = open_monitor(ui)
     card.get_by_role("button", name="主动撤价", exact=True).click()
     page.get_by_role("button", name="确认撤价").click()
-    expect(card).to_have_count(0)
-    expect(page.locator(".cp-bond").filter(has_text="独立验收A券")).to_have_count(0)
+    expect(card).to_have_count(1)
+    expect(card.get_by_test_id("sending-paused")).to_be_visible()
+    expect(page.locator(".cp-bond").filter(has_text="独立验收A券")).to_have_count(1)
     a = store_group(app.state.repository, OWNER, groups["SYN-A"]["group_id"])
     b = store_group(app.state.repository, OWNER, groups["SYN-B"]["group_id"])
     assert a["send_allowed"] == 0 and b["send_allowed"] == 1

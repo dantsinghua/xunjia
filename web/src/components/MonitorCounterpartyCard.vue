@@ -15,7 +15,7 @@ const emit = defineEmits<{ select: [] }>()
       <span v-if="bonds[0]" class="dot" :style="{ background: st(bonds[0].stage)[1], boxShadow: '0 0 8px ' + st(bonds[0].stage)[1] }" />
     </div>
     <div class="cp-bonds">
-      <span v-if="!bonds.length" class="history-only">今日暂无询价中债券，可查看历史对话</span>
+      <span v-if="!bonds.length" class="history-only">暂无询价中的债券，可查看历史对话</span>
       <div v-for="b in bonds" :key="b.sessionId || b.code" class="cp-bond">
         <span class="cb-name mono">{{ b.name }}</span>
         <span class="stage" :style="{ background: st(b.stage)[0], color: st(b.stage)[1] }">{{ b.stage }}</span>

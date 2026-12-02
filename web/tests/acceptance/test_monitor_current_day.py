@@ -1,4 +1,4 @@
-"""Current-day presentation never deletes old messages or substitutes market quotes."""
+"""Four-state presentation preserves all ongoing inquiries, raw history and price facts."""
 from copy import deepcopy
 from datetime import datetime
 import json
@@ -30,22 +30,22 @@ def poll(page):
     with page.expect_response(lambda response: urlsplit(response.url).path == "/api/monitor/counterparties"):
         page.clock.run_for(3500)
 
-def test_today_inquiring_only_on_both_sides_without_deleting_history(ui):
+def test_all_inquiring_on_both_sides_regardless_of_receipt_pause_or_day(ui):
     items=[bond(),bond("OLD",trade_day="2026-10-21"),bond("FUTURE",trade_day="2026-10-23"),
-           bond("PAUSED",stage="已暂停",member_send_allowed=False),bond("HANDOFF",state="HANDOFF",stage="待人工确认"),
-           bond("NODATE",trade_day=None),bond("RECEIPT",stage="待回执")]
+           bond("PAUSED",member_send_allowed=False),bond("HANDOFF",state="HANDOFF",stage="询价完成"),
+           bond("NODATE",trade_day=None),bond("RECEIPT",command_state="UNKNOWN")]
     page,url,state=fixture_state(ui,items);original=deepcopy(state["counterparties_data"])
     page.goto(url+"/#/monitor")
-    expect(page.locator(".cp-bond")).to_have_count(1)
-    expect(page.locator(".rb-card")).to_have_count(1)
-    expect(page.locator(".cp-bond")).to_contain_text("TODAY合成券")
-    expect(page.locator(".bond-panel .panel-hd .cnt")).to_have_text("1 只")
+    expect(page.locator(".cp-bond")).to_have_count(6)
+    expect(page.locator(".rb-card")).to_have_count(6)
+    expect(page.locator(".cp-bond").filter(has_text="TODAY合成券")).to_have_count(1)
+    expect(page.locator(".bond-panel .panel-hd .cnt")).to_have_text("6 只")
     message=page.locator('[data-message-id="history-1"]')
     expect(message).to_contain_text("昨日已识别报价")
     message.locator(".ctx").filter(has_text="昨日债券").click()
     expect(message.locator(".ctx.active")).to_have_text("昨日债券")
-    expect(page.locator(".rb-card")).to_have_count(1)
-    expect(page.locator(".rb-card")).not_to_contain_text("OLD合成券")
+    expect(page.locator(".rb-card")).to_have_count(6)
+    expect(page.locator(".rb-card").filter(has_text="OLD合成券")).to_have_count(1)
     expect(page.get_by_test_id("paused-bond-actions")).to_be_visible()
     expect(page.locator(".bilateral-quotes, .group-summary, .quote-evidence, .quote-fact")).to_have_count(0)
     expect(page.locator(".bond-panel")).not_to_contain_text("字段来源")
@@ -53,7 +53,7 @@ def test_today_inquiring_only_on_both_sides_without_deleting_history(ui):
     assert not [r for r in ui[3] if r.method not in ("GET","OPTIONS")]
 
 def test_historical_only_counterparty_keeps_chat_access_with_no_bond_cards(ui):
-    page,url,_=fixture_state(ui,[bond("OLD",trade_day="2026-10-21")])
+    page,url,_=fixture_state(ui,[bond("OLD",trade_day="2026-10-21",stage="询价完成",state="CLOSED")])
     page.goto(url+"/#/monitor")
     expect(page.locator(".cp-card")).to_have_count(1)
     expect(page.locator(".cp-bond, .rb-card")).to_have_count(0)
@@ -62,13 +62,13 @@ def test_historical_only_counterparty_keeps_chat_access_with_no_bond_cards(ui):
     page.locator('[data-message-id="history-1"] .ctx').filter(has_text="昨日债券").click()
     expect(page.locator(".rb-card")).to_have_count(0)
 
-def test_china_midnight_removes_old_cards_without_touching_message_associations(ui):
+def test_china_midnight_does_not_hide_server_ongoing_inquiry(ui):
     page,url,_=fixture_state(ui,[bond()])
     page.clock.set_fixed_time(datetime.fromisoformat("2026-10-22T23:59:59+08:00"))
     page.goto(url+"/#/monitor");expect(page.locator(".rb-card")).to_have_count(1)
     page.clock.set_fixed_time(datetime.fromisoformat("2026-10-23T00:00:01+08:00"))
     poll(page)
-    expect(page.locator(".cp-bond, .rb-card")).to_have_count(0)
+    expect(page.locator(".cp-bond, .rb-card")).to_have_count(2)
     expect(page.locator('[data-message-id="history-1"]')).to_contain_text("昨日债券")
     assert not [r for r in ui[3] if r.method not in ("GET","OPTIONS")]
 

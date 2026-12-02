@@ -79,7 +79,7 @@ def test_resolve_uses_code_in_and_never_full_table_projection(market_sql):
 @pytest.mark.parametrize('spec', [
     {'groups': ['bond-all', 'unknown_dimension']},
     {'groups': ['bond-tenor_unknown']},
-    {'chips': {'当前状态': 9}},
+    {'chips': {'当前状态': 4}},
     {'chips': {'方案': 1}},
     {'prices': {'Bid': {'lo': '2.5'}}},
     {'keyword': "' OR 1=1 --"},
@@ -130,12 +130,12 @@ def test_sql_status_only_comes_from_current_owner_and_floor_is_not_cached(market
     service, _, _, statements = market_sql
     service.repo.bind_account('b', 'b1', 'wb')
     monkeypatch.setattr(service.repo, 'market_overlays', lambda who: (
-        {'000001.IB':'待核对'}, {'000001.IB':{'kind':'yield','value':2.5}}) if who=='a' else ({},{}))
-    private = service.page('a', filter_spec={'chips': {'当前状态': 14}})
-    assert private['total'] == 1 and private['data'][0]['status'] == '待核对'
+        {'000001.IB':'询价中'}, {'000001.IB':{'kind':'yield','value':2.5}}) if who=='a' else ({},{}))
+    private = service.page('a', filter_spec={'chips': {'当前状态': 2}})
+    assert private['total'] == 1 and private['data'][0]['status'] == '询价中'
     assert private['data'][0]['floor']['value'] == 2.5
     assert service.page('a', filter_spec={'chips': {'当前状态': 1}})['total'] == 2050
-    assert service.page('b', filter_spec={'chips': {'当前状态': 14}})['total'] == 0
+    assert service.page('b', filter_spec={'chips': {'当前状态': 2}})['total'] == 0
     assert service.page('b', filter_spec={'chips': {'当前状态': 1}})['total'] == 2051
     assert 'floor' not in service.resolve('b', {'windcodes': ['000001.IB']})[0]
     projected = [sql.split(' FROM ')[0] for sql in statements if sql.startswith('SELECT') and 'quote_latest' in sql]

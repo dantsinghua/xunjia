@@ -146,26 +146,8 @@ def test_dpr04_unknown_blocks_cross_owner_physical_account_and_peer(tmp_path):
     assert service.commands_core.claim('owner', cid)
     receipt(service, cid, 'UNKNOWN', 'native-still-running')
 
-    class Runtime:
-        configured = True
-        _lock = RLock()
-        from server.institution_runtime import InstitutionRuntime
-        _credential_tags = staticmethod(InstitutionRuntime._credential_tags)
-        config = {'base_url': 'https://workspace-fixture.invalid'}
-        keys = SimpleNamespace(institution_id='isolated-institution', sign_key=b'test-only-wire-key'.ljust(32, b'0'))
-        directory = SimpleNamespace(
-            account=lambda wb, uid: {'channel': 'qidian', 'account_id': 'slot-' + uid,
-                                    'capabilities': ['negotiation-v22-watermark']},
-            contacts=lambda wb, uid, owner: {'updated_at': clock(), 'contacts': []})
-        def availability(self, wb, uid): return {'ready': True}
-        def online(self, wb, uid): return True
-        def current_adapter(self, owner): return None
-        def adapter(self, owner, wb, uid, preferences):
-            return SimpleNamespace(context_ready=True, binding=SimpleNamespace(
-                owner_user_id=owner, account_uid=uid, workbench_id=wb))
-        def request_context(self, adapter): pass
-
-    selection = InstitutionSelection(store, SimpleNamespace(adapters={}), Runtime())
+    from tests.completed_scope_support import CompletedScopeSelection
+    selection = CompletedScopeSelection(store)
     selection.select('owner', {'workbench_id': 'workbench', 'account_uid': 'account2', 'expected_version': 1})
     selection.select('other-owner', {'workbench_id': 'workbench', 'account_uid': 'account', 'expected_version': 0})
     store.save_preferences('other-owner', {'context_ready': True})

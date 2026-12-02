@@ -32,11 +32,17 @@ class ClaimChannel:
     def consumer_id(self, owner):
         return digest(["account-claim-seat-v1",self._installation_id,owner])
 
+    def holds_account(self, owner, wb, uid, prefs, row):
+        """Cached authorized contacts remain readable during a temporary outage."""
+        if not managed(row) and claims.KEY not in prefs:
+            return True
+        return bool(row and claims.claim_ready(
+            prefs, self.consumer_id(owner), owner, wb, uid, row.get('claim')))
+
     def allowed(self, owner, wb, uid, prefs, row):
         if not managed(row) and claims.KEY not in prefs:
             return True
-        return bool(row and row.get('available') and claims.claim_ready(
-            prefs, self.consumer_id(owner), owner, wb, uid, row.get('claim')))
+        return bool(row and row.get('available') and self.holds_account(owner,wb,uid,prefs,row))
 
     def permits_adapter(self, adapter):
         rt = self.runtime

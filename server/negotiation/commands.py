@@ -222,7 +222,9 @@ class Commands:
         if kind in ('REPLY','HANDOFF_NOTICE') and self.store.cash_evidence_missing(tx,owner,member_id,'ofr' if group['our_side']=='BUY' else 'bid'):
             return 'CASH_CONVERSION_EVIDENCE_MISSING'
         if member["pending_command_id"] and member["pending_command_id"] != command_id:
-            return "MEMBER_HAS_PENDING_COMMAND"
+            old=self._command(tx,owner,member["pending_command_id"])
+            if not self._fresh_inbound_after_unknown(tx,thread,old,basis):
+                return "MEMBER_HAS_PENDING_COMMAND"
         return None
     @staticmethod
     def _body(value):
@@ -467,6 +469,22 @@ class Commands:
                 return False
             return True
 
+    def _fresh_inbound_after_unknown(self, tx, thread, old, basis):
+        """A new analyzed inbound may authorize a new reply, never replay or resolve the old send."""
+        if (old['state']!='UNKNOWN' or old['thread_id']!=thread['thread_id']
+                or old['account_epoch']!=self.store.thread_epoch(tx,thread)):
+            return False
+        result=json.loads(old['result_json'])
+        if result.get('conflict') or result.get('native_id_conflict') or result.get('wire_renewal_review'):
+            return False
+        prior=result.get('dispatch_watermark',json.loads(old['basis_json']).get('observed_watermark'))
+        through=basis.get('observed_watermark')
+        if type(prior) is not int or type(through) is not int or not 0<=prior<through:
+            return False
+        return tx.execute("SELECT message_id FROM xj2_message WHERE thread_id=? AND direction='in' "
+                          "AND kind='message' AND historical=0 AND ingest_revision>? AND ingest_revision<=? LIMIT 1",
+                          (thread['thread_id'],prior,through)).fetchone() is not None
+
     def _physical_busy(self, tx, thread, command_id, *, manual=None):
         lock = ' FOR UPDATE' if tx.mysql else ''
         # The unique physical binding serializes claims with account handover.
@@ -475,15 +493,21 @@ class Commands:
                              (thread['account_uid'],)).fetchone()
         if (binding and binding['owner_id'] != thread['owner_id']
                 or not self.store.thread_is_current(tx, thread)):return True
-        sql=("SELECT c.command_id FROM xj2_command c JOIN xj2_thread t ON t.thread_id=c.thread_id "
+        sql=("SELECT c.* FROM xj2_command c JOIN xj2_thread t ON t.thread_id=c.thread_id "
              "WHERE t.account_uid=? AND t.peer_uid=? AND c.state IN ('PENDING','UNKNOWN') AND c.command_id<>?")
-        args=[thread['account_uid'],thread['peer_uid'],command_id]
-        if binding and manual:
-            # A distinct user-requested INITIAL or MANUAL in this conversation
-            # may follow UNKNOWN; the original is never retried. PENDING still serializes.
-            sql+=" AND NOT (c.state='UNKNOWN' AND c.thread_id=? AND c.account_epoch=? AND c.request_id<>?)"
-            args.extend((manual['thread_id'],manual['account_epoch'],manual['request_id']))
-        return tx.execute(sql+' LIMIT 1'+lock,tuple(args)).fetchone() is not None
+        current=manual if manual is not None else self._command(tx,thread['owner_id'],command_id)
+        if current['account_epoch']!=self.store.thread_epoch(tx,thread):return True
+        basis=json.loads(current['basis_json'])
+        for old in tx.execute(sql+lock,(thread['account_uid'],thread['peer_uid'],command_id)).fetchall():
+            # Only an independent request in the SAME retained authorization
+            # scope may pass uncertainty. A retired group/context is not that scope.
+            if (not binding or old['state']!='UNKNOWN' or old['thread_id']!=thread['thread_id']
+                    or old['account_epoch']!=current['account_epoch'] or old['request_id']==current['request_id']
+                    or self._retired(tx,thread['owner_id'],old)
+                    or json.loads(old['basis_json']).get('binding_version')!=basis.get('binding_version')):
+                return True
+            if manual is None and not self._fresh_inbound_after_unknown(tx,thread,old,basis):return True
+        return False
 
     def _record_native_send(self, tx, owner, row, native_id, occurred_at, *, historical=False):
         """Only an actual native receipt can become 'our last sent quote'."""

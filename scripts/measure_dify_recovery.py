@@ -23,7 +23,7 @@ from dify.negotiation_v22.cases import reference_snapshot, FixtureClock
 from dify.negotiation_v22.node_code import validate_result
 from server.bond_tools import BondTools
 from server.negotiation.application_store import ApplicationStore
-from server.negotiation.chatflow import ChatflowClient
+from server.negotiation.chatflow import ChatflowClient, stage_query
 from server.negotiation.engine import Engine
 from server.negotiation.prices import LimitPolicy, Price
 from server.negotiation.service import Inquiry
@@ -52,7 +52,7 @@ class RecoveryTraceOpener:
 
     def open(self, request, timeout):
         payload = json.loads(request.data)
-        expected = 'Execute the current versioned ' + self.stage + ' stage and return its JSON contract.'
+        expected = stage_query(self.stage, json.loads(payload['inputs']['context_json']))
         if payload.get('query') != expected:
             raise ValueError('Unexpected recovery request envelope')
         payload['query'] = expected + ' [xunjia_recovery_trace=' + self.trace_id + ']'

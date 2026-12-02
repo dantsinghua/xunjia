@@ -32,7 +32,8 @@ def test_monitor_send_without_random_uuid_reaches_api_and_retry_reuses_request_i
     expect(page.locator('.send-input')).to_have_value('合成人工询价，不代表真实发送')
     with page.expect_request(base + '/api/monitor/send', timeout=2500):
         button.click()
-    expect(button).to_have_text('已提交')
+    expect(button).to_have_text('发 送')
+    expect(page.locator('.send-input')).to_have_value('')
     assert len(calls) == 2 and calls[0] == calls[1]
     assert isinstance(calls[0]['request_id'], str) and calls[0]['request_id']
     assert calls[0]['request_id'] == calls[0]['idempotency_key']

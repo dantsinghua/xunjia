@@ -8,7 +8,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 import json
 from ..diagnostics import Diagnostics
-from .application_store import ApplicationStore
+from .application_store import ApplicationStore, status_label
 from .commands import Commands
 from .prices import TICK, InvalidFact, LimitPolicy, Price, Valuation, iso_day, number
 from .store import json_digest, encoded, identity, new_id
@@ -365,7 +365,7 @@ class Inquiry:
                   'scope_bases':{m:self.commands_core._basis(tx,owner,m,False) for m in mids}}
             body=self.commands_core._body(body)
             basis=body['scope_bases'][primary]
-            cid=self.commands_core._insert(tx,owner,primary,basis,'initial:'+batch_id+':'+peer,body,self.clock()+self.store.settings.command_ttl_seconds)
+            cid=self.commands_core._insert(tx,owner,primary,basis,'initial:'+batch_id+':'+peer,body,self.clock()+self.store.settings.explicit_command_ttl_seconds)
             commands.append({'command_id':cid,'cmd_id':cid,'status':'queued','peer_id':peer,'text':body['text'],'session_ids':mids})
         result={'batch_id':batch_id,'engine':'v22','group_ids':group_ids,'commands':commands}
         tx.execute("UPDATE xj2_batch SET state='CONFIRMED',result_json=? WHERE batch_id=?",(encoded(result),batch_id))
@@ -476,7 +476,7 @@ class Inquiry:
                 mids=[r['member_id'] for r in rows];mid=mids[0]
                 body={'kind':'MANUAL','text':text,'scope_members':mids,'scope_prices':{},
                       'scope_bases':{m:self.commands_core._basis(tx,owner,m,False) for m in mids}}
-                cid=self.commands_core._insert(tx,owner,mid,body['scope_bases'][mid],request_id,body,self.clock()+self.store.settings.command_ttl_seconds)
+                cid=self.commands_core._insert(tx,owner,mid,body['scope_bases'][mid],request_id,body,self.clock()+self.store.settings.explicit_command_ttl_seconds)
                 return {'cmd_id':cid,'command_id':cid,'status':'queued','analysis_enabled':True}
 
     def sessions(self,owner):
@@ -489,7 +489,7 @@ class Inquiry:
                        else 'WAITING_SEND' if peer['pending_command_id'] else 'NEGOTIATING')
                 result.append({'session_id':peer['member_id'],'group_id':group['group_id'],'batch_id':group['group_id'],
                     'conversation_id':peer['thread_id'],'peer_id':peer['peer_uid'],'bond_code':group['bond_code'],
-                    'state':state,'revision':peer['version'],'pending_command_id':peer['pending_command_id'],
+                    'state':state,'inquiry_status':status_label(group,peer),'revision':peer['version'],'pending_command_id':peer['pending_command_id'],
                     'policy':{**group['plan'],'trade_day':group['trade_day'],
                               'limit_yield_pct':group['boundary']['value'] if group['boundary'] else None},'peer_quote':{**q,'yield_pct':price.get('value') if price.get('kind')=='YIELD' else price.get('computed_yield')},
                     'quotes':peer['quotes'],'our_quote':peer['our_quote'],'created_at':group['created_at'],

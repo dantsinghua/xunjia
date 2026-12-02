@@ -42,9 +42,9 @@ def test_member_handoff_is_visible_and_does_not_complete_or_stop_other_peer(tmp_
     assert group['summary']['goal_ready'] is False
     assert peers[first]['member_handoff_pending'] is True
     assert peers[second]['member_handoff_pending'] is False and peers[second]['send_allowed']==1
-    assert status_label(group,peers[first])=='待人工确认'
-    assert status_label(group,peers[second])=='询价中'
-    assert status_label(group)=='询价中'
+    assert status_label(group,peers[first])=='询价完成'
+    assert status_label(group,peers[second])=='待询价'
+    assert status_label(group)=='待询价'
     sessions={s['session_id']:s for s in Inquiry(repo).sessions(OWNER)}
     assert sessions[first]['state']=='HANDOFF' and sessions[second]['state']=='NEGOTIATING'
 
@@ -52,15 +52,15 @@ def test_member_handoff_is_visible_and_does_not_complete_or_stop_other_peer(tmp_
 def test_handoff_survives_restart_but_resume_then_pause_does_not_reuse_old_decision(tmp_path):
     repo,_,first,_=desk(tmp_path);record_handoff(repo,first)
     restored=ApplicationStore('sqlite:///'+str(tmp_path/'handoff.db'),clock=lambda:NOW)
-    group,peers=rows(restored);assert status_label(group,peers[first])=='待人工确认'
+    group,peers=rows(restored);assert status_label(group,peers[first])=='询价完成'
     restored.set_sending(OWNER,True,member_id=first)
-    group,peers=rows(restored);assert status_label(group,peers[first])=='询价中'
+    group,peers=rows(restored);assert status_label(group,peers[first])=='待询价'
     restored.set_sending(OWNER,False,member_id=first)
-    group,peers=rows(restored);assert status_label(group,peers[first])=='已暂停'
+    group,peers=rows(restored);assert status_label(group,peers[first])=='待询价'
     assert peers[first]['member_handoff_pending'] is False
     restored.set_sending(OWNER,True,member_id=first)
     record_handoff(restored,first,decision_id='a-new-same-time')
-    group,peers=rows(restored);assert status_label(group,peers[first])=='待人工确认'
+    group,peers=rows(restored);assert status_label(group,peers[first])=='询价完成'
 
 
 def test_wait_rejected_or_malformed_decisions_do_not_claim_handoff(tmp_path):
@@ -71,7 +71,7 @@ def test_wait_rejected_or_malformed_decisions_do_not_claim_handoff(tmp_path):
             tx.execute('INSERT INTO xj2_decision(decision_id,member_id,basis_json,state,result_json,created_at) VALUES(?,?,?,?,?,?)',
                        ('invalid-'+str(n),first,encoded(basis),'HANDOFF','{}',NOW))
     group,peers=rows(repo)
-    assert status_label(group,peers[first])=='已暂停'
+    assert status_label(group,peers[first])=='待询价'
     assert peers[first]['member_handoff_pending'] is False
 
 
@@ -81,7 +81,7 @@ def test_group_goal_handoff_keeps_new_round_boundary_and_read_projection_is_not_
         tx.execute("UPDATE xj2_group SET state='HANDOFF',send_allowed=0 WHERE group_id=?",(gid,))
     before=repo.snapshot(OWNER)
     group,peers=rows(repo)
-    assert status_label(group)=='待人工确认'
+    assert status_label(group)=='询价完成'
     assert all(s['state']=='HANDOFF'for s in Inquiry(repo).sessions(OWNER))
     assert repo.snapshot(OWNER)==before
     with pytest.raises(InvalidFact,match='explicit new round'):repo.set_sending(OWNER,True,group_id=gid)

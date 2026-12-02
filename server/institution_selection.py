@@ -141,7 +141,7 @@ class InstitutionSelection:
         self._ready();b=self.repository.binding_for(owner)
         if not b:raise ValueError("请先选择当前工作台使用的企点号")
         row=self.institution.claims.account(owner,b['workbench_id'],b['account_uid'])
-        permitted=self.institution.claims.allowed(owner,b['workbench_id'],b['account_uid'],self.repository.preferences(owner),row)
+        permitted=self.institution.claims.holds_account(owner,b['workbench_id'],b['account_uid'],self.repository.preferences(owner),row)
         if refresh:
             if not permitted:raise ValueError("采集端尚未确认本账号占用，通讯录同步正在等待授权")
             self.require_online(owner)
@@ -242,6 +242,8 @@ class InstitutionSelection:
                         'consumer_id':self.institution.claims.consumer_id(owner),'holder_id':owner,
                         'context_id':prefs['context_id'],'expected_generation':rec['grant_generation']}}
                 tx.execute('UPDATE xj2_binding SET config_json=? WHERE owner_id=?',(json.dumps(prefs),owner))
+                self.repository.audit(tx,owner,'institution_account_switch_requested',body['account_uid'],
+                    {'workbench_id':body['workbench_id'],'expected_version':body['expected_version']})
         self.institution.install(owner,previous['workbench_id'],previous['account_uid'])
         binding=self.repository.binding_for(owner)
         return {'binding':binding,'selected':previous,'claim_state':'claim_pending','contacts':None,
@@ -260,7 +262,8 @@ class InstitutionSelection:
             row=self.institution.claims.account(owner,wb,uid)
             if (old['version']!=body['expected_version'] or not row or not row['available']
                     or not self.institution.claims.allowed(owner,wb,uid,target,row)):return
-            if tx.execute('SELECT owner_id FROM xj2_binding WHERE account_uid=?',(uid,)).fetchone():return
+            claimant=tx.execute('SELECT owner_id FROM xj2_binding WHERE account_uid=?',(uid,)).fetchone()
+            if claimant and claimant['owner_id']!=owner:return
             book=self.institution.claims.contacts(owner,wb,uid)
             counts=clear_workspace(tx,owner,clock=self.repository.clock)
             self._reserve(tx,owner,wb,uid,old,True,target)

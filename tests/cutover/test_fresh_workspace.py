@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 import pytest
-from tests.institution_test_support import selection, OWNER, collector
+from tests.institution_test_support import selection, OWNER, collector, selection_readback, finish_selection
 from tests.cutover.test_im_catalog_selection import seed_business, choose
 from server.receiver_ledger import ReceiverLedger
 from relay.gateway_paths import CONTRACT
@@ -32,7 +32,7 @@ def test_switch_retains_old_business_states_and_isolates_new_context(selection,s
         command=dict(tx.execute('SELECT * FROM xj2_command WHERE command_id=?',('old-command',)).fetchone())
         messages=[dict(r) for r in tx.execute('SELECT * FROM xj2_message WHERE thread_id=?',(tid,)).fetchall()]
     old=s['repository'].binding_for(OWNER)
-    result=choose(s).json()['data']
+    result=selection_readback(s,choose(s))
     assert result['reset'] is True and result['binding']['context_id']!=old['context_id']
     assert counts(s)==before
     with s['repository'].db.transaction(write=False) as tx:
@@ -82,17 +82,12 @@ def test_old_unmarked_same_account_is_reset_not_migrated(selection):
 
 
 def test_context_handshake_roundtrip_and_restart_recovery(selection,tmp_path):
-    s=selection
-    assert choose(s,'wb-b','account-c').status_code==200
-    channel=collector(s,'wb-b','account-c');ledger=ReceiverLedger(tmp_path/'receiver.db',channel.binding,clock=lambda:s['clock'][0])
-    def control(data):
-        p=data['payload'];assert p['op']=='activate_context'
-        state=ledger.activate_context(p['context_id'],p['context_version'],published_source_highwater=channel.store.source_highwater)
-        channel.publish_manifest({'contract':CONTRACT,'op':'context_ready',**state})
-    channel.manifest_handler=control
-    active=s['runtime'].current_adapter(OWNER);assert not active.context_ready;active._context_last=0
-    s['runtime'].request_context(active)
-    channel.poll();s['app'].state.inbox.poll_once()
+    s=selection;old=s['repository'].binding_for(OWNER)
+    s['wire'].on_upload=None
+    response=s['api'].post('/api/im/binding/select',json={'workbench_id':'wb-b','account_uid':'account-c','expected_version':old['version']})
+    assert response.is_success and response.json()['data']['claim_state']=='claim_pending'
+    assert not s['runtime'].current_adapter(OWNER).context_ready
+    finish_selection(s,'wb-b','account-c',previous=('wb-a','account-a'))
     active=s['runtime'].current_adapter(OWNER)
     assert active.context_ready
     restored=s['make_app']().state.institution.current_adapter(OWNER)

@@ -102,11 +102,11 @@ test('次级债走订阅组', () => {
   assert.deepEqual(groupsFromChips(state.chips), ['bond-type_次级债', 'bond-tenor_1to3', 'bond-clearing_T0'])
 })
 
-test('当前状态筛发送失败时待询价不留下', () => {
+test('当前状态筛询价失败时待询价不留下', () => {
   const state = defaultFilterState()
-  state.chips['当前状态'] = FILTER_GROUPS.find(g => g.title === '当前状态')!.chips.indexOf('发送失败')
+  state.chips['当前状态'] = FILTER_GROUPS.find(g => g.title === '当前状态')!.chips.indexOf('询价失败')
   const rows = filterBondRows([
-    { name: '甲', code: '1.IB', status: '发送失败' },
+    { name: '甲', code: '1.IB', status: '询价失败' },
     { name: '乙', code: '2.IB', status: '待询价' },
   ], state)
   assert.deepEqual(rows.map(r => r.code), ['1.IB'])

@@ -26,13 +26,13 @@ def submit_two(desk):
 
 
 @pytest.mark.parametrize('phase,expected',[
-    ('queued','待回执'),('pending','待回执'),('unknown','待核对'),
-    ('sent','询价中'),('failed','发送失败'),('expired','发送失败')])
-def test_combined_submission_never_looks_sent_before_native_evidence(desk,phase,expected):
+    ('queued','询价中'),('pending','询价中'),('unknown','询价中'),
+    ('sent','询价中'),('failed','询价失败'),('expired','询价失败')])
+def test_business_four_states_do_not_forge_native_delivery(desk,phase,expected):
     app,client,_,transport,clock=desk
     command_id=submit_two(desk)
     if phase=='expired':
-        clock.value+=121
+        clock.value+=app.state.repository.settings.explicit_command_ttl_seconds+1
         app.state.dispatcher.run_once()
         assert not transport.sent
     elif phase!='queued':
@@ -51,12 +51,12 @@ def test_combined_submission_never_looks_sent_before_native_evidence(desk,phase,
                    'sent':'SENT','failed':'FAILED','expired':'CANCELLED'}[phase]
 
 
-def test_paused_member_is_not_aggregated_as_inquiring(desk):
+def test_paused_member_keeps_business_inquiry_state(desk):
     app,client,*_=desk
     submit_two(desk)
     app.state.dispatcher.run_once()
     for group in app.state.repository.group_rows(OWNER):
         for peer in group['peers']:
             app.state.repository.set_sending(OWNER,False,member_id=peer['member_id'])
-    assert all_labels(app,client)=={surface:{code:'已暂停' for code in ('SYN-A','SYN-B')}
+    assert all_labels(app,client)=={surface:{code:'询价中' for code in ('SYN-A','SYN-B')}
                                     for surface in ('market','rfq','monitor')}

@@ -28,6 +28,8 @@ def built_web(tmp_path_factory):
 @pytest.fixture
 def site(tmp_path, monkeypatch, built_web):
     system = build_harness(tmp_path / "institution", monkeypatch, selected=False)
+    from tests.institution_test_support import enable_control_peer
+    enable_control_peer(system)
     with system["stack"]:
         for account in ("slot-1", "slot-2", "slot-3"):
             system["seed"]("desk", account)

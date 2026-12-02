@@ -33,6 +33,7 @@ class Paths:
         self.now = time.time()
         self.lose_download = False
         self.accepted_auth=[AUTH]
+        self.on_upload = None
 
     def client(self, path):
         return FileGatewayClient(BASE, AUTH, path=path, opener=self, clock=lambda: self.now)
@@ -59,6 +60,7 @@ class Paths:
             assert part.get_param('name', header='content-disposition') == 'file'
             name = part.get_filename()
             queue.append((name, part.get_payload(decode=True)))
+            if self.on_upload is not None:self.on_upload(path)
             return Response(200, json.dumps({'file_key': str(uuid.uuid4()), 'file_name': name}).encode())
         assert operation == 'download'
         if not queue:
@@ -155,7 +157,7 @@ def build_harness(tmp_path, monkeypatch, *, configured=True, selected=True):
         return upload(wid,'directory','manifest',{'contract':CONTRACT,'op':'directory',
             'revision':revisions[('directory',wid)],'updated_at':stamp,'workbench_name':'Collector '+wid,
             'accounts':list(accounts[wid].values())},DIRECTORY_PATH,stamp)
-    s['fixture_claims'],s['advertise']=claims,advertise
+    s['fixture_claims'],s['advertise'],s['accounts']=claims,advertise,accounts
 
     def publish(wid, uid, kind, *, extra=None, expired=False, capabilities=True, online=True,
                 updated_at=None, owner=None):
@@ -236,6 +238,7 @@ def finish_selection(s, wb, uid, *, owner=OWNER, previous=None):
 def select_and_wait(s, wb, uid, version, *, owner=OWNER):
     old=s['repository'].binding_for(owner)
     response=s['api'].post('/api/im/binding/select',json={'workbench_id':wb,'account_uid':uid,'expected_version':version})
+    response.selection_before=old
     if response.is_success:
         finish_selection(s,wb,uid,owner=owner,previous=(old['workbench_id'],old['account_uid']) if old else None)
     return response
@@ -244,6 +247,7 @@ def select_and_wait(s, wb, uid, version, *, owner=OWNER):
 @pytest.fixture
 def selection(tmp_path, monkeypatch):
     s = build_harness(tmp_path, monkeypatch)
+    enable_control_peer(s)
     try:
         yield s
     finally:
@@ -272,8 +276,64 @@ def collector(s, wid='wb-a', uid='account-a', *, filename='collector.db'):
         if s['fixture_claims'].handle(wid,uid,payload,ledger,channel,s['advertise']):return
         if payload.get('op')=='activate_context':
             state=ledger.activate_context(payload['context_id'],payload['context_version'],published_source_highwater=channel.store.source_highwater)
-            channel.publish_manifest({'contract':CONTRACT,'op':'context_ready',**state})
+            channel.publish_manifest({'contract':CONTRACT,'op':'context_ready',**state,
+                **({'renewal_challenge':payload['renewal_challenge']} if payload.get('renewal_challenge') else {})})
         elif payload.get('op')=='sync_contacts':return
         else:raise AssertionError('Unexpected synthetic collector manifest')
     channel.manifest_handler=manifests
     return channel
+
+
+def enable_control_peer(s):
+    """Run an explicit synthetic collector on control uploads, never a business sender.
+
+    New cross-consumer/race fixtures remain manually driven. Old integration and
+    browser fixtures opt in so they exercise signed xc replies and asynchronous
+    claim/release rather than assuming shared directory files grant ownership.
+    """
+    from threading import RLock
+    lock=RLock();running=set()
+    controls={'sync_account_claims','claim_account','release_account','activate_context','sync_contacts','data_ack'}
+    def uploaded(path):
+        with lock:
+            if path in running:return
+            pair=next(((wb,uid) for wb,rows in list(s['accounts'].items()) for uid in list(rows)
+                       if account_paths(wb,uid)['downlink_path']==path),None)
+            if pair is None:return
+            cache=s.setdefault('fixture_collectors',{})
+            if pair not in cache:
+                name='fixture-claim-'+hashlib.sha256(repr(pair).encode()).hexdigest()[:20]+'.db'
+                cache[pair]=collector(s,*pair,filename=name)
+            channel=cache[pair];running.add(path)
+            try:
+                queue=s['wire'].queues[path]
+                while queue:
+                    decoded=channel.codec.unpack(queue[0][1])
+                    if decoded['kind']!='manifest' or decoded['payload'].get('op') not in controls:break
+                    channel.poll(limit=1)
+            finally:running.remove(path)
+    import hashlib
+    s['wire'].on_upload=uploaded
+    return uploaded
+
+
+def selection_readback(s, response, *, owner=OWNER):
+    """Read the completed state separately from the accepted POST's pending response."""
+    assert response.is_success, response.text
+    bound=s['repository'].binding_for(owner)
+    assert bound is not None
+    selected=s['app'].state.collector_selection.catalog(owner)['selected']
+    assert selected['claim_state']=='claimed'
+    before=getattr(response,'selection_before',None)
+    reset=bool(before and before['version']!=bound['version'])
+    retained={}
+    if reset:
+        with s['repository'].db.transaction(write=False) as tx:
+            audits=tx.execute("SELECT data_json FROM xj2_audit WHERE owner_id=? AND kind='workspace_reset' AND entity_id=? ORDER BY created_at",
+                              (owner,bound['account_uid'])).fetchall()
+        matches=[json.loads(row['data_json']) for row in audits
+                 if json.loads(row['data_json']).get('workbench_id')==bound['workbench_id']]
+        assert matches, 'Completed switch must retain its durable audit'
+        retained=matches[-1]['retained_counts']
+    return {'binding':bound,'selected':selected,'reset':reset,'retained_counts':retained,
+            'contacts':s['app'].state.collector_selection.contacts(owner)}

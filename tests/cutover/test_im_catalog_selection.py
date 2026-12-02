@@ -11,7 +11,7 @@ from server.app import create_app
 from server.auth import AuthConfig, AuthUser
 from server.negotiation.application_store import ApplicationStore
 from server.negotiation.prices import LimitPolicy
-from tests.institution_test_support import selection, OWNER, directory_request, collector, select_and_wait
+from tests.institution_test_support import selection, OWNER, directory_request, collector, select_and_wait, selection_readback
 from relay.gateway_paths import CONTRACT, account_paths
 
 
@@ -46,15 +46,16 @@ def seed_business(s):
 def test_authenticated_directory_aggregates_real_signed_pairs_and_exact_selected_binding(selection):
     s=selection;calls=list(s['wire'].calls)
     data=s['api'].get('/api/im/catalog').json()['data']
-    assert data['selected']=={'workbench_id':'wb-a','account_uid':'account-a','version':1}
+    assert data['selected']=={'workbench_id':'wb-a','account_uid':'account-a','version':1,'claim_state':'claimed'}
     assert {(w['workbench_id'],a['account_uid']) for w in data['workbenches'] for a in w['accounts']}=={
         ('wb-a','account-a'),('wb-a','account-b'),('wb-b','account-c'),('wb-b','account-d')}
-    assert s['wire'].calls==calls
+    assert all(path not in {account_paths(w,u)['uplink_path'] for w,rows in s['accounts'].items() for u in rows}
+               for path,_ in s['wire'].calls[len(calls):]), 'Catalog controls must not consume business uplinks'
 
 
 def test_select_changes_path_adapter_contacts_and_persists(selection):
     s=selection;response=choose(s);assert response.status_code==200,response.text
-    result=response.json()['data'];assert result['selected']=={'workbench_id':'wb-b','account_uid':'account-c','version':2}
+    result=selection_readback(s,response);assert result['selected']=={'workbench_id':'wb-b','account_uid':'account-c','version':2,'claim_state':'claimed'}
     adapter=s['app'].state.transport.adapters[(OWNER,'account-c','oss')]
     assert adapter.binding.workbench_id=='wb-b'
     paths=account_paths('wb-b','account-c')
@@ -76,7 +77,7 @@ def test_same_uid_simultaneous_workbenches_conflict_then_explicit_offline_handof
     s['publish']('wb-a','account-a','catalog',online=False)
     s['publish']('wb-b','account-a','contacts');s['refresh']()
     response=choose(s,'wb-b','account-a');assert response.status_code==200,response.text
-    assert response.json()['data']['contacts']['contacts'][0]['uin']=='peer-wb-b-account-a'
+    assert selection_readback(s,response)['contacts']['contacts'][0]['uin']=='peer-wb-b-account-a'
 
 
 @pytest.mark.parametrize('wid,uid', [('wb-missing', 'account-a'), ('wb-a', 'not-a-member')])
@@ -108,7 +109,7 @@ def test_remaining_send_flags_are_cleared_on_explicit_switch(selection, guard):
     table,column,value={'owner':('xj2_owner','owner_id',OWNER),'group':('xj2_group','group_id',group),'member':('xj2_peer','member_id',member)}[guard]
     with s['repository'].write(OWNER) as tx:tx.execute('UPDATE '+table+' SET send_allowed=1 WHERE '+column+'=?',(value,))
     response=choose(s);assert response.status_code==200,response.text
-    assert response.json()['data']['reset']
+    assert selection_readback(s,response)['reset']
     with s['repository'].db.transaction(write=False) as tx:
         assert tx.execute('SELECT send_allowed FROM xj2_owner WHERE owner_id=?',(OWNER,)).fetchone()['send_allowed']==0
         retained=tx.execute('SELECT archived,send_allowed FROM xj2_group WHERE group_id=?',(group,)).fetchone()
@@ -125,7 +126,7 @@ def test_old_unsettled_commands_are_retained_on_switch_without_replay(selection,
         tx.execute('INSERT INTO xj2_command(command_id,request_id,member_id,group_id,thread_id,state,content_hash,body_json,basis_json,result_json,cancel_requested,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
             ('old-command','old-request',member,group,thread,state,'a'*64,'{}','{}','{}',0,s['now'],s['now']+50))
     response=choose(s);assert response.status_code==200,response.text
-    assert response.json()['data']['retained_counts']['xj2_command']==1
+    assert selection_readback(s,response)['retained_counts']['xj2_command']==1
     with s['repository'].db.transaction(write=False) as tx:
         retained=tx.execute('SELECT * FROM xj2_command WHERE command_id=?',('old-command',)).fetchone()
         assert retained['state']==('CANCELLED' if state=='QUEUED' else state)
@@ -164,7 +165,7 @@ def test_selection_requires_signed_online_capabilities_and_never_invents_missing
     if reason=='missing-v22':assert_rejected_without_change(s,response,before)
     else:
         assert response.status_code==200,response.text
-        book=response.json()['data']['contacts'];assert book['contacts']==[] and book['friends_updated_at'] is None
+        book=selection_readback(s,response)['contacts'];assert book['contacts']==[] and book['friends_updated_at'] is None
 
 
 @pytest.mark.parametrize('expired_kind',['catalog','contacts'])
@@ -176,11 +177,11 @@ def test_offline_presence_rejects_selection_and_old_friends_keep_original_observ
     if expired_kind=='catalog':assert_rejected_without_change(s,response,before)
     else:
         assert response.status_code==200,response.text
-        book=response.json()['data']['contacts']
+        book=selection_readback(s,response)['contacts']
         assert book['friends_updated_at']==s['now']-61 and book['updated_at']==s['now']
         assert book['contacts'][0]['uin']=='peer-wb-offline-offline-account'
     if expired_kind=='catalog':assert s['wire'].calls==calls
-    else:assert all(op=='upload' for _,op in s['wire'].calls[len(calls):])
+    else:assert all(path!=account_paths(wid,uid)['uplink_path'] or op in ('pending','download','upload') for path,op in s['wire'].calls[len(calls):])
 
 
 def test_old_transport_unknown_does_not_hide_catalog_and_is_retained_on_switch(selection):
@@ -306,7 +307,7 @@ def test_previously_unbound_owner_can_select_authenticated_pair_with_expected_ve
         tx.execute('DELETE FROM xj2_binding WHERE owner_id=?', (OWNER,))
     response = choose(s, 'wb-b', 'account-d', version=0)
     assert response.status_code == 200, response.text
-    assert response.json()['data']['selected'] == {'workbench_id': 'wb-b', 'account_uid': 'account-d', 'version': 1}
+    assert selection_readback(s,response)['selected'] == {'workbench_id': 'wb-b', 'account_uid': 'account-d', 'version': 1, 'claim_state':'claimed'}
     assert s['repository'].binding_for(OWNER)['workbench_id'] == 'wb-b'
 
 
@@ -315,7 +316,7 @@ def test_directory_download_failure_keeps_saved_pair_and_reports_reason(selectio
     s['publish']('wb-a','account-a','catalog');s['wire'].lose_download=True
     response=s['api'].post('/api/im/catalog/refresh');assert response.status_code==200,response.text
     data=response.json()['data'];assert data['refresh_error']
-    assert data['selected']=={'workbench_id':'wb-a','account_uid':'account-a','version':1}
+    assert data['selected']=={'workbench_id':'wb-a','account_uid':'account-a','version':1,'claim_state':'claimed'}
     assert snapshot(s)==before
     with s['runtime'].directory.db() as db:assert db.execute("SELECT COUNT(*) FROM ip_input WHERE state='UNKNOWN'").fetchone()[0]==1
 

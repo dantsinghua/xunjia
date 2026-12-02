@@ -45,9 +45,11 @@ export function useManualSend(options: {
   })
 
   const pendingReceipts = reactive(new Map<string, SendOrigin>())
+  const latestRequests = reactive(new Map<string, string>())
+  watch(accountScope, () => { latestRequests.clear(); pendingReceipts.clear() }, {flush: 'sync'})
   // 结果未知不拦截发送：后端允许独立人工消息接在 UNKNOWN 之后，
-  // 同请求同文由后端幂等收敛，改文则是新的独立命令，不会重发上一条。
-  const sendLabel = computed(() => sendPhase.value === 'delivered' ? '已发送' : sendPhase.value === 'submitted' ? '已提交' : '发 送')
+  // 已受理的消息清空输入框；请求响应丢失时复用原请求号，不重发旧指令。
+  const sendLabel = computed(() => sendBusy.value ? '发送中' : '发 送')
   let receiptBusy = false
   async function pollReceipts() {
     if (receiptBusy || disposed()) return
@@ -56,7 +58,7 @@ export function useManualSend(options: {
       for (const [cmdId, origin] of pendingReceipts) {
         if (origin.account !== accountScope()) { pendingReceipts.delete(cmdId); continue }
         const draft = drafts.get(origin.cp)
-        const ownsAttempt = () => origin.account === accountScope() && draft?.attempt?.id === origin.requestId
+        const ownsAttempt = () => origin.account === accountScope() && latestRequests.get(origin.cp) === origin.requestId
         const current = () => !disposed() && ownsAttempt() && origin.cp === selCp.value?.id
         try {
           const rec = await api.imReceipt(cmdId)
@@ -69,18 +71,15 @@ export function useManualSend(options: {
           if (rec.data.status === 'delivered' || rec.data.status === 'sent') {
             pendingReceipts.delete(cmdId)
             const visible = current()
-            if (draft && ownsAttempt()) {
-              draft.attempt = null
-              if (draft.revision === origin.revision && draft.text === origin.draft) draft.text = ''
-            }
+            if (draft?.attempt?.id === origin.requestId) draft.attempt = null
             if (visible) { sendPhase.value = 'delivered'; sendFail.value = ''; await loadChat() }
           } else if (['failed','cancelled','expired'].includes(rec.data.status)) {
             pendingReceipts.delete(cmdId)
             if (current()) { sendPhase.value = 'failed'; sendFail.value = commandReasonText(rec.data.reason) || '发送被拒绝、取消或过期' }
-            if (draft && ownsAttempt()) draft.attempt = null
+            if (draft?.attempt?.id === origin.requestId) draft.attempt = null
           } else if(rec.data.status==='unknown') {
-            if(current()){sendPhase.value='unknown';sendFail.value=rec.data.reason==='PENDING_TIMEOUT'?commandReasonText(rec.data.reason):'结果未知，请核对未决指令；不会自动重发'}
-          } else if (current()) { sendPhase.value = 'submitted'; sendFail.value = '已提交，还没有采集端回执' }
+            if(current()){sendPhase.value='unknown';sendFail.value=''}
+          } else if (current()) { sendPhase.value = 'submitted'; sendFail.value = '' }
         } catch (e) {
           if (current()) { sendPhase.value = 'submitted'; sendFail.value = e instanceof Error ? e.message : '回执读取失败，等待确认' }
         }
@@ -101,7 +100,14 @@ export function useManualSend(options: {
       const requestId = draft.attempt.id
       origin.requestId=requestId
       const r = await api.monitorSend(origin.cp, origin.bond, t, requestId)
-      if (!disposed() && origin.account === accountScope() && drafts.get(cp) === draft && r.ok && r.data?.cmd_id) pendingReceipts.set(r.data.cmd_id, origin)
+      if (!disposed() && origin.account === accountScope() && drafts.get(cp) === draft && r.ok && r.data?.cmd_id) {
+        pendingReceipts.set(r.data.cmd_id, origin)
+        latestRequests.set(cp, requestId)
+        // A server-accepted click is one message. Only an unacknowledged HTTP
+        // retry reuses its ID; entering another message is a new explicit click.
+        if (draft.revision === origin.revision && draft.text === origin.draft) { draft.text = ''; draft.revision++ }
+        if (draft.attempt?.id === requestId) draft.attempt = null
+      }
       if (!stillCurrent()) return
       const blocked = !!r.blocked || !!r.data?.blocked
       const localHit = /成交|按这个价做|我们要了|\bdone\b/i.test(t)

@@ -6,20 +6,22 @@ from .store import RESET_TERMINAL, decoded_row, Store, encoded, identity
 from .prices import InvalidFact
 TRANSPORT_RETIRED='TRANSPORT_RETIRED:邮件通道已停用，请切换到文件中转'
 def status_label(group, peer=None):
-    """One execution-aware status for market, batch and member projections."""
-    if group['state']=='HANDOFF':return '待人工确认'
-    if group['state']=='CLOSED' or group.get('archived'):return '已放弃'
-    if not group['send_allowed']:return '已暂停'
+    """Project the four RFQ business states; receipt/control state stays separate."""
+    if group['state'] in ('HANDOFF', 'CLOSED') or group.get('archived'):
+        return '询价完成'
     if peer is None:
         values={status_label(group,p) for p in group.get('peers',[])}
-        return next((value for value in ('待核对','待回执','发送失败','询价中','待人工确认','已暂停','已放弃') if value in values),'待询价')
-    if not peer['send_allowed']:return '待人工确认' if peer.get('member_handoff_pending') else '已暂停'
+        return next((value for value in ('询价中','待询价','询价失败','询价完成') if value in values),'待询价')
+    if peer.get('member_handoff_pending'):
+        return '询价完成'
     state=peer.get('command_state')
-    if state=='UNKNOWN':return '待核对'
-    if state in ('QUEUED','PENDING'):return '待回执'
-    if state=='FAILED' or state=='CANCELLED' and peer.get('command_kind')=='INITIAL':return '发送失败'
-    if peer.get('pending_command_id') and not state:return '待回执'
-    return '询价中'
+    # Failure to dispatch the initial RFQ is not a pending conversation.
+    # Failure of a later message must not erase an established inquiry.
+    if peer.get('command_kind')=='INITIAL' and state in ('FAILED','CANCELLED'):
+        return '询价失败'
+    if state or peer.get('pending_command_id') or peer.get('our_quote'):
+        return '询价中'
+    return '待询价'
 
 class ApplicationStore(Store):
     def message_trace(self, owner, message_id):

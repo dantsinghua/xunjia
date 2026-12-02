@@ -11,6 +11,7 @@ from .prices import InvalidFact
 class Settings:
     context_messages: int = 20
     command_ttl_seconds: int = 120
+    explicit_command_ttl_seconds: int = 300
     retry_seconds: int = 5
     unresponsive_seconds: int = 3600
     preview_ttl_seconds: int = 900
@@ -20,13 +21,13 @@ class Settings:
     retry_max_seconds: int = 60
     reply_max_attempts: int = 5
     analysis_max_attempts: int = 5
-    pending_grace_seconds: int = 600
+    pending_grace_seconds: int = 900
     audit_retention_days: int = 180
     snapshot_retention_days: int = 30
     inbound_retry_attempts: int = 5
     engine_workers: int = 4
 
-    _BOUNDS = {'command_ttl_seconds': (10, 3600), 'retry_seconds': (1, 300), 'unresponsive_seconds': (60, 86400),
+    _BOUNDS = {'explicit_command_ttl_seconds': (10, 3600), 'command_ttl_seconds': (10, 3600), 'retry_seconds': (1, 300), 'unresponsive_seconds': (60, 86400),
                'preview_ttl_seconds': (60, 86400), 'max_active_counterparties': (1, 500), 'page_size': (10, 1000),
                'receipt_window': (8, 1024), 'retry_max_seconds': (1, 3600), 'reply_max_attempts': (1, 100),
                'analysis_max_attempts': (1, 100), 'pending_grace_seconds': (0, 86400),

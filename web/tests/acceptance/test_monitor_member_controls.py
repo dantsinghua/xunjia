@@ -64,7 +64,8 @@ def test_give_up_resume_retains_same_round_quotes_and_other_members(ui,v22_api):
     toggle=card.get_by_test_id('bond-negotiation-toggle')
     # Global pause is independent of a member pause; the label must not confuse them.
     expect(toggle).to_have_text('放弃本轮');expect(toggle).to_be_enabled()
-    toggle.click();expect(card).to_have_count(0)
+    toggle.click();expect(card).to_have_count(1)
+    expect(toggle).to_have_text('恢复本券')
     recovery=page.get_by_test_id('paused-bond-actions')
     recovery.locator('summary').click()
     expect(recovery.get_by_role('button',name='独立验收A券 · 恢复本券',exact=True)).to_be_visible()
@@ -74,7 +75,7 @@ def test_give_up_resume_retains_same_round_quotes_and_other_members(ui,v22_api):
     assert not next(p for p in a['peers'] if p['member_id']==member)['send_allowed']
     assert next(g for g in current['groups'] if g['bond_code']=='SYN-B')['peers'][0]['send_allowed']
     recovery.get_by_role('button',name='独立验收A券 · 恢复本券',exact=True).click()
-    card.locator('.rb-hd').click()
+    if not toggle.is_visible(): card.locator('.rb-hd').click()
     expect(toggle).to_have_text('放弃本轮')
     after=repo.snapshot(OWNER)
     assert {(g['group_id'],p['member_id'],p['thread_id']) for g in before['groups'] for p in g['peers']} == {(g['group_id'],p['member_id'],p['thread_id']) for g in after['groups'] for p in g['peers']}
@@ -82,9 +83,10 @@ def test_give_up_resume_retains_same_round_quotes_and_other_members(ui,v22_api):
     assert after['send_allowed']==before['send_allowed'] is False
     posts=[r for r in requests if r[0]=='POST']
     assert posts==[('POST','/api/negotiation/members/'+member+'/sending',{'allowed':False}),('POST','/api/negotiation/members/'+member+'/sending',{'allowed':True})]
-    toggle.click();expect(card).to_have_count(0)
+    toggle.click();expect(card).to_have_count(1)
+    expect(toggle).to_have_text('恢复本券')
     page.reload();expect(page.get_by_test_id('paused-bond-actions')).to_be_visible()
-    expect(card).to_have_count(0)
+    expect(card).to_have_count(1)
     page.get_by_test_id('paused-bond-actions').locator('summary').click()
     expect(page.get_by_role('button',name='独立验收A券 · 恢复本券',exact=True)).to_be_visible()
 

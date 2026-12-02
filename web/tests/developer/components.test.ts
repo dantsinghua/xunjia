@@ -138,7 +138,7 @@ test('人工发送未决回执在轮询送达后收敛，不生成本地聊天�
  let delivered=false
  globalThis.fetch=async(url)=>response(String(url).includes('/receipts/')?{ok:true,data:{status:delivered?'delivered':'unknown',cmd_id:'pending-1'}}:String(url).includes('/monitor/send')?{ok:true,data:{cmd_id:'pending-1',status:'submitted'}}:{ok:true,data:{messages:[]}})
  const {vm,scope}=setup(Monitor);vm.cps.value=[{id:'A',name:'A',bonds:[]}];vm.selCpId.value='A';vm.chatInput.value='awaiting'
- await vm.sendChat();assert.equal(vm.chatInput.value,'awaiting');delivered=true
+ await vm.sendChat();assert.equal(vm.chatInput.value,'');assert.equal(vm.sendFail.value,'');delivered=true
  await vm.pollReceipts();assert.equal(vm.sendPhase.value,'delivered');assert.equal(vm.chatInput.value,'');assert.equal(vm.chatMsgs.value.length,0);scope.stop()
 })
 test('已有结果未知指令时人工发送仍可独立提交',async()=>{

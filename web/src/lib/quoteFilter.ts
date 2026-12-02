@@ -38,7 +38,7 @@ const TENORS: Record<string, { group: string; min: number; max: number }> = {
 }
 
 export const FILTER_GROUPS: { title: string; chips: string[] }[] = [
-  { title: '当前状态', chips: ['全部', '待询价', '询价中', '待回执', '发送失败', '转人工', '已报价', '还价中', '待人工确认', '已成交', '已暂停', '未成交', '已撤价', '已放弃', '待核对', '停止中'] },
+  { title: '当前状态', chips: ['全部', '待询价', '询价中', '询价失败', '询价完成'] },
   { title: '方案', chips: ['默认方案', 'Z1', 'D1', 'D3', '习情', '我的关注'] },
   { title: '报价类型', chips: ['全部', '实盘', '可部分执行', '意向价'] },
   { title: '清算', chips: ['全部', '+0', '+1', '+N'] },

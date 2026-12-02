@@ -538,8 +538,8 @@ def complete_v2(complete):
             raw_path = complete/entry['artifact']
             raw = json.loads(raw_path.read_text())
             inputs = json.loads(raw['run']['inputs'])
-            inputs['sys.query'] = ('Execute the current versioned '+row['stage']+
-                ' stage and return its JSON contract. [xunjia_recovery_trace='+row['request_trace_id']+']')
+            from server.negotiation.chatflow import stage_query
+            inputs['sys.query'] = stage_query(row['stage'], json.loads(inputs['context_json']))+' [xunjia_recovery_trace='+row['request_trace_id']+']'
             raw['run']['inputs'] = dump(inputs)
             for index, node in enumerate(raw['nodes']): node['index'] = index
             write(raw_path, raw)

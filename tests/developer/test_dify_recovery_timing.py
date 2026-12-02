@@ -57,7 +57,7 @@ def test_wall_rollback_keeps_monotonic_trace_and_unique_native_query_without_tou
         assert row['boot_id'] == BOOT
         assert row['ended_at'] < row['started_at'], 'Keep the actual wall rollback, do not rewrite it'
         assert row['ended_monotonic'] - row['started_monotonic'] == 2
-        assert payload['query'] == ('Execute the current versioned analysis stage and return its JSON contract.'
+        assert payload['query'] == ('解析本轮询价消息；返回2.2版JSON契约。'
                                    ' [xunjia_recovery_trace=' + row['request_trace_id'] + ']')
         sent = json.loads(payload['inputs']['context_json'])
         assert sent == {key: value for key, value in {**context, 'schema_version': '2.2',

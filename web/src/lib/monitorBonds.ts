@@ -10,16 +10,13 @@ export function monitorTradeDay(now: Date = new Date()): string {
   return `${part('year')}-${part('month')}-${part('day')}`
 }
 
-/** Presentation only: raw sessions and historical message associations are retained. */
-export function isCurrentInquiry(bond: CpBond, day: string): boolean {
-  return bond.tradeDay === day && bond.stage === '询价中'
-    && (!bond.groupState || bond.groupState === 'OPEN')
-    && bond.groupSendAllowed !== false && bond.memberSendAllowed !== false
+/** Business status is authoritative. Receipt latency and pause controls do not hide an open inquiry. */
+export function isCurrentInquiry(bond: CpBond, _day?: string): boolean {
+  return bond.stage === '询价中'
 }
 
-/** Today's paused or handed-off members keep an explicit recovery action. */
-export function canResumeInquiry(bond: CpBond, day: string): boolean {
-  return bond.tradeDay === day && ['已暂停', '待人工确认'].includes(bond.stage)
-    && bond.groupState === 'OPEN' && bond.groupSendAllowed !== false
-    && bond.memberSendAllowed === false && !!bond.sessionId
+/** A paused open member keeps its explicit recovery action without leaving the board. */
+export function canResumeInquiry(bond: CpBond, _day?: string): boolean {
+  return isCurrentInquiry(bond) && bond.groupState === 'OPEN'
+    && bond.groupSendAllowed !== false && bond.memberSendAllowed === false && !!bond.sessionId
 }

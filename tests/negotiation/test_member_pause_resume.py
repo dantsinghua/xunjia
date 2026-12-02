@@ -1,6 +1,7 @@
 """Peer/bond-only pauses keep previous negotiations, facts and unknown receipts."""
 import pytest
 from tests.negotiation_support import store_group
+from tests.negotiation.conftest import world  # Explicit dependency for independently collected shards.
 
 
 @pytest.mark.parametrize('state',['QUEUED','PENDING','UNKNOWN'])

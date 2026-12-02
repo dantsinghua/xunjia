@@ -261,7 +261,7 @@ def test_native_sent_only_moves_one_member_and_preserves_unfilled_group(desk, la
     case.reconnect()
     group, peer = case.projection()
     assert peer['member_handoff_pending'] and peer['send_allowed'] == 0
-    assert status_label(group, peer) == '待人工确认'
+    assert status_label(group, peer) == '询价完成'
     assert group['state'] == 'OPEN' and group['send_allowed'] == 1
     assert group['summary']['reported_shortfall_wan'] == '1000'
     assert group['summary']['final_confirmed_volume_wan'] == '0'
@@ -342,7 +342,7 @@ def test_manual_resume_then_pause_does_not_resurrect_old_handoff(desk):
     desk.store.set_sending(OWNER, False, member_id=desk.member)
     desk.reconnect()
     group, peer = desk.projection()
-    assert not peer['member_handoff_pending'] and status_label(group, peer) == '已暂停'
+    assert not peer['member_handoff_pending'] and status_label(group, peer) == '询价中'
     desk.receipt(cid, 'SENT', 'notice-before-resume')
     assert desk.projection()[1]['member_handoff_pending'] is False
 

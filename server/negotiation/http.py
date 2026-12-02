@@ -265,7 +265,7 @@ def router(service,market,tools,transport,*,collector_selection=None):
     def detail(request:Request,cp:str=''):
         rows=service.sessions(owner(request));rows=[s for s in rows if not cp or s['peer_id']==cp]
         return {'ok':True,'data':[{'id':s['session_id'],'group_id':s['group_id'],'name':s['policy'].get('name',s['bond_code']),'code':s['bond_code'],
-            'state':s['state'],'policy':s['policy'],'quotes':s['quotes'],'peer_quote':s['peer_quote'],'our_quote':s['our_quote'],
+            'state':s['inquiry_status'],'control_state':s['state'],'policy':s['policy'],'quotes':s['quotes'],'peer_quote':s['peer_quote'],'our_quote':s['our_quote'],
             'dir':s['policy'].get('our_side'),'my_floor':s['policy'].get('limit_yield_pct'),'my_vol_wan':s['policy'].get('volume_wan'),
             'theirVol':s['peer_quote']['volume_wan'],'peer_final_yield':s['peer_quote'].get('yield_pct'),'summary':s['summary'],
             'analysis_pending':s['analysis_pending'],'trader':request.state.user.display_name} for s in rows]}

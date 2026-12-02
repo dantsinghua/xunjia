@@ -120,7 +120,7 @@ def test_sql_status_filter_is_derived_only_from_authenticated_owners_sessions(sq
     draft = service.preview("a", "sql-owner-preview", [{"code": "000001.IB", "name": "SQL合成券1", "peer_ids": ["sql-peer"],
                             "our_side": "BUY", "volume_wan": "1000", "opening_yield_pct": "2.50", "limit_yield_pct": "2.40", "step_bp": "2"}])
     service.confirm("a", draft["batch_id"], draft["version"], "sql-owner-confirm")
-    pending = json.dumps({"chips": {"当前状态": 3}})
+    pending = json.dumps({"chips": {"当前状态": 2}})
     own = client.get("/api/bonds", headers=headers(tokens["a"]), params={"filter": pending}).json()
     foreign = client.get("/api/bonds", headers=headers(tokens["b"]), params={"filter": pending, "user_id": "a"}).json()
     assert own["total"] == 1 and [row["code"] for row in own["data"]] == ["000001.IB"]

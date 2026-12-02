@@ -148,6 +148,15 @@ class InstitutionRuntime:
     def online(self, wb, uid, *, owner=None):
         return self.availability(wb,uid,owner=owner)["ready"]
 
+    @staticmethod
+    def _confirmed_context(preferences):
+        # A handshake is durable proof, not a cached online check. Current
+        # ownership/availability is checked separately by readiness_guard.
+        return bool(preferences.get('context_ready')
+                    and not preferences.get('relay_key_confirmation_pending')
+                    and not preferences.get('claim_release')
+                    and preferences.get('claim_switch',{}).get('state')!='pending')
+
     def adapter(self, owner, wb, uid, *, preferences=None):
         with self._lock:
             account=self.claims.account(owner,wb,uid)
@@ -162,7 +171,9 @@ class InstitutionRuntime:
                     and old.wire_epoch==preferences.get('relay_wire_epoch') and old.claim_record==claim
                     and old.managed_claim==is_managed and old.releasing==bool(preferences.get('claim_release'))
                     and old.switching==(preferences.get('claim_switch',{}).get('state')=='pending')
-                    and old.transport_renewal_pending==bool(preferences.get('relay_key_confirmation_pending'))):return old
+                    and old.transport_renewal_pending==bool(preferences.get('relay_key_confirmation_pending'))):
+                old.context_ready=self._confirmed_context(preferences)
+                return old
             binding=self.keys.binding(wb,uid,owner);paths=account_paths(wb,uid)
             ledger=[owner,wb,uid,context]
             if preferences.get('relay_wire_epoch'):
@@ -177,8 +188,7 @@ class InstitutionRuntime:
             adapter.claim_record=claim
             adapter.releasing=bool(preferences.get('claim_release'))
             adapter.switching=preferences.get('claim_switch',{}).get('state')=='pending'
-            adapter.context_ready=(bool(preferences.get("context_ready")) and not adapter.transport_renewal_pending
-                                   and not adapter.releasing and not adapter.switching and self.claims.allowed(owner,wb,uid,preferences,account))
+            adapter.context_ready=self._confirmed_context(preferences)
             adapter.readiness_guard=lambda:self.claims.permits_adapter(adapter)
             adapter.publication_guard=lambda:(_RETIRING_ADAPTER.get() is adapter and not adapter.managed_claim
                 or (not self.changing and self.current_adapter(owner) is adapter and adapter.readiness_guard()))
@@ -203,6 +213,7 @@ class InstitutionRuntime:
                 or adapter.context_version!=prefs.get('context_version')
                 or adapter.wire_epoch!=prefs.get('relay_wire_epoch')):
             adapter=self.install(owner,binding["workbench_id"],binding["account_uid"])
+        adapter.context_ready=self._confirmed_context(prefs)
         return adapter
 
     def recover_manual_fence(self,owner,context,command_id):
@@ -283,6 +294,7 @@ class InstitutionRuntime:
                         or payload.get('renewal_challenge')!=prefs[account_claims.KEY]['request']['renewal_challenge']):
                     return
                 if prefs.get('context_ready') and not prefs.get('relay_key_confirmation_pending') and not prefs.get('manual_fence_sync'):
+                    adapter.context_ready=self._confirmed_context(prefs)
                     return
                 prefs.pop('relay_key_confirmation_pending',None)
             elif prefs.get('relay_key_confirmation_pending'):
@@ -291,7 +303,8 @@ class InstitutionRuntime:
                     return
                 prefs.pop('relay_key_confirmation_pending')
             elif prefs.get('context_ready') and not prefs.get('manual_fence_sync'):
-                return  # Duplicate handshake cannot replace an already established fence.
+                adapter.context_ready=self._confirmed_context(prefs)
+                return  # Repair memory only; never replace an established fence.
             if prefs.get('manual_fence_sync'):
                 if adapter.binding.owner_user_id!=owner or not manual_fence_sync.complete(self.repository,tx,owner,binding,prefs,payload):
                     self.errors['context:'+adapter.binding.account_uid]='MANUAL_FENCE_SYNC_PROOF_INVALID'
@@ -309,6 +322,9 @@ class InstitutionRuntime:
         return self.attach(owner,uid,adapter)
 
     def attach(self,owner,uid,adapter):
+        for key,previous in self.transport.adapters.items():
+            if key[0]==owner and key[2]=="oss" and previous is not adapter:
+                previous.context_ready=False  # Detached objects cannot retain an execution grant.
         self.transport.adapters={k:v for k,v in self.transport.adapters.items() if k[0]!=owner or k[2]!="oss"} | {(owner,uid,"oss"):adapter}
         return adapter
 

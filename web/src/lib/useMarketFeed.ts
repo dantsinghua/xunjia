@@ -377,7 +377,7 @@ export function useMarketFeed(options: MarketFeedOptions) {
         if (!prior || returned.has(id) || (row.flowId ?? -1) <= (prior.flowId ?? -1)) continue
         // REST omitted this identity. Only its newer public observation is vouched for.
         data.push({...row, ib:'—', io:'—', ibv:'—', iov:'—', buyMgr:'—', sellMgr:'—',
-          qtFields:undefined, qtStatus:undefined, hasActiveIntent:false, intentConflicts:undefined, status:'待核对'})
+          qtFields:undefined, qtStatus:undefined, hasActiveIntent:false, intentConflicts:undefined, status:'待询价'})
       }
       if (data.length !== page.data.length || data.some((row,i)=>row.flowId !== page.data[i].flowId)) data.sort(compareOrder)
       const head = data.slice(0,PAGE)
