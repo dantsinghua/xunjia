@@ -35,7 +35,6 @@ restore_transaction = frozen.restore_transaction
 
 DEFAULT_BACKEND = 'http://127.0.0.1:18770'
 LOCATIONS = 'nginx-xunjia-locations.conf'
-LEGACY_LOCATIONS = 'nginx-xunjia-locations.legacy.conf'
 MAP = 'nginx-xunjia-map.conf'
 
 
@@ -112,46 +111,43 @@ def rendered_snippets(config, snippets, backend, backup_root):
     """Render business proxy targets while keeping the independent control upstream fixed."""
     snippets = Path(snippets)
     if not backend:
-        yield snippets
+        yield snippets, None
         return
     current = Path(config) / 'xunjia-locations.conf'
     if current.is_symlink():
         raise MountError('TARGET_SYMLINK_UNREVIEWED')
     installed = current.read_bytes() if current.is_file() else None
-    if installed is None and backend == DEFAULT_BACKEND:
-        yield snippets
+    if installed is None and backend==DEFAULT_BACKEND:
+        yield snippets,None
         return
-    original = (snippets / LOCATIONS).read_bytes()
-    legacy = snippets / LEGACY_LOCATIONS
-    old = legacy.read_bytes() if legacy.is_file() else None
-    if backend == DEFAULT_BACKEND and installed in (None, original, old):
-        yield snippets
-        return
-    literal = b'proxy_pass ' + DEFAULT_BACKEND.encode('ascii') + b'/;'
-    replacement = b'proxy_pass ' + backend.encode('ascii') + b'/;'
-    if original.count(literal) != 2:
+    original=(snippets/LOCATIONS).read_bytes()
+    literal=b'proxy_pass '+DEFAULT_BACKEND.encode('ascii')+b'/;'
+    if original.count(literal)!=2:
         raise MountError('BUSINESS_ROUTE_TEMPLATE_UNREVIEWED')
+    desired=original.replace(literal,b'proxy_pass '+backend.encode('ascii')+b'/;')
+    previous=None
+    if installed is not None and installed!=desired:
+        if installed!=original and not previously_installed(current,installed,backup_root):
+            raise MountError('EXISTING_XUNJIA_SNIPPET_DIFFERS')
+        previous=installed
+    if desired==original:
+        yield snippets,previous
+        return
     with TemporaryDirectory(prefix='xunjia-routes-') as temp:
-        root = Path(temp)
-        desired = original.replace(literal, replacement)
-        (root / LOCATIONS).write_bytes(desired)
-        shutil.copyfile(snippets / MAP, root / MAP)
-        if installed is not None and installed != desired:
-            trusted = installed in (original,old) or (old and installed == old.replace(literal,replacement))
-            if not trusted and not previously_installed(current, installed, backup_root):
-                raise MountError('EXISTING_XUNJIA_SNIPPET_DIFFERS')
-            (root / LEGACY_LOCATIONS).write_bytes(installed)
-        yield root
+        root=Path(temp)
+        (root/LOCATIONS).write_bytes(desired)
+        shutil.copyfile(snippets/MAP,root/MAP)
+        yield root,previous
 
 
 def plan(config_dir, snippets, *, backend=None, backup_root=None):
-    with rendered_snippets(config_dir, snippets, backend, backup_root) as rendered:
-        return frozen.plan(config_dir, rendered)
+    with rendered_snippets(config_dir, snippets, backend, backup_root) as (rendered,previous):
+        return frozen.plan(config_dir,rendered,previous_locations=previous)
 
 
 def apply(config_dir, snippets, backup_root, runner, check, *, persist=None, backend=None):
-    with rendered_snippets(config_dir, snippets, backend, backup_root) as rendered:
-        site, before, planned = frozen.plan(config_dir, rendered)
+    with rendered_snippets(config_dir, snippets, backend, backup_root) as (rendered,previous):
+        site, before, planned = frozen.plan(config_dir,rendered,previous_locations=previous)
 
         def verify(phase):
             if phase == 'before':
@@ -162,7 +158,7 @@ def apply(config_dir, snippets, backup_root, runner, check, *, persist=None, bac
                 raise MountError('CONFIG_CHANGED_DURING_APPLY_NO_OVERWRITE')
             check(phase)
 
-        return frozen.apply(config_dir, rendered, backup_root, runner, verify, persist=persist)
+        return frozen.apply(config_dir, rendered, backup_root, runner, verify, persist=persist, previous_locations=previous)
 
 
 def portal_host(site):

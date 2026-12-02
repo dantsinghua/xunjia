@@ -7,7 +7,7 @@ import zhCN from 'ant-design-vue/es/locale/zh_CN'
 import { useRoute, useRouter } from 'vue-router'
 import { antdTheme } from './theme'
 import { clearImState, imBoundAccount, setImBinding } from './lib/imLink'
-import { AUTH_TOKEN_KEY, authToken, requestJson, revokeAuthToken, setAuthToken, setAuthUserId } from './lib/http'
+import { AUTH_CHANGE_KEY, AUTH_TOKEN_KEY, LOGIN_PENDING_KEY, HttpError, authChangeId, authToken, replaceAuthToken, requestJson, revokeAuthToken, setAuthUserId } from './lib/http'
 import { appPath } from './lib/appBase'
 import { shanghaiDateTime } from './lib/format'
 
@@ -19,53 +19,170 @@ const router = useRouter()
 const portalFailure = ref(false)
 const authReady = ref(false)
 const authBusy = ref(false)
+const loggingOut = ref(false)
 const authError = ref('')
 const identity = ref<{user_id:string;display_name:string;account_uid:string|null;binding:unknown}|null>(null)
 provide('authenticatedDisplayName', computed(() => identity.value?.display_name?.trim() || ''))
 provide('authenticatedUserId', computed(() => identity.value?.user_id || ''))
-// 登录进行中又收到 storage 变化或重试:不丢弃,当前一轮结束后按最新一次参数重跑。
-let queuedAuth: { provided?: SsoProof; destination?: string } | null = null
-async function authenticate(provided?: SsoProof, destination?: string) {
-  if (authBusy.value) { queuedAuth = { provided, destination }; return }
-  authBusy.value = true; authReady.value = false; authError.value = ""
-  let fromPortal = false
-  try {
-    // Finish the initial navigation before consuming its portal parameters.
-    await router.isReady()
-    const incoming = provided ? { present: false, proof: null } : consumeSsoLocation()
-    if (incoming.present) await router.replace(location.hash.slice(1) || "/")
-    fromPortal = incoming.present
-    const proof = provided || incoming.proof
-    if (provided || incoming.present) {
-      clearImState(); setAuthUserId(""); setAuthToken(""); identity.value = null; portalFailure.value = false
-      if (!proof) throw new Error("门户登录参数不完整，请从门户重新进入")
-      const res = await requestJson<{ok:boolean;token?:string;hint?:string}>("/api/auth/business-sso", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(proof)})
-      if (!res.ok || !res.token) throw new Error(res.hint || "单点登录失败")
-      setAuthToken(res.token)
-    }
-    if (!authToken()) return
-    const me = await requestJson<{ok:boolean;hint?:string;data:NonNullable<typeof identity.value>}>("/api/auth/me")
-    if (!me.ok || !me.data?.user_id) throw new Error(me.hint || "身份验证失败")
-    identity.value = me.data; setImBinding(me.data.binding, me.data.account_uid); setAuthUserId(me.data.user_id)
-    authReady.value = true; portalFailure.value = false
-    if (destination && ["/quote", "/monitor", "/chat", "/link"].includes(destination)) await router.replace(destination)
-  } catch (e) {
-    identity.value = null; clearImState(); setAuthUserId(""); portalFailure.value = fromPortal
-    authError.value = e instanceof Error ? e.message : "登录失败"
-  } finally {
-    authBusy.value = false
-    const next = queuedAuth; queuedAuth = null
-    if (next) void authenticate(next.provided, next.destination)
-  }
-}
-function expired() { clearImState(); setAuthUserId(""); authReady.value = false; identity.value = null; authError.value = "登录已失效，请重新登录或从门户进入" }
-function logout() {
-  void revokeAuthToken()
-  clearImState(); setAuthToken(""); setAuthUserId(""); identity.value = null; authReady.value = false; portalFailure.value = false; authError.value = ""
+let sessionRevision = 0
+let observedToken = authToken()
+let displayedToken = ''
+let pendingReplacement: { revision: number; epoch: string } | null = null
+
+function clearIdentity() {
+  displayedToken = ''
+  identity.value = null
+  authReady.value = false
+  clearImState()
+  setAuthUserId('')
 }
 
-// key 为 null 表示其他标签执行了 localStorage.clear()。
-function storageChanged(event: StorageEvent) { if (event.key === AUTH_TOKEN_KEY || event.key === null) { expired(); void authenticate() } }
+function followSharedSession() {
+  observedToken = authToken()
+  if (observedToken) { sessionStorage.removeItem(LOGIN_PENDING_KEY); void authenticate() }
+  else expired()
+}
+
+async function authenticate(provided?: SsoProof | {password:string}, destination?: string, entry?: ReturnType<typeof consumeSsoLocation>) {
+  const revision = ++sessionRevision
+  const current = () => revision === sessionRevision
+  const expected = observedToken, epoch = authChangeId()
+  let candidate = '', replacing = false
+  let fromPortal = false
+  authBusy.value = true
+  loggingOut.value = false
+  authError.value = ''
+  clearIdentity()
+  try {
+    await router.isReady()
+    if (!current()) return
+    const incoming = entry ?? (provided ? { present: false, proof: null } : consumeSsoLocation())
+    fromPortal = incoming.present
+    replacing = !!provided || fromPortal
+    if (replacing) {
+      pendingReplacement = {revision, epoch}
+      sessionStorage.setItem(LOGIN_PENDING_KEY, fromPortal ? 'portal' : 'login')
+      portalFailure.value = false
+    }
+    if (fromPortal) await router.replace(location.hash.slice(1) || '/')
+    if (!current()) return
+    if (authToken() !== expected || authChangeId() !== epoch) { followSharedSession(); return }
+    if (!replacing && sessionStorage.getItem(LOGIN_PENDING_KEY)) {
+      portalFailure.value = sessionStorage.getItem(LOGIN_PENDING_KEY) === 'portal'
+      authError.value = portalFailure.value ? '上次门户登录未完成，请从门户重新进入' : '上次登录未完成，请重新登录'
+      return
+    }
+    if (replacing) {
+      const proof = provided || incoming.proof
+      if (!proof) throw new Error('门户登录参数不完整，请从门户重新进入')
+      const path = 'password' in proof ? "/api/auth/fixed-login" : "/api/auth/business-sso"
+      const response = await requestJson<{ok:boolean;token?:string;hint?:string}>(path, {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(proof),
+      }, expected)
+      if (response.ok !== true || !response.token?.trim()) throw new Error(response.hint || '登录失败')
+      candidate = response.token
+    }
+    if (!current() || (!candidate && !expected)) return
+    const token = candidate || expected
+    const me = await requestJson<{ok:boolean;hint?:string;data:NonNullable<typeof identity.value>}>('/api/auth/me', {}, token)
+    if (!current()) return
+    if (!me.ok || typeof me.data?.user_id !== 'string' || !me.data.user_id.trim()) {
+      throw new Error(me.hint || '身份验证失败，请重新登录')
+    }
+    // A second tab may finish while this exchange or /me is in flight.
+    if (!await replaceAuthToken(expected, token, current, candidate ? {epoch,allowExpired:true} : undefined) || authToken() !== token) {
+      if (current()) followSharedSession()
+      return
+    }
+    if (!current()) return
+    sessionStorage.removeItem(LOGIN_PENDING_KEY)
+    observedToken = displayedToken = token
+    identity.value = me.data
+    setImBinding(me.data.binding, me.data.account_uid)
+    setAuthUserId(me.data.user_id, token)
+    authReady.value = true
+    portalFailure.value = false
+    if (destination && ['/quote','/monitor','/chat','/link'].includes(destination)) await router.replace(destination)
+  } catch (error) {
+    if (!current()) return
+    if ((authToken() && authToken() !== expected) || authChangeId() !== epoch) { followSharedSession(); return }
+    // If the exchange failed, retain the captured bearer until its revocation is confirmed.
+    // The per-tab pending marker contains no credential and prevents restoring it on refresh.
+    const invalid = error instanceof HttpError && error.status === 401
+    if (expected && (replacing ? !!candidate || await revokeAuthToken(expected) : invalid)) {
+      try { await replaceAuthToken(expected, '', current) }
+      catch { /* The per-tab gate still blocks restoring a failed replacement. */ }
+    }
+    if (!current()) return
+    observedToken = authToken()
+    portalFailure.value = fromPortal
+    authError.value = error instanceof Error ? error.message : '登录失败，请重试'
+  } finally {
+    if (candidate && candidate !== authToken()) void revokeAuthToken(candidate)
+    if (pendingReplacement?.revision === revision) pendingReplacement = null
+    if (current()) authBusy.value = false
+  }
+}
+
+function expired() {
+  sessionRevision++
+  loggingOut.value = false
+  observedToken = authToken()
+  authBusy.value = false
+  clearIdentity()
+  authError.value = '登录已失效，请重新登录或从门户进入'
+}
+
+async function logout() {
+  const revision = ++sessionRevision, token = displayedToken, epoch = authChangeId()
+  loggingOut.value = !!token
+  pendingReplacement = null
+  // Returning from a failed portal opens the local login form; its prior bearer stays quarantined.
+  sessionStorage.setItem(LOGIN_PENDING_KEY, 'login')
+  authBusy.value = false
+  clearIdentity()
+  authError.value = ''
+  portalFailure.value = false
+  if (!token) { observedToken = authToken(); return }
+  try {
+    void revokeAuthToken(token)
+    await replaceAuthToken(token, '', () => revision === sessionRevision, {epoch,allowExpired:true})
+  } catch {
+    if (revision === sessionRevision) authError.value = '无法同步登出状态，请刷新后重新验证'
+    return
+  } finally {
+    if (revision === sessionRevision) loggingOut.value = false
+  }
+  if (revision !== sessionRevision) return
+  sessionStorage.removeItem(LOGIN_PENDING_KEY)
+  if (authToken()) followSharedSession()
+  else observedToken = ''
+}
+
+function reconcileSharedSession(force = false) {
+  const token = authToken(), pending = pendingReplacement
+  if (!force && pending?.revision === sessionRevision && !token && authChangeId() === pending.epoch) {
+    return  // Another tab saw the old bearer's 401 before our exchange response arrived.
+  }
+  if (!force && token === observedToken && (!pending || authChangeId() === pending.epoch)) return
+  if (portalFailure.value && !authBusy.value) { observedToken = token; return }
+  followSharedSession()
+}
+
+function storageChanged(event: StorageEvent) {
+  if (event.key === AUTH_TOKEN_KEY || event.key === AUTH_CHANGE_KEY || event.key === null) {
+    reconcileSharedSession(event.key === null)
+  }
+}
+function expiredRequest() {
+  if (pendingReplacement?.revision === sessionRevision && !authToken() && authChangeId() === pendingReplacement.epoch) return
+  expired()
+}
+function reconcileVisibleSession() { if (!document.hidden) reconcileSharedSession() }
+function portalNavigation() {
+  const incoming = consumeSsoLocation()
+  if (incoming.present) void authenticate(undefined, undefined, incoming)
+}
 
 const now = ref('')
 let timer: number | undefined
@@ -79,8 +196,25 @@ const NAVS = [
 const activePath = computed(() => route.path)
 
 function tick() { now.value = shanghaiDateTime() }
-onMounted(() => { tick(); timer = window.setInterval(tick, 1000); window.addEventListener('xj-auth-expired', expired); window.addEventListener('storage', storageChanged); void authenticate() })
-onBeforeUnmount(() => { if (timer) clearInterval(timer); window.removeEventListener('xj-auth-expired', expired); window.removeEventListener('storage', storageChanged) })
+onMounted(() => {
+  tick()
+  timer = window.setInterval(tick, 1000)
+  window.addEventListener('xj-auth-expired', expiredRequest)
+  window.addEventListener('storage', storageChanged)
+  window.addEventListener('hashchange', portalNavigation)
+  window.addEventListener('pageshow', reconcileVisibleSession)
+  document.addEventListener('visibilitychange', reconcileVisibleSession)
+  void authenticate()
+})
+onBeforeUnmount(() => {
+  sessionRevision++
+  if (timer) clearInterval(timer)
+  window.removeEventListener('xj-auth-expired', expiredRequest)
+  window.removeEventListener('storage', storageChanged)
+  window.removeEventListener('hashchange', portalNavigation)
+  window.removeEventListener('pageshow', reconcileVisibleSession)
+  document.removeEventListener('visibilitychange', reconcileVisibleSession)
+})
 </script>
 
 <template>
@@ -122,7 +256,8 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer); window.removeEventListe
 
         <main class="pane">
           <router-view v-if="authReady" />
-        <LoginGate v-else :busy="authBusy" :error="authError" :portal-failure="portalFailure" @login="authenticate" @retry="authenticate()" @reset="logout" />
+          <p v-else-if="loggingOut" role="status">正在退出登录…</p>
+          <LoginGate v-else :busy="authBusy" :error="authError" :portal-failure="portalFailure" @login="authenticate" @fixed-login="password => authenticate({password})" @retry="authenticate()" @reset="logout" />
         <p v-if="authReady && !imBoundAccount?.account_uid && route.path !== '/link'" role="alert" style="text-align:center">当前本人账号尚未绑定企点，发送功能不可用。</p>
         </main>
       </div>

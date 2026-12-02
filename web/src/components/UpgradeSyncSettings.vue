@@ -12,7 +12,7 @@ const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true }
 
 const recoveryPath = appPath('/upgrade-recovery')
 const state = ref<UpgradeSyncStatus | null>(null)
-const scheduleEnabled = ref(true), scheduleDirty = ref(false), savingSchedule = ref(false)
+const scheduleEnabled = ref(false), scheduleDirty = ref(false), savingSchedule = ref(false)
 const reading = ref(false), submitting = ref(false), fresh = ref(false)
 const error = ref(''), submitError = ref(''), reconnecting = ref(false)
 const diagnostics = ref<UpgradeDiagnostics | null>(null), diagnosticsOpen = ref(false)
@@ -48,7 +48,7 @@ function applyStatus(value: UpgradeSyncStatus) {
   if (!identityCurrent()) return
   if (state.value?.job?.id !== value.job?.id || !upgradeDiagnosticsVisible(value)) resetDiagnostics()
   state.value = value
-  if (!scheduleDirty.value) scheduleEnabled.value = value.schedule?.enabled ?? true
+  if (!scheduleDirty.value) scheduleEnabled.value = value.schedule?.enabled === true
   fresh.value = true; error.value = ''; reconnecting.value = false
   if (uncertainBaseline.value !== null && value.job && value.job.id !== uncertainBaseline.value) rememberPending(null)
   if (diagnosticsOpen.value) void loadDiagnostics()
@@ -222,8 +222,9 @@ onBeforeUnmount(() => {
     <p>从升级专用通道同步增量升级包，准备期间旧版继续运行；校验通过后切换版本，服务会短暂停顿。升级失败时自动恢复旧版，本页会自动读取升级和恢复结果。</p>
     <p><a :href="recoveryPath" target="_blank" rel="noopener noreferrer" data-testid="upgrade-recovery-link">升级恢复与诊断</a>：可提前打开或收藏此独立页面，业务服务暂时不可用时仍可查看升级状态与诊断。</p>
     <div class="autoupgrade" data-testid="upgrade-auto-settings"><slot name="autoupgrade">
-      <label><input v-model="scheduleEnabled" type="checkbox" :disabled="!state?.can_upgrade || savingSchedule" @change="scheduleDirty=true" />每天北京时间00:00自动检查并升级</label>
+      <label><input v-model="scheduleEnabled" type="checkbox" :disabled="!state?.can_upgrade || savingSchedule" @change="scheduleDirty=true" />每天{{ state?.schedule?.time ? '北京时间' + state.schedule.time : '' }}自动检查并升级</label>
       <p>每天自动检查一次；与手动升级共用互斥保护，正在升级时不会重复执行。手动升级仍可随时发起。</p>
+      <p v-if="state?.schedule?.code === 'UPGRADE_SCHEDULE_INVALID'" role="alert">自动升级设置无法读取，已暂停。请核对开关后重新保存。</p>
       <p v-if="state?.schedule?.last_day">最近自动检查日期：{{ state.schedule.last_day }}</p>
       <p v-if="state?.log_delivery">诊断日志回传：{{ ({pending:'等待回传',sending:'回传中',uploaded:'已回传文件中转服务',failed:'回传失败，将再次尝试',unknown:'结果待核对，已保留本地日志'} as Record<string,string>)[state.log_delivery.state] || '等待回传' }}</p>
     </slot></div>
@@ -242,7 +243,7 @@ onBeforeUnmount(() => {
         <button class="btn-ghost" type="button" data-testid="upgrade-log-download" :disabled="downloadingLog || authExpired" @click="downloadLog">{{ downloadingLog ? '正在下载…' : '下载诊断日志' }}</button>
         <button v-if="diagnosticsOpen" class="btn-ghost" type="button" :disabled="diagnosticsLoading || authExpired" @click="loadDiagnostics">刷新诊断</button>
       </template>
-      <slot name="autoupgrade-actions"><button class="btn-ghost" type="button" data-testid="upgrade-auto-save" :disabled="!scheduleDirty || savingSchedule || !state?.can_upgrade" @click="saveSchedule">{{ savingSchedule ? '正在保存…' : '保存自动升级配置' }}</button></slot>
+      <slot name="autoupgrade-actions"><button class="btn-ghost" type="button" data-testid="upgrade-auto-save" :disabled="(!scheduleDirty && !state?.schedule?.code) || savingSchedule || !state?.can_upgrade" @click="saveSchedule">{{ savingSchedule ? '正在保存…' : '保存自动升级配置' }}</button></slot>
     </div>
   </section>
 </template>

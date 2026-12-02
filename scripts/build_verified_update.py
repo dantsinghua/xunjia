@@ -63,7 +63,7 @@ def collector_inputs(root, reference, prior, wheel=None):
         if retained.parent != Path('collector-runtime') or retained.suffix != '.whl':
             raise ValueError('COLLECTOR_RUNTIME_WHEEL_REQUIRED')
         wheel = reference / retained
-    return collector_files(root, Path(wheel), require_current=True)
+    return collector_files(root, Path(wheel))
 
 
 def copy_artifact(source, destination):
@@ -71,10 +71,16 @@ def copy_artifact(source, destination):
     shutil.copy2(source, destination)
 
 
-def copy_reference(reference, reference_files, target, collector, previous_wheel=None):
+def copy_reference(reference, reference_files, target, collector, previous_wheel=None, *, inputs=None):
     from deploy.common import sha256
+    from deploy.build_offline import input_files
+    if inputs is None:inputs=input_files(ROOT)
+    managed_roots={'app','deploy','scripts','sql','dify','tests'}
     for name, expected in reference_files.items():
         relative = Path(name)
+        # A platform baseline may supply binary dependencies, never retired application sources.
+        if relative.parts[0] in managed_roots and name not in inputs and name!='app/requirements.lock':
+            continue
         # Only immutable manifest entries are inherited. All config, even
         # accidentally manifested site files, comes from reviewed templates.
         if relative.parts[0] == 'config' or relative.parts[:2] == ('frontend', 'dist'):
@@ -206,8 +212,8 @@ def assemble(reference, reference_files, target, output, collector, prior, front
     from deploy.common import sha256, verify_bundle
     from deploy.frontend_build import verify_frontend_build
     wheel_name = next((name for name in collector if name.endswith('.whl')), None)
-    copy_reference(reference, reference_files, target, collector, prior.get('collector_runtime'))
-    inputs = input_files(ROOT)
+    inputs = input_files(ROOT,release=True)
+    copy_reference(reference, reference_files, target, collector, prior.get('collector_runtime'), inputs=inputs)
     copy_release_configuration(inputs, target)
     for name, source in inputs.items():
         if name.partition('/')[0] not in ('app','deploy','scripts','sql','dify'):
@@ -220,7 +226,7 @@ def assemble(reference, reference_files, target, output, collector, prior, front
         if sha256(destination) != expected:raise ValueError('SOURCE_CHANGED_DURING_BUILD')
         if source.suffix == '.py':compile(destination.read_bytes(), str(source), 'exec')
     if wheel_name is not None:
-        collector_files(target / 'app', target / wheel_name, require_current=True)
+        collector_files(target / 'app', target / wheel_name)
     shutil.copytree(ROOT / 'web/dist', target / 'frontend/dist')
     if verify_frontend_build(ROOT / 'web', target / 'frontend/dist') != frontend:
         raise ValueError('FRONTEND_CHANGED_DURING_BUILD')

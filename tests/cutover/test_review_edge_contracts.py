@@ -4,7 +4,7 @@ import pytest
 from server.negotiation.slots import collect_candidates
 from server.negotiation.prices import InvalidFact
 from server.reference_data import ReferenceSnapshot
-from test_reference_window_policy import Desk, OWNER, DAY
+from tests.cutover.test_reference_window_policy import Desk, OWNER, DAY
 from test_review_valuation_recovery import source_market
 @pytest.mark.parametrize("text", ["SYN-A 估值-5%收", "估值-50万元", "估值加5000万", "估值-5.2%出"])
 def test_explicit_non_bp_units_do_not_become_bp(text):

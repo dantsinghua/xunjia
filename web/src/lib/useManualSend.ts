@@ -45,8 +45,9 @@ export function useManualSend(options: {
   })
 
   const pendingReceipts = reactive(new Map<string, SendOrigin>())
-  const unknownPending=computed(()=>selCp.value?.bonds.some(b=>b.commandState==='UNKNOWN')||[...pendingReceipts.values()].some(origin=>origin.account===accountScope()&&origin.cp===selCp.value?.id&&origin.status==='unknown'))
-  const sendLabel = computed(() => unknownPending.value ? '待核对' : sendPhase.value === 'delivered' ? '已发送' : sendPhase.value === 'submitted' ? '已提交' : '发 送')
+  // 结果未知不拦截发送：后端允许独立人工消息接在 UNKNOWN 之后，
+  // 同请求同文由后端幂等收敛，改文则是新的独立命令，不会重发上一条。
+  const sendLabel = computed(() => sendPhase.value === 'delivered' ? '已发送' : sendPhase.value === 'submitted' ? '已提交' : '发 送')
   let receiptBusy = false
   async function pollReceipts() {
     if (receiptBusy || disposed()) return
@@ -89,7 +90,7 @@ export function useManualSend(options: {
   async function sendChat() {
     const draft = currentDraft.value, cp = selCp.value?.id
     const t = draft?.text.trim()
-    if (!draft || !cp || !t || draft.busy || unknownPending.value || options.catalogStale()) return
+    if (!draft || !cp || !t || draft.busy || options.catalogStale()) return
     const origin = { cp, bond:activeBond.value, account:accountScope(), draft:draft.text, revision:draft.revision, requestId:'' }
     const stillCurrent = () => !disposed() && origin.account === accountScope() && draft === currentDraft.value
     const fingerprint = JSON.stringify([origin.cp, origin.bond, origin.account, t])
@@ -129,5 +130,5 @@ export function useManualSend(options: {
       draft.busy = false
     }
   }
-  return { sendPhase, sendFail, drafts, currentDraft, chatInput, sendBusy, pendingReceipts, unknownPending, sendLabel, pollReceipts, sendChat }
+  return { sendPhase, sendFail, drafts, currentDraft, chatInput, sendBusy, pendingReceipts, sendLabel, pollReceipts, sendChat }
 }

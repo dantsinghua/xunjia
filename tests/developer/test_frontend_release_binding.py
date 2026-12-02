@@ -1,4 +1,5 @@
 """Source and output provenance must both match before release packaging."""
+from tests.release.collector_bundle_support import collector_fixture
 import hashlib
 import json
 from pathlib import Path
@@ -23,7 +24,7 @@ def test_package_builder_rejects_frontend_without_source_provenance(monkeypatch,
     monkeypatch.setattr(build_offline, 'ROOT', root)
     monkeypatch.setattr(build_offline, 'template_is_clean', lambda path: {})
     monkeypatch.setattr(build_offline, 'validate_quote_runtime', lambda files: None)
-    monkeypatch.setattr(build_offline, 'input_files', lambda path: {})
+    monkeypatch.setattr(build_offline, 'input_files', lambda path, *, release: {})
     with pytest.raises(RuntimeError, match='FRONTEND_'):
         build_offline.render_package(tmp_path / 'package.tgz', tmp_path / 'wheels')
 
@@ -74,12 +75,7 @@ def test_package_checks_staged_outputs_after_concurrent_frontend_completion(monk
     (root / 'config/xunjia.env.example').write_text('SYNTHETIC=1\n')
     schema = root / 'schema.sql'
     schema.write_text('synthetic schema')
-    wheel = root / 'synthetic.whl'
-    with zipfile.ZipFile(wheel, 'w'):
-        pass
-    (root / 'collector-runtime-manifest.json').write_text(json.dumps({
-        'sha256': hashlib.sha256(wheel.read_bytes()).hexdigest(), 'source_hashes': {},
-    }))
+    wheel=collector_fixture(root,tmp_path/'runtime-fixture')
     for arch in ('x86_64', 'aarch64', 'common'):
         folder = root / 'wheels' / arch
         folder.mkdir(parents=True)
@@ -94,11 +90,13 @@ def test_package_checks_staged_outputs_after_concurrent_frontend_completion(monk
 
     publish_manifest()
 
-    def collect_then_publish(_root):
+    def collect_then_publish(_root, *, release):
         files = {'config/xunjia.env.example': root / 'config/xunjia.env.example',
                  **{'frontend/dist/' + p.relative_to(dist).as_posix(): p for p in dist.rglob('*') if p.is_file()}}
         (dist / 'late-logo.png').write_bytes(b'synthetic-public')
         publish_manifest()
+        from scripts.build_collector_runtime import FILES
+        files.update({"app/"+rel: root/rel for rel in FILES})
         return files
 
     monkeypatch.setattr(build_offline, 'ROOT', root)

@@ -31,6 +31,7 @@ FROZEN = {
 }
 # Captured from the separately exercised post-power-loss supervisor release.
 CURRENT_FROZEN = {**FROZEN, 'control_bootstrap.py': '678c8a80e190ac4a572d00e3c4b11dda35805c90a4bacc3dc30351511c551637'}
+CURRENT_FROZEN['mount_xunjia.py']='229f7566c7bc1c765df0acd6fc7b8089f7743b185021482a707d2ecab40d02f1'
 
 
 @pytest.mark.parametrize('name', CURRENT_FROZEN)

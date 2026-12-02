@@ -156,15 +156,25 @@ def test_dev_signing_login_enters_selected_menu_without_leaking_secret(gate, men
     {"userId": USER, "userName": NAME}, {"user_id": USER, "user_name": NAME},
 ])
 @pytest.mark.parametrize("source", ["search", "hash"])
-def test_portal_aliases_are_normalized_posted_and_removed_from_url(gate, identity, source):
+def test_portal_canonical_identity_only_and_retired_parameters_are_erased(gate, identity, source):
     params = {**identity, "timestamp": "1800000000", "sig": "a" * 32, "keep": "safe"}
+    canonical = set(identity) == {"userName", "nickName"}
+    if canonical:
+        params["ts"] = params.pop("timestamp")
+        params["sign"] = params.pop("sig")
     query = urlencode(params)
     suffix = "/?" + query + "#/chat" if source == "search" else "/#/chat?" + query
     page, state = open_gate(gate, suffix)
-    expect(page.locator(".online b")).to_have_text(NAME)
+    if canonical:
+        expect(page.locator(".online b")).to_have_text(NAME)
+    else:
+        expect(page.get_by_test_id("xj-login-gate").get_by_role("alert").first).to_contain_text("门户")
     posts = [r for r in state["requests"] if r["path"] == "/api/auth/business-sso"]
-    assert len(posts) == 1
-    assert json.loads(posts[0]["body"]) == {"userName": USER, "nickName": NAME, "ts": "1800000000", "sign": "a" * 32}
+    if canonical:
+        assert len(posts) == 1
+        assert json.loads(posts[0]["body"]) == {"userName": USER, "nickName": NAME, "ts": "1800000000", "sign": "a" * 32}
+    else:
+        assert posts == []
     parsed = urlsplit(page.url)
     remaining = {**parse_qs(parsed.query), **parse_qs(parsed.fragment.partition("?")[2])}
     assert remaining == {"keep": ["safe"]}

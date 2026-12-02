@@ -1,12 +1,13 @@
 """Submission state agrees across market, RFQ and monitor projections. No live I/O."""
+from tests.market_source_support import public_book
 import pytest
 from tests.cutover.test_production_flow import desk, draft, confirm, item, OWNER
 
 
 def all_labels(app, client):
-    app.state.market.rows_provider=lambda channel,broker:[
+    app.state.market.public_source=public_book(lambda channel,broker:[
         {'code':code,'name':code,'flowId':i+1,'bondUniCode':str(i+1)}
-        for i,code in enumerate(('SYN-A','SYN-B'))]
+        for i,code in enumerate(('SYN-A','SYN-B'))])
     market=client.get('/api/bonds').json()['data']
     rfq=client.get('/api/im/rfq/status').json()['data']
     peers=client.get('/api/monitor/counterparties').json()['data']

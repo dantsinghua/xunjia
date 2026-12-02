@@ -86,8 +86,8 @@ def case(stage):
                     'plan': {'name': 'SYN-A', 'code': 'SYN-A', 'our_side': 'BUY',
                              'trade_day': '2026-10-17', 'step_bp': '2',
                              'opening_yield_pct': '3.20', 'volume_wan': '2000'}}]}
-    a_context = {**deepcopy(snapshot), 'context_policy_revision': 'latest_quote_confirmation_v1',
-                 'tool_results': [], 'history_results': []}
+    a_context = {**deepcopy(snapshot),
+                 'tool_results': []}
     a_context['members'][0]['plan'] = {key: snapshot['members'][0]['plan'][key]
         for key in ('name', 'code', 'our_side', 'trade_day')}
     complete_quote = quote(1)
@@ -106,8 +106,8 @@ def case(stage):
     basis = {'member_id': mid, 'member_version': 1, 'observed_watermark': 2}
     b_context = {'member_id': mid, 'thread_id': tid, 'bond_code': 'SYN-A', 'our_side': 'BUY',
         'trade_day': '2026-10-17', 'basis': basis, 'quotes': {'ofr': complete_quote},
-        'context': [opening, raw], 'context_policy_revision': 'latest_quote_confirmation_v1',
-        'tool_results': [], 'history_results': [], 'quote_constraints': {'status': 'AVAILABLE',
+        'context': [opening, raw],
+        'tool_results': [],  'quote_constraints': {'status': 'AVAILABLE',
             'min_yield_pct': '3.18', 'max_yield_pct': '3.22', 'tick_size': '0.01'}}
     body = {'kind': 'REPLY', 'text': 'SYN-A 3.19%收，500万报价。',
             'our_price': {'kind': 'YIELD', 'value': '3.19'}}
@@ -472,7 +472,7 @@ def test_real_analysis_projection_is_required_for_both_recovery_and_b_preparatio
             if row['stage'] != 'analysis': continue
             assert set(row['context']['members'][0]['plan']) == {'name', 'code', 'our_side', 'trade_day'}
             assert set(row['context']) - set(snapshot) == {
-                'context_policy_revision', 'history_results', 'tool_results'}
+                 'tool_results'}
     checked = check_run(complete)
     assert checked['passed'] and checked['local_recovery']['passed'], checked
 

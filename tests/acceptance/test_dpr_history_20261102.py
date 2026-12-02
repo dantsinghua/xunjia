@@ -10,34 +10,6 @@ from server.qa_history import QAHistory
 from server.qa_workflow import QAWorkflow
 
 
-@pytest.fixture
-def migration_pair(tmp_path, monkeypatch):
-    """Exercise production merge with a SQL adapter; real MySQL runs separately."""
-    history = QAHistory(tmp_path / 'source.db')
-    target = sqlite3.connect(tmp_path / 'target.db')
-    target.row_factory = sqlite3.Row
-    for name, columns in migration.SCHEMA.items():
-        target.execute('CREATE TABLE ' + name + ' (' + ','.join('`' + key + '` ' +
-            ('REAL' if kind == 'double' else 'TEXT') +
-            (' PRIMARY KEY' if key == next(iter(columns)) else '')
-            for key, (kind, length) in columns.items()) + ')')
-    def sql(statement):
-        return statement.replace('`xunjia_business`.', '').replace('%s', '?').replace(' FOR UPDATE', '')
-    def query(connection, statement, args=(), one=False):
-        cursor = target.execute(sql(statement), args)
-        if one:
-            row = cursor.fetchone()
-            return dict(row) if row else None
-        return [dict(row) for row in cursor.fetchall()]
-    monkeypatch.setattr(migration, 'query', query)
-    monkeypatch.setattr(migration, 'write', lambda connection, statement, args=(): target.execute(sql(statement), args))
-    monkeypatch.setattr(migration, 'write_many', lambda connection, statement, rows: target.executemany(sql(statement), rows))
-    def transfer(apply=True):
-        with target:
-            with migration.sqlite_source(history.path) as source:
-                return migration.transfer(target, source, set(migration.SCHEMA), 'synthetic-source', apply=apply)
-    yield history, target, transfer
-    target.close()
 
 
 def completed(history, owner, sid, request, answer):
@@ -46,37 +18,31 @@ def completed(history, owner, sid, request, answer):
     return tid
 
 
-def test_dpr05_rollback_continuation_merges_both_ends_without_losing_turns(migration_pair):
-    history, target, transfer = migration_pair
-    sid = history.create('owner')['id']
-    completed(history, 'owner', sid, 'request-one', 'first')
-    transfer()
-    with target:
-        target.execute('INSERT INTO xj2_qa_turn VALUES(?,?,?,?,?,?,?,?,?)',
-            ('target-turn', 'owner', sid, 'target-request', 'target question', 'complete',
-             json.dumps({'answer': 'target-only'}), 2, 2))
-    completed(history, 'owner', sid, 'request-two', 'after rollback')
-    transfer(apply=False)
-    transfer()
-    transfer()
-    rows = target.execute('SELECT result FROM xj2_qa_turn WHERE session_id=?', (sid,)).fetchall()
-    assert sorted(json.loads(row[0])['answer'] for row in rows) == ['after rollback', 'first', 'target-only']
-    assert len(history.read('owner', sid)['messages']) == 4
-    assert target.execute('SELECT updated_at FROM xj2_qa_session WHERE id=?', (sid,)).fetchone()[0] == history.read('owner', sid)['session']['updated_at']
+def test_schema_setup_cannot_merge_historical_or_other_owner_turns(tmp_path,monkeypatch):
+    from tests.acceptance.qa_schema_fixture import qa_schema_fixture
+    prefix, server=qa_schema_fixture(tmp_path,monkeypatch)
+    old=QAHistory(prefix/'state/qa-history.db')
+    sessions={owner:old.create(owner)['id'] for owner in ('A','B')}
+    for owner,sid in sessions.items():
+        turn,_=old.claim(owner,sid,'one-request','historical question')
+        old.finish(owner,turn,{'text':'historical answer'})
+    before={owner:old.read(owner,sid) for owner,sid in sessions.items()}
+    assert migration.run(prefix,apply=True)['tables_verified']==4
+    assert all('WHERE 1=0' in sql or 'created_at' in sql for sql in server.writes)
+    assert {o:old.read(o,sid) for o,sid in sessions.items()}==before
+    with pytest.raises(LookupError):old.read('B',sessions['A'])
 
 
-def test_dpr05_same_fact_changed_on_both_sides_is_explicit_conflict(migration_pair):
-    history, target, transfer = migration_pair
-    sid = history.create('owner')['id']
-    tid = completed(history, 'owner', sid, 'request-one', 'first')
-    transfer()
-    with target:
-        target.execute('UPDATE xj2_qa_turn SET result=? WHERE id=?', (json.dumps({'answer': 'target-edited'}), tid))
-    history.finish('owner', tid, {'answer': 'source-edited'})
-    before = [tuple(row) for row in target.execute('SELECT * FROM xj2_qa_turn')]
-    with pytest.raises(migration.MigrationError, match='CONFLICT'):
-        transfer()
-    assert [tuple(row) for row in target.execute('SELECT * FROM xj2_qa_turn')] == before
+def test_existing_current_tables_preserve_facts_without_consulting_retired_rows(tmp_path,monkeypatch):
+    from tests.acceptance.qa_schema_fixture import qa_schema_fixture
+    prefix, server=qa_schema_fixture(tmp_path,monkeypatch)
+    server.present.update(migration.SCHEMA);server.marker=True
+    history=QAHistory(prefix/'state/qa-history.db')
+    sid=history.create('A')['id']
+    before=history.read('A',sid)
+    assert migration.run(prefix,apply=True)['status']=='ALREADY_APPLIED'
+    assert server.ddl==[] and all('WHERE 1=0' in sql for sql in server.writes)
+    assert history.read('A',sid)==before
 
 
 def test_dpr11_expired_empty_capabilities_leave_hot_table_in_bounded_batches(tmp_path):
@@ -85,11 +51,11 @@ def test_dpr11_expired_empty_capabilities_leave_hot_table_in_bounded_batches(tmp
     with workflow._db() as db:
         db.executemany('INSERT INTO qa_run(nonce,owner,expires) VALUES(?,?,?)',
                        [('expired-' + str(i), 'owner-' + str(i % 3), 10) for i in range(2000)])
-    workflow._capability('new-owner', {'capability_secret': 'synthetic'})
+    workflow._capability('new-owner', {'revision':'fixture-saved-revision','capability_secret': 'synthetic'})
     with workflow._db() as db:
         remaining = db.execute('SELECT COUNT(*) FROM qa_run WHERE expires<?', (clock[0],)).fetchone()[0]
     assert 0 < remaining < 2000, 'Maintenance must reclaim expired empty tickets without an unbounded sweep'
-    for _ in range(30): workflow._capability('new-owner', {'capability_secret': 'synthetic'})
+    for _ in range(30): workflow._capability('new-owner', {'revision':'fixture-saved-revision','capability_secret': 'synthetic'})
     with workflow._db() as db:
         assert db.execute('SELECT COUNT(*) FROM qa_run WHERE expires<?', (clock[0],)).fetchone()[0] == 0
 
@@ -101,7 +67,7 @@ def test_dpr11_owner_receipt_recovery_survives_restart_and_other_owner_cleanup(t
     with workflow._db() as db:
         db.execute('INSERT INTO qa_run(nonce,owner,expires,closed,receipt,facts) VALUES(?,?,?,1,?,?)',
                    ('original', 'old-owner', 100, 'original-receipt', json.dumps(facts)))
-    workflow._capability('different-owner', {'capability_secret': 'synthetic'})
+    workflow._capability('different-owner', {'revision':'fixture-saved-revision','capability_secret': 'synthetic'})
     restarted = QAWorkflow(None, config_path=workflow.path, clock=lambda: 1000001)
     history.restore_receipts('different-owner', restarted)
     assert history.list('different-owner')['items'] == []
@@ -132,7 +98,7 @@ def test_dpr11_nonempty_facts_without_receipt_are_preserved_as_complete_atomic_r
     raw = ('incomplete', 'original-owner', 100.0, 3, 0, '', json.dumps({'raw': 'unpublished-facts'}))
     with workflow._db() as db:
         db.execute('INSERT INTO qa_run(nonce,owner,expires,used,closed,receipt,facts) VALUES(?,?,?,?,?,?,?)', raw)
-    workflow._capability('other-owner', {'capability_secret': 'synthetic'})
+    workflow._capability('other-owner', {'revision':'fixture-saved-revision','capability_secret': 'synthetic'})
     with workflow._db() as db:
         assert db.execute('SELECT 1 FROM qa_run WHERE nonce=?', (raw[0],)).fetchone() is None
         durable = db.execute('SELECT nonce,owner,expires,used,closed,receipt,facts FROM qa_run_archive WHERE nonce=?', (raw[0],)).fetchone()
@@ -144,13 +110,13 @@ def test_dpr11_archive_conflict_rolls_back_hot_row_deletion(tmp_path):
     raw = ('duplicate', 'owner', 100.0, 3, 1, 'receipt', json.dumps({'raw': 'original'}))
     with workflow._db() as db:
         db.execute('INSERT INTO qa_run(nonce,owner,expires,used,closed,receipt,facts) VALUES(?,?,?,?,?,?,?)', raw)
-    workflow._capability('other-owner', {'capability_secret': 'synthetic'})
+    workflow._capability('other-owner', {'revision':'fixture-saved-revision','capability_secret': 'synthetic'})
     changed = (*raw[:-1], json.dumps({'raw': 'changed-fact'}))
     with workflow._db() as db:
         db.execute('INSERT INTO qa_run(nonce,owner,expires,used,closed,receipt,facts) VALUES(?,?,?,?,?,?,?)', changed)
     from server.qa_workflow import WorkflowError
     with pytest.raises(WorkflowError, match='CONFLICT'):
-        workflow._capability('other-owner', {'capability_secret': 'synthetic'})
+        workflow._capability('other-owner', {'revision':'fixture-saved-revision','capability_secret': 'synthetic'})
     with workflow._db() as db:
         assert tuple(db.execute('SELECT * FROM qa_run WHERE nonce=?', (raw[0],)).fetchone()) == changed
         assert tuple(db.execute('SELECT * FROM qa_run_archive WHERE nonce=?', (raw[0],)).fetchone()) == raw

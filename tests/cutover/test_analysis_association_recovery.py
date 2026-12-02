@@ -5,8 +5,8 @@ import traceback
 import pytest
 
 from server.negotiation.chatflow import ChatflowClient, FlowUnavailable
-from test_analysis_reference_handles import scene, generated, model_for, run_decode, OWNER
-from test_dify_output_contract_recovery import Clock, Response, http_error
+from tests.cutover.test_analysis_reference_handles import scene, generated, model_for, run_decode, OWNER
+from tests.cutover.test_dify_output_contract_recovery import Clock, Response, http_error
 
 CODE='DIFY_MODEL_CONTRACT_ANALYSIS_ASSOCIATION'
 MARKER='XUNJIA_OUTPUT_CONTRACT_V1:'
@@ -76,7 +76,7 @@ def real_failure(context,version='1.17.1',point='scope'):
 
 
 def client_steps(monkeypatch,context,steps,stage='analysis'):
-    from test_dify_output_contract_recovery import ScriptedOpener
+    from tests.cutover.test_dify_output_contract_recovery import ScriptedOpener
     clock=Clock();monkeypatch.setattr('server.negotiation.chatflow.time.sleep',clock.sleep)
     opener=ScriptedOpener(clock,steps)
     client=ChatflowClient('https://synthetic.invalid','SYNTHETIC_APP_SECRET',stage=stage,timeout=5,opener=opener,clock=clock)
@@ -96,7 +96,7 @@ def test_association_carrier_has_only_safe_metadata_and_a_real_typed_cause(tmp_p
 
 @pytest.mark.parametrize('order',['contract_contract','contract_upstream','upstream_contract'])
 def test_analysis_association_and_transport_share_two_requests_and_one_absolute_deadline(tmp_path,monkeypatch,order):
-    from test_dify_output_contract_recovery import upstream_failure
+    from tests.cutover.test_dify_output_contract_recovery import upstream_failure
     _case,_source,_job,context=scene(tmp_path);before=deepcopy(context)
     error=http_error(real_failure(context))
     outcomes={'contract_contract':[error,http_error(real_failure(context))],
@@ -174,7 +174,9 @@ def test_analysis_recovery_keeps_complete_scopes_and_runs_original_price_express
         changes=observation.pop('changes');evidence=observation.pop('evidence')
         observation['fields']=[{'field':field,'value':({'basis':'收益率','value':'3.10'} if field=='price' else value),
             'evidence':evidence[field]} for field,value in changes.items()]
-        result=run_decode(decode,canonical,context)
+        retired=run_decode(decode,canonical,context)
+        assert retired['observations'][0]['validation_error']
+        result=run_decode(decode,model,context)
         assert result['scopes']=={source:[context['members'][0]['member_id']]}
         assert result['observations'][0]['changes']['price']['kind']=='YIELD'
         assert result['observations'][0]['changes']['price']['value']=='3.10' and context==before

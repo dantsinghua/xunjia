@@ -9,8 +9,8 @@ import yaml
 from dify.negotiation_v22 import node_code, prompts
 from dify.negotiation_v22.build import build
 from server.negotiation.reply_render import render_reply_plan
-from test_model_wire_adapter import sample, paired, feedback_context
-from test_rendered_reply_plan_revision import context as sourced_reply_context
+from tests.cutover.test_model_wire_adapter import sample, paired, feedback_context
+from tests.cutover.test_rendered_reply_plan_revision import context as sourced_reply_context
 
 
 VERSIONS = ('0.15.3', '1.17.1')
@@ -22,7 +22,7 @@ def ordinary(stage):
         return sample()[0]
     return {'schema_version': '2.2', 'stage': 'reply', 'member_id': 'a',
             'our_side': 'BUY', 'context': [], 'quotes': {},
-            'tool_results': [], 'history_results': []}
+            'tool_results': []}
 
 
 def repairing(stage):
@@ -36,7 +36,7 @@ def repairing(stage):
             'proposal': render_reply_plan(context, {'kind': 'REPLY', 'quote_value': '3.19',
                          'text': 'SYN-A {own_quote}，出{peer_volume}。'})['proposal'],
             'trader_view': {'reason': 'Synthetic immutable decision'},
-            'tool_requests': [], 'history_requests': []}}
+            'tool_requests': []}}
     return context
 
 
@@ -133,7 +133,7 @@ def test_message_and_tool_payloads_cannot_select_or_replace_the_system(version, 
 
 @pytest.mark.parametrize('version', VERSIONS)
 @pytest.mark.parametrize('stage', ['analysis', 'reply'])
-def test_mode_projection_keeps_all_twenty_default_rows_and_explicit_history_anchor(version, stage):
+def test_mode_projection_keeps_twenty_current_rows_and_rejects_private_history(version, stage):
     _, _, project, contract = generated(stage, version)
     context = ordinary(stage)
     rows = [{'message_id': 'old-'+str(i), 'direction': 'in' if i % 2 else 'out',
@@ -150,51 +150,56 @@ def test_mode_projection_keeps_all_twenty_default_rows_and_explicit_history_anch
         'result': {'status': 'ok', 'data': {'identity': {'issuer_id': 'SYN-ISSUER'}}}}]
     context['analysis_tool_source'] = {'analysis_id': 'synthetic-owned-analysis', 'through_revision': 21}
     before = deepcopy(context)
+    with pytest.raises(ValueError, match='Unsupported context policy'):
+        project(json.dumps(context))
+    assert context == before
+    del context['history_results']
+    if stage == 'analysis':
+        context['members'][0]['context'] = rows
+    else:
+        context['context'] = rows
+    before = deepcopy(context)
     result = project(json.dumps(context, ensure_ascii=False))
     system(result)
     projected = json.loads(result['context'])
     actual = projected['members'][0]['context'] if stage == 'analysis' else projected['context']
-    if stage == 'analysis':
-        # Ordinary A changes metadata references only. Compare the complete
-        # restored canonical rows, not a reduced text-only projection.
-        assert len(actual) == len(rows) + 1
-        restored = []
-        for original, row in zip(rows + [anchor], actual):
+    assert len(actual) == len(rows) == 20
+    for original, row in zip(rows, actual):
+        assert all(row[k] == v for k,v in original.items() if k not in ('message_id','native_id','source_seq','target_id'))
+        if stage == 'analysis':
             assert row['message_id'] != original['message_id']
-            copy = deepcopy(row)
-            assert copy.pop('original_reference_id', original['message_id']) == original['message_id']
-            copy['message_id'] = original['message_id']
-            restored.append(copy)
-        assert restored == rows + [anchor]
-        assert actual[-1]['original_reference_id'] == anchor['message_id']
-        wire = {'schema_version':'2.2','history_requests':[{
-            'member_id':projected['members'][0]['member_id'],
-            'message_ids':[row['message_id'] for row in actual]}]}
-        decoded = json.loads(contract(json.dumps(wire),json.dumps(context))['result'])
-        assert decoded['history_requests'] == [{'member_id':context['members'][0]['member_id'],
-            'message_ids':[row['message_id'] for row in rows + [anchor]]}]
-        history = deepcopy(projected['history_results'])
-        assert history[0]['member_id'] == projected['members'][0]['member_id']
-        assert history[0]['message_ids'] == [actual[-1]['message_id']]
-        assert history[0]['messages'] == [actual[-1]]
-        history[0].update(member_id=context['members'][0]['member_id'],
-            message_ids=[anchor['message_id']],messages=[restored[-1]])
-        assert history == context['history_results']
-    else:
-        assert actual == rows + [anchor]
-        assert projected['history_results'] == context['history_results']
+        else:
+            assert 'message_id' not in row
     assert projected['analysis_tool_results'] == context['analysis_tool_results']
-    assert projected['analysis_tool_source'] == context['analysis_tool_source']
-    assert context == before
+    assert 'history_results' not in projected and context == before
+    if stage == 'reply':
+        assert 'analysis_tool_source' not in projected
 
 
 @pytest.mark.parametrize('version', VERSIONS)
-def test_mode_selection_does_not_change_generated_legacy_paired_or_repair_decoding(version):
+def test_generated_modes_require_slots_and_preserve_bounded_evidence_and_text_repairs(version):
     _, _, project_a, contract_a = generated('analysis', version)
     context, canonical = sample()
     system(project_a(json.dumps(context)))
+    from tests.model_wire_support import current_slots
+    wire = current_slots(context, canonical)
+    current = json.loads(contract_a(json.dumps(wire), json.dumps(context))['result'])
+    assert current['scopes'] == canonical['scopes']
+    assert len(current['observations']) == len(canonical['observations'])
+    from decimal import Decimal
+    for row, expected in zip(current['observations'],canonical['observations']):
+        assert row['member_id'] == expected['member_id'] and row['side'] == expected['side']
+        assert row['changes']['price']['kind'] == expected['changes']['price']['kind']
+        assert Decimal(row['changes']['price']['value']) == Decimal(expected['changes']['price']['value'])
+        assert Decimal(row['changes']['volume_wan'].removesuffix('万')) == Decimal(expected['changes']['volume_wan'])
+        for field in ('price','volume_wan'):
+            assert row['evidence'][field] == expected['evidence'][field]
+        assert row['changes']['validity'] == 'ACTIVE' and row['changes']['assertion'] == 'QUOTE'
+        assert row['changes']['finality'] == expected['changes'].get('finality','UNKNOWN')
     for response in (canonical, paired(canonical)):
-        assert json.loads(contract_a(json.dumps(response), json.dumps(context))['result']) == canonical
+        denied = json.loads(contract_a(json.dumps(response), json.dumps(context))['result'])
+        assert len(denied['observations']) == len(canonical['observations'])
+        assert all(row.get('validation_error') and 'changes' not in row for row in denied['observations'])
     repair_ctx, original, patch = feedback_context(bad_sibling=True)
     system(project_a(json.dumps(repair_ctx)))
     fixed = json.loads(contract_a(json.dumps(patch), json.dumps(repair_ctx))['result'])

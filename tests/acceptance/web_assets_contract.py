@@ -11,7 +11,7 @@ def test_only_explicit_web_dist_serves_the_real_built_index_and_assets(tmp_path,
 
     built = Path(__file__).resolve().parents[2] / "web" / "dist"
     assert (built / "index.html").is_file(), "Build the real frontend before this production serving acceptance gate"
-    config = AuthConfig(sso_secret="synthetic-sso", session_secret="synthetic-static-session-secret-32")
+    config = AuthConfig(sso_secret="synthetic-sso", session_secret="synthetic-static-session-secret-32", state_dir=str(tmp_path / "state"))
     monkeypatch.delenv("XUNJIA_WEB_DIST", raising=False)
     with TestClient(create_app(database_url="sqlite:///" + str(tmp_path / "no-web.db"), auth_config=config)) as client:
         assert client.get("/").status_code == 404

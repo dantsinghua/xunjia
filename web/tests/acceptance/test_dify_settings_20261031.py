@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[3]
 def settings_ui(ui):
     page, base, *_ = ui
     calls = []
-    states = {stage: {'stage': stage, 'available': True, 'configured': True, 'app_key_set': True,
+    states = {stage: {'can_manage':True,'stage': stage, 'available': True, 'configured': True, 'app_key_set': True,
                      'base_url': 'https://' + stage + '.synthetic.invalid/v1', 'revision': stage + '-r1', 'dsl_version': '0.6.0'}
               for stage in ('analysis', 'reply')}
 
@@ -38,10 +38,10 @@ def settings_ui(ui):
         route.fulfill(json={'ok': True, 'data': states[stage]})
 
     page.route(base + '/api/dify/**', intercept)
-    page.route(base + '/api/im/mq-config', lambda route: route.fulfill(json={'ok': True, 'data': {
+    page.route(base + '/api/im/mq-config', lambda route: route.fulfill(json={'ok': True, 'data': {'can_manage':True,
         'editable': True, 'configured': False, 'applied': False, 'credentials_set': True,
         'base_url': '', 'revision': '', 'backend': 'file_gateway'}}))
-    page.route(base + '/api/qa/workflow', lambda route: route.fulfill(json={'ok': True, 'data': {
+    page.route(base + '/api/qa/workflow', lambda route: route.fulfill(json={'ok': True, 'data': {'can_manage':True,
         'available': True, 'enabled': True, 'configured': True, 'app_key_set': True,
         'base_url': 'https://qa.synthetic.invalid/v1', 'tool_base_url': 'https://app.synthetic.invalid',
         'revision': 'qa-r1', 'hint': '合成问答配置', 'tool_path': '/api/agent/tools/qa_market/query'}}))

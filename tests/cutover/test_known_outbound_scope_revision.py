@@ -11,8 +11,8 @@ import pytest
 
 from dify.negotiation_v22.build import build
 from server.negotiation.prices import InvalidFact
-from test_reference_window_policy import OWNER
-from test_settlement_followup_revision import (
+from tests.cutover.test_reference_window_policy import OWNER
+from tests.cutover.test_settlement_followup_revision import (
     add_second_cash_member, ask, cash_desk, receipt, wire,
 )
 from tests.negotiation_support import command_basis
@@ -52,7 +52,7 @@ def scene(tmp_path, *, mode='sent', text='T+1', second_member=False):
                        (outbound, case.member))
     case.now += 1
     incoming = case.inbound(text, occurred_at=case.now)
-    job = case.store.claim_analysis(OWNER, case.thread, force=True, include_known_outbound_scopes=True)
+    job = case.store.claim_analysis(OWNER, case.thread, force=True, )
     assert job
     context = {**job['snapshot'], 'schema_version': '2.2', 'stage': 'analysis'}
     return case, command_id, outbound, incoming, job, context
@@ -97,7 +97,7 @@ def test_only_omitted_proven_outbound_scope_is_filled_and_the_real_fact_transact
     prior = case.quote()
     scopes, observations, unresolved = case.engine._normalize(context, decoded)
     saved = case.store.commit_analysis(OWNER, job['analysis_id'], job['lease_token'],
-        scopes=scopes, observations=observations, unresolved=unresolved, reconfirm_current_quotes=True)
+        scopes=scopes, observations=observations, unresolved=unresolved, )
     assert saved['facts_committed'] and not saved['rejected'], saved
     if response == 'settlement':
         assert saved['accepted'] and case.quote()['price']['settlement_date'] == '2026-10-20'
@@ -191,21 +191,21 @@ def test_scope_completion_keeps_bad_observation_slot_and_valid_sibling_unchanged
     assert decoded['observations'][1]['member_id'] == case.member
     scopes, observations, unresolved = case.engine._normalize(context, decoded)
     saved = case.store.commit_analysis(OWNER, job['analysis_id'], job['lease_token'],
-        scopes=scopes, observations=observations, unresolved=unresolved, reconfirm_current_quotes=True)
+        scopes=scopes, observations=observations, unresolved=unresolved, )
     assert [row['index'] for row in saved['accepted']] == [1]
     assert [row['index'] for row in saved['rejected']] == [0]
     assert case.quote()['price']['settlement_date'] == '2026-10-20'
 
 
-def test_default_direct_store_retains_legacy_empty_out_scope_without_erasing_existing_mention(tmp_path):
+def test_direct_store_requires_verified_outbound_scope_and_preserves_existing_mention(tmp_path):
     case = cash_desk(tmp_path)
     command_id = ask(case)
     before = case.quote()
     job = case.store.claim_analysis(OWNER, case.thread, force=True)
-    assert 'known_outbound_scopes' not in job['snapshot']
+    assert job['snapshot']['known_outbound_scopes']
     outbound = next(row['message_id'] for row in job['snapshot']['messages']
                     if row['event_id'] == 'command:'+command_id)
-    scopes = {row['message_id']: [] for row in job['snapshot']['messages']}
+    scopes = {row['message_id']: job['snapshot']['known_outbound_scopes'].get(row['message_id'], []) for row in job['snapshot']['messages']}
     saved = case.store.commit_analysis(OWNER, job['analysis_id'], job['lease_token'],
                                       scopes=scopes, observations=[])
     assert saved['facts_committed'] and not saved['accepted'] and not saved['rejected']
@@ -269,7 +269,7 @@ def test_native_out_arriving_before_sent_receipt_keeps_raw_hash_and_gets_the_sam
                           (outbound, case.member)).fetchone()['relation'] == 'MENTION'
     case.now += 1
     incoming = case.inbound('T+1', occurred_at=case.now)
-    job = case.store.claim_analysis(OWNER, case.thread, force=True, include_known_outbound_scopes=True)
+    job = case.store.claim_analysis(OWNER, case.thread, force=True, )
     context = {**job['snapshot'], 'schema_version': '2.2', 'stage': 'analysis'}
     assert context.get('known_outbound_scopes') == {outbound: [case.member]}, {
         'raw_message_hash': original_raw['content_hash'], 'command_body_hash': original_command['content_hash'],
@@ -280,7 +280,7 @@ def test_native_out_arriving_before_sent_receipt_keeps_raw_hash_and_gets_the_sam
     assert decoded['scopes'][outbound] == [case.member]
     scopes, observations, unresolved = case.engine._normalize(context, decoded)
     saved = case.store.commit_analysis(OWNER, job['analysis_id'], job['lease_token'],
-        scopes=scopes, observations=observations, unresolved=unresolved, reconfirm_current_quotes=True)
+        scopes=scopes, observations=observations, unresolved=unresolved, )
     assert saved['accepted'] and not saved['rejected'], saved
     assert case.quote()['price']['settlement_date'] == '2026-10-20'
     after = next(row for row in case.store.messages(OWNER, case.thread) if row['message_id'] == outbound)
@@ -309,7 +309,7 @@ def test_command_body_must_match_its_own_hash_even_when_native_text_and_scope_ma
         tx.execute('UPDATE xj2_command SET body_json=? WHERE command_id=?', (encoded(tampered), command_id))
     case.now += 1
     case.inbound('T+1', occurred_at=case.now)
-    job = case.store.claim_analysis(OWNER, case.thread, force=True, include_known_outbound_scopes=True)
+    job = case.store.claim_analysis(OWNER, case.thread, force=True, )
     context = {**job['snapshot'], 'schema_version': '2.2', 'stage': 'analysis'}
     assert outbound['message_id'] not in context.get('known_outbound_scopes', {})
     matches = [row for row in case.store.messages(OWNER, case.thread) if row['native_id'] == original['native_id']]

@@ -358,7 +358,7 @@ def test_fresh_apply_order_and_no_old_restart_after_uncertain_database(tmp_path,
     monkeypatch.setattr(fresh, 'config_fingerprint', lambda _: {})
     proof = tmp_path / 'operator-backup.sql.gz'
     proof.write_bytes(b'synthetic verified backup artifact')
-    from tests.developer.test_fresh_install_impl import _fixture_restore_receipt
+    from tests.release.fresh_support import _fixture_restore_receipt
     receipt = _fixture_restore_receipt(proof, CONFIRM)
     request.addfinalizer(receipt.stop)
     receipt.start()

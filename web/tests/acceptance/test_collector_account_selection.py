@@ -51,7 +51,7 @@ def selector(ui):
                 state['held'].append(r);return
             fulfill(r, {'ok': True, 'data': book()})
         elif path == '/api/im/mq-config':
-            fulfill(r, {'ok':True,'data':{'editable':True,'configured':True,'applied':True,
+            fulfill(r, {'ok':True,'data':{'can_manage':True,'editable':True,'configured':True,'applied':True,
                 'backend':'file_gateway','base_url':'https://configured.synthetic.invalid',
                 'credentials_set':True,'revision':'configured-fixture',
                 'account_uid':state['selected']['account_uid'],'workbench_id':state['selected']['workbench_id'],'note':''}})
@@ -205,7 +205,7 @@ def test_mq_identity_summary_tracks_saved_pair_without_discarding_unsaved_connec
     def mq(route):
         request = route.request;calls.append(request.method)
         selected = s['selected']
-        route.fulfill(content_type='application/json', body=json.dumps({'ok': True, 'data': {
+        route.fulfill(content_type='application/json', body=json.dumps({'ok': True, 'data': {'can_manage':True,
             'editable': True, 'configured': True, 'backend': 'file_gateway',
             'base_url': 'https://saved.synthetic.invalid', 'credentials_set': True, 'applied': True,
             'account_uid': selected['account_uid'], 'workbench_id': selected['workbench_id'],

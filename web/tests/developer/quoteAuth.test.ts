@@ -59,7 +59,7 @@ test('静态delta更新已有缓存，旧flow与迟到REST静态快照不能回�
 })
 
 // Q6/Q7: compile and execute the actual settings component through the normal runner.
-const sourceState=(extra:Record<string,unknown>={})=>({account:'synthetic-A',revision:'rev-A',configured:true,
+const sourceState=(extra:Record<string,unknown>={})=>({can_manage:true,account:'synthetic-A',revision:'rev-A',configured:true,
  password_set:true,reader_configured:true,collector_active:false,collector_state:'stopped',...extra})
 const envelope=(data:unknown)=>({ok:true,data})
 function settingsHarness(t:any){

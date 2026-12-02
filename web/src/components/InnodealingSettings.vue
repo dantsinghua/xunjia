@@ -9,8 +9,7 @@ const form=reactive({account:'',password:''})
 const busy=ref(false),loading=ref(false),error=ref(''),notice=ref('')
 const tested=ref<QuoteSourceProbe|null>(null)
 let disposed=false,version=0,readId=0,actionId=0
-// 旧后端不返回 can_manage 时按可维护处理。
-const canManage=computed(()=>state.value?.can_manage!==false)
+const canManage=computed(()=>state.value?.can_manage===true)
 let pendingKind='',actionController:AbortController|undefined
 const requests=new Set<AbortController>()
 const labels:Record<string,string>={waiting_upgrade:'等待升级完成',stopped:'已停止',starting:'正在启动',connecting:'正在连接',subscribing:'订阅待确认',subscribed:'订阅已确认，等待行情',streaming:'已收到行情',retrying:'断线重试中',auth_failed:'认证失效',error:'采集失败'}

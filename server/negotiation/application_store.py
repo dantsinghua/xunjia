@@ -48,6 +48,25 @@ class ApplicationStore(Store):
         return {'owner_user_id':row['owner_id'],'account_uid':row['account_uid'],
                 'workbench_id':row['workbench_id'],'transport':row['transport'],
                 'version':row['version'],'bot_enabled':row['send_allowed'],**({'context_id':context_id} if context_id else {})}
+    def collector_bindings(self, owner, account_uids, institution_id):
+        """Project one catalog snapshot. A foreign reservation hides the claimant's identity."""
+        claims = {}
+        with self.db.transaction(write=False, snapshot=True) as tx:
+            selected = tx.execute('SELECT workbench_id,account_uid,version FROM xj2_binding WHERE owner_id=?',
+                                  (owner,)).fetchone()
+            scope = "JSON_EXTRACT(config_json,'$.relay_institution_id')"
+            if tx.mysql:
+                scope = f'JSON_UNQUOTE({scope})'
+            for ids, marks in self._chunks(account_uids):
+                rows = tx.execute(f"""SELECT account_uid,owner_id,
+                    CASE WHEN JSON_VALID(config_json) THEN {scope} END AS institution_id
+                    FROM xj2_binding WHERE account_uid IN ({marks})""", tuple(ids))
+                for row in rows.fetchall():
+                    claimant = row['owner_id']
+                    same_institution = bool(institution_id) and row['institution_id'] == institution_id
+                    claims[row['account_uid']] = claimant if claimant == owner or same_institution else None
+        return dict(selected) if selected else None, claims
+
     def bind_account(self,owner_user_id,account_uid,workbench_id,transport='oss'):
         for value,label,size in ((owner_user_id,'owner',160),(account_uid,'account',80),(workbench_id,'workbench',160)):
             identity(value,label,size)

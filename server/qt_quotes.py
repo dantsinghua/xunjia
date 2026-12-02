@@ -1,23 +1,17 @@
 """Owner-scoped QTrade dialogue quotes. Never publish these records on QuoteHub.
 
 FIX session control lives in qt_control/collector.qtrade_fix. This book assigns
-stable business identities independently of per-connection FIX MsgSeqNum. The
-legacy append-only journal remains supported for existing operator deployments.
+stable business identities independently of per-connection FIX MsgSeqNum.
 No browser-supplied owner is accepted at the ingestion boundary.
 """
 from __future__ import annotations
 from .db import sqlite_rows
-import asyncio
-from contextlib import suppress
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import sqlite3
-import stat
 import time
 from zoneinfo import ZoneInfo
 
@@ -120,7 +114,7 @@ class QtQuoteBook:
     """A private durable projection, keyed by account/dialogue/operator, not bond."""
     MAX_ROWS=20000
     configured=True
-    def __init__(self, path, *, source_id, account_owners, timezone='Asia/Shanghai', clock=time.time, journal=None):
+    def __init__(self, path, *, source_id, account_owners, timezone='Asia/Shanghai', clock=time.time):
         if not isinstance(source_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',source_id):
             raise ValueError('QT_SOURCE_ID_INVALID')
         if not isinstance(account_owners,dict) or not account_owners or any(
@@ -129,8 +123,6 @@ class QtQuoteBook:
         self.path=Path(path); self.path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
         if self.path.is_symlink(): raise ValueError('QT_DATABASE_SYMLINK_FORBIDDEN')
         self.source_id=source_id;self.owners=dict(account_owners);self.zone=ZoneInfo(timezone);self.clock=clock
-        self.journal=Path(journal) if journal else None
-        self._task=None;self.state='awaiting_adapter' if journal else 'adapter_not_configured';self.last_read_at=None
         with self.db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS qt_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -148,12 +140,6 @@ class QtQuoteBook:
             db.execute("INSERT OR IGNORE INTO qt_meta VALUES('source_id',?)",(source_id,))
             self._upgrade_projection(db)
         self.path.chmod(0o600)
-
-    @classmethod
-    def from_journal(cls, state_dir, config, *, clock=time.time):
-        return cls(Path(state_dir)/'qt-dialogues.sqlite', source_id=config['source_id'],
-                   account_owners=config['account_owners'], timezone=config['timezone'],
-                   journal=config['journal_path'], clock=clock)
 
     def db(self):
         return sqlite_rows(self.path, timeout=10)
@@ -383,11 +369,12 @@ class QtQuoteBook:
                 elif f.get(typ)!='1':reason='NOT_MATURITY_YIELD'
                 elif f.get(price) is None:reason='NO_NUMERIC_PRICE'
                 elif f.get(day) and f[day]!=today:reason='OTHER_TRADE_DATE'
-                elif f.get(settle) not in (None,'1','2'):reason='SETTLEMENT_UNCONFIRMED'
                 elif f.get(ori):
                     try:
                         if Decimal(decimal_text(f[ori]))!=Decimal(f[price]):reason='QUALIFIED_PRICE'
                     except (ValueError,InvalidOperation):reason='QUALIFIED_PRICE'
+                if reason is None and f.get(settle) not in (None,'1','2'):
+                    reason='SETTLEMENT_UNCONFIRMED'
                 row['qt_compare_reasons'][side]=reason
             if 'occurrences' in record.keys():
                 row['_occurrences'] = record['occurrences']
@@ -395,53 +382,5 @@ class QtQuoteBook:
         return result
 
     def status(self, owner):
-        return {'configured':True,'mapped':owner in self.owners.values(),'state':self.state,
-                'last_read_at':self.last_read_at,'scope':'own_received_dialogue_quotes',
-                'fix_session_connected':False,'note':'本接口读取机构FIX接入器的已解码报价日志；不提供FIX登录会话'}
-
-    def poll_once(self):
-        if self.journal is None:return 0
-        if self.journal.is_symlink():raise ValueError('QT_JOURNAL_SYMLINK_FORBIDDEN')
-        flags=os.O_RDONLY|getattr(os,'O_NOFOLLOW',0)
-        fd=os.open(self.journal,flags)
-        with os.fdopen(fd,'rb') as stream:
-            info=os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:raise ValueError('QT_JOURNAL_MUST_BE_PRIVATE')
-            identity=f'{info.st_dev}:{info.st_ino}'
-            with self.db() as db:
-                old=db.execute("SELECT value FROM qt_meta WHERE key='journal'").fetchone()
-            cursor=json.loads(old[0]) if old else {}
-            offset=cursor.get('offset',0) if cursor.get('identity')==identity else 0
-            if offset>info.st_size:raise ValueError('QT_JOURNAL_TRUNCATED')
-            stream.seek(offset);count=0
-            for _ in range(200):
-                line=stream.readline(131073)
-                if not line:break
-                if len(line)>131072:raise ValueError('QT_JOURNAL_RECORD_TOO_LARGE')
-                if not line.endswith(b'\n'):break
-                try:item=json.loads(line)
-                except (ValueError,UnicodeError):raise ValueError('QT_JOURNAL_RECORD_INVALID') from None
-                if not isinstance(item,dict) or set(item)!={'event_id','sequence','fields'}:raise ValueError('QT_JOURNAL_ENVELOPE_INVALID')
-                self.ingest(item['fields'],event_id=item['event_id'],sequence=item['sequence'])
-                with self.db() as db:
-                    db.execute("INSERT OR REPLACE INTO qt_meta VALUES('journal',?)",(canonical({'identity':identity,'offset':stream.tell()}),))
-                count+=1
-            self.last_read_at=self.clock();self.state='journal_readable'
-            return count
-
-    async def startup(self):
-        if self.journal is None or self._task and not self._task.done():return
-        async def follow():
-            while True:
-                try:await asyncio.to_thread(self.poll_once)
-                except asyncio.CancelledError:raise
-                except FileNotFoundError:self.state='awaiting_adapter'
-                except (ValueError,OSError,sqlite3.Error):self.state='input_error'
-                await asyncio.sleep(1)
-        self._task=asyncio.create_task(follow(),name='qt-dialogue-journal')
-
-    async def shutdown(self):
-        if self._task:
-            self._task.cancel()
-            with suppress(asyncio.CancelledError):await self._task
-            self._task=None
+        return {'configured':True,'mapped':owner in self.owners,'state':'stored',
+                'scope':'own_received_dialogue_quotes','fix_session_connected':False}

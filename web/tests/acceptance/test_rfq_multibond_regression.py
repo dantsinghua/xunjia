@@ -1,4 +1,5 @@
 """Independent real-Vue RFQ contract; intercepted synthetic API, zero real sending."""
+from tests.market_source_support import public_book
 import json
 from urllib.parse import urlsplit
 
@@ -41,7 +42,7 @@ def multibond(ui):
         else:
             raise AssertionError(path)
         route.fulfill(content_type='application/json', body=json.dumps({'ok': True, 'data': data,
-            **({'total': len(bonds), 'hasMore': False, 'nextBefore': 0} if path == '/api/bonds' else {})},ensure_ascii=False))
+            **({'source':'public','total': len(bonds), 'hasMore': False, 'nextBefore': 0} if path == '/api/bonds' else {})},ensure_ascii=False))
     for pattern in ['/api/bonds**', '/api/im/inquiry/floor', '/api/strategy',
                     '/api/im/links', '/api/im/rfq/preview']:
         page.route(base + pattern, intercept)
@@ -184,7 +185,7 @@ def test_real_saved_floor_decimal_http_projection_reaches_two_bond_vue_and_trust
     synthetic_rows=[{'code':code,'name':name,'bondUniCode':i+1,'flowId':i+1,
         'val_yield':'2.30','net_price':'100.00','tags':[]} for i,(code,name) in enumerate([
             ('SYN-A.IB','真实接口合成甲券'),('SYN-B.IB','真实接口合成乙券')])]
-    app.state.market.rows_provider=lambda channel,broker:synthetic_rows
+    app.state.market.public_source=public_book(lambda channel,broker:synthetic_rows)
     day=app.state.inquiry.trade_day()
     class TrustedSyntheticReference:
         def latest_valuation_day(self,stamp):return day
@@ -213,8 +214,8 @@ def test_real_saved_floor_decimal_http_projection_reaches_two_bond_vue_and_trust
         if not req.url.startswith(frontend_url+'/'):route.abort();return
         if not parsed.path.startswith('/api/'):route.continue_();return
         calls.append((req.method,parsed.path))
-        response=route.fetch(url=backend+parsed.path+('?' + parsed.query if parsed.query else ''))
-        route.fulfill(response=response)
+        # Forward once through the browser so a cancelled request has no pending response hook.
+        route.continue_(url=backend+parsed.path+('?' + parsed.query if parsed.query else ''))
     page.route('**/*',forward);page.route_web_socket('**/*',lambda websocket:None)
     try:
         page.goto(frontend_url+'/#/quote')

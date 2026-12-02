@@ -118,7 +118,9 @@ def site(tmp_path, capsule):
 
 
 @pytest.mark.parametrize('failure', [False, True])
-def test_review_migration_runs_after_physical_index_at_the_real_stop_boundary(tmp_path, failure):
+def test_review_migration_runs_after_physical_index_at_the_real_stop_boundary(tmp_path, failure,monkeypatch):
+    from tests.release.test_incremental_capsule import set_fixture_control
+    set_fixture_control(monkeypatch)
     old, new, output = review_bundles(tmp_path)
     builder.build([old], new, output)
     capsule = load(output)
@@ -169,7 +171,7 @@ def test_review_and_market_flags_require_driver_and_extend_the_apply_budget(tmp_
     capsule = tmp_path / 'upgrade.py'
     capsule.write_text('CAPSULE = ' + repr({'automatic_review_schema_migration': True,
                                            'automatic_quote_index_migration': True}) + '\n')
-    assert apply_budget(capsule) == RELEASE_APPLY_SECONDS + 3 * MIGRATION_APPLY_SECONDS
+    assert apply_budget(capsule) == (RELEASE_APPLY_SECONDS+1900) + 3 * MIGRATION_APPLY_SECONDS
     source = (ROOT / 'deploy/incremental.py').read_text()
     assert "'automatic_review_schema_migration'" in source and "'automatic_quote_index_migration'" in source
 

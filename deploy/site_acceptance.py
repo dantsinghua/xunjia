@@ -58,7 +58,6 @@ def assess(prefix,*,probe_dify=False,reader=health_read):
                 from dify.negotiation_v22.cases import review_cases
                 cfg={"apps":{stage:{"base_url":v["base_url"],"key":v["app_key"]} for stage,v in stages.items()}}
                 for case in review_cases():
-                    case["policy_revision"]="latest_quote_confirmation_v1"
                     record=run_case(case,cfg,int(values.get("XUNJIA_DIFY_TIMEOUT_SECONDS","90")),stage_budget_seconds=float(values.get("XUNJIA_DIFY_STAGE_BUDGET_SECONDS","150")))
                     ok=record.get("success") is True and record.get("semantic_ok") is True
                     error=record.get("error_code","DIFY_PROBE_FAILED")

@@ -9,7 +9,7 @@ import json
 import pytest
 
 from server.negotiation.reply_render import render_reply_plan, reply_requirements
-from test_reference_window_policy import DAY, OWNER, Desk
+from tests.cutover.test_reference_window_policy import DAY, OWNER, Desk
 
 
 NEXT_DAY = '2026-10-18'
@@ -217,7 +217,7 @@ def test_unresolved_bond_clarification_is_not_reclassified_as_a_daily_quote_conf
 
 
 def test_cash_settlement_clarification_keeps_its_original_kind_and_binding(tmp_path):
-    from test_settlement_followup_revision import cash_desk
+    from tests.cutover.test_settlement_followup_revision import cash_desk
     case = cash_desk(tmp_path)
     case.flows.decide = lambda context: candidate(context, kind='CLARIFY', question='ASK_SETTLEMENT',
         text='{bond} 你刚才{peer_quote}，结算是{settlement_options}？')

@@ -1,4 +1,5 @@
 """Independent signed reset/epoch gates; no native service or real network."""
+from tests.tls_material import ready_collector
 from copy import deepcopy
 
 import pytest
@@ -37,7 +38,7 @@ def acknowledgment(phase='barrier_ready'):
 
 
 def command(**changes):
-    return {'owner_user_id': B.owner_user_id, 'account_uid': B.account_uid,
+    return {'account_epoch': 0, 'owner_user_id': B.owner_user_id, 'account_uid': B.account_uid,
         'workbench_id': B.workbench_id, 'command_id': 'synthetic-reset-command',
         'peer_id': 'synthetic-peer', 'text': 'isolated reset command, no real send',
         'content_hash': 'a'*64, 'control_version': 1, 'expires_at': NOW+120,
@@ -222,14 +223,14 @@ def test_timed_out_native_future_stays_nonquiescent_until_real_coroutine_exits(t
     bus=Bus()
     port=QTradeNativePort(binding=B,store=account,bus=bus,loop=native_loop,
         legacy_inbox_disabled=lambda:True,timeout_seconds=1,command_factory=factory,
-        execution_permission=receiver.permission)
+        execution_permission=receiver.permission, identity_epoch=0)
     try:
         assert port.quiescent() is True
         old=command()
         outcome=receiver.execute(old,port.native_send)
         assert started.is_set() and outcome['status']=='unknown'
         assert port.quiescent() is False, 'Timeout is not proof that the actual native coroutine ended'
-        replacement=QTradeNativePort(binding=B,store=account,bus=bus,loop=native_loop,legacy_inbox_disabled=lambda:True,timeout_seconds=1,command_factory=factory,execution_permission=receiver.permission)
+        replacement=QTradeNativePort(binding=B,store=account,bus=bus,loop=native_loop,legacy_inbox_disabled=lambda:True,timeout_seconds=1,command_factory=factory,execution_permission=receiver.permission, identity_epoch=0)
         assert replacement.quiescent() is False, 'Rebuilding a Port for the same Bus/account cannot erase an outstanding task'
         value=request();waiting=receiver.session_reset(value,native_quiescent=port.quiescent)
         assert waiting['phase']=='waiting_native' and waiting['snapshot']['old_native_tasks_running']==1
@@ -278,10 +279,10 @@ def reset_wire(tmp_path):
     from types import SimpleNamespace
     now=[NOW];gateway=Gateway()
     service=FileGatewayTransport(B,gateway.client('up'),gateway.client('down'),tmp_path/'service.sqlite3',role='service',clock=lambda:now[0])
-    collector=FileGatewayTransport(B,gateway.client('down'),gateway.client('up'),tmp_path/'collector.sqlite3',role='collector',clock=lambda:now[0])
+    collector=ready_collector(FileGatewayTransport(B,gateway.client('down'),gateway.client('up'),tmp_path/'collector.sqlite3',role='collector',clock=lambda:now[0]))
     receiver=ledger(tmp_path,clock=lambda:now[0])
-    bridge=CollectorBridge(ledger=receiver,adapters={'oss':collector},native_send=rejected_native,
-        native_reconcile=lambda _:None,native_quiescent=lambda:True)
+    bridge=ready_collector(CollectorBridge(ledger=receiver,adapters={'oss':collector},native_send=rejected_native,
+        native_reconcile=lambda _:None,native_quiescent=lambda:True))
     return SimpleNamespace(now=now,gateway=gateway,service=service,collector=collector,receiver=receiver,bridge=bridge)
 
 
@@ -312,8 +313,8 @@ def test_crash_between_reset_install_and_source_ack_does_not_double_apply(reset_
     from relay.collector_bridge import CollectorBridge
     from server.receiver_ledger import ReceiverLedger
     restarted=ReceiverLedger(w.receiver.path,B,clock=lambda:w.now[0])
-    bridge=CollectorBridge(ledger=restarted,adapters={'oss':w.collector},native_send=rejected_native,
-        native_reconcile=lambda _:None,native_quiescent=lambda:True)
+    bridge=ready_collector(CollectorBridge(ledger=restarted,adapters={'oss':w.collector},native_send=rejected_native,
+        native_reconcile=lambda _:None,native_quiescent=lambda:True))
     bridge.run_once()
     replies=acknowledgments(w)
     assert replies and all(x['phase']=='barrier_ready' for _,x in replies)

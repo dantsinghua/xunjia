@@ -3,9 +3,8 @@ import type { AnalysisDeadLetter, NegotiationThread, QuarantinedInbound, Session
 import type { TraceView } from './types'
 import type { ConfirmOptions } from './uiGuards'
 
-/** 旧后端缺 can_operate 时按操作员处理;通道配置不可读时服务端按任务提交人裁决,入口保留。 */
-export function upgradeDiagnosticsVisible(state: Pick<UpgradeSyncStatus, 'can_operate' | 'config_error'> | null | undefined): boolean {
-  return state?.can_operate !== false || !!state?.config_error
+export function upgradeDiagnosticsVisible(state: Pick<UpgradeSyncStatus, 'can_read_diagnostics'> | null | undefined): boolean {
+  return state?.can_read_diagnostics === true
 }
 
 export const SESSION_RESET_LABELS: Record<SessionResetStatus['state'], string> = {

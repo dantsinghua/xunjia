@@ -3,6 +3,7 @@
 Feed empty/stopped/restored are synthetic input-boundary states. The quote reader
 and business projection are real; no real Innodealing credentials are available.
 """
+from tests.market_source_support import public_book
 from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
@@ -58,18 +59,21 @@ def intent_desk(tmp_path,monkeypatch):
             'ib':99.1,'io':99.2,'ibv':99999,'iov':88888} for i in range(2)])
     def empty():
         with market_cache.transaction() as tx:tx.execute('DELETE FROM quote_latest')
+    issued_at = NOW
     @contextmanager
     def login(owner):
         # New application and new repository instance force DB re-read after login.
+        nonlocal issued_at
+        issued_at += 1
         fresh=ApplicationStore(url,clock=lambda:NOW)
-        market=MarketService(fresh,rows_provider=None if state['stopped'] else provider.rows,
+        market=MarketService(fresh,public_source=public_book(None if state['stopped'] else provider),
             static_provider=market_cache.static_all,detail_provider=lambda code:{'quotes':[],'trades':[],'hist':{},'intra':{}})
         app=create_app(database_url=url,enable_background=False,market=market,
             quote_control=QuoteControl(directory=tmp_path/"quote-config",runtime_directory=tmp_path/"quote-runtime",reader=provider),
-            auth_config=AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-intent-session-secret-32',clock=lambda:NOW))
+            auth_config=AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-intent-session-secret-32',clock=lambda:issued_at, state_dir=str(tmp_path / "state")))
         with TestClient(app) as client:
-            sign=hashlib.md5(f'{owner}|{owner}|{NOW}|synthetic-sso'.encode()).hexdigest()
-            auth=client.post('/api/auth/sso',json={'userName':owner,'nickName':owner,'ts':str(NOW),'sign':sign})
+            sign=hashlib.md5(f'{owner}|{owner}|{issued_at}|synthetic-sso'.encode()).hexdigest()
+            auth=client.post('/api/auth/business-sso',json={'userName':owner,'nickName':owner,'ts':str(issued_at),'sign':sign})
             assert auth.status_code==200,auth.text
             client.headers['Authorization']='Bearer '+auth.json()['token']
             yield app,client

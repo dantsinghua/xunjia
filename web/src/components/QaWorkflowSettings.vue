@@ -24,7 +24,7 @@ const { state, busy, error, notice, fill, act, download: downloadDsl } = useWork
     <p>使用独立 Dify Workflow 识别闲聊、查券、当日报价和询价意图。询价仍须在问答页策略弹窗选择对手并确认，不修改现有分析 A / 回复 B。</p>
     <p v-if="state" role="status">{{ state.hint }}</p>
     <p v-if="state && !state.available" class="warning">未确定受管安装目录，请先由技术人员配置应用安装前缀。</p>
-    <p v-if="state?.can_manage === false" role="status">当前账号可查看配置，保存变更需要配置维护权限。</p>
+    <p v-if="state && state.can_manage !== true" role="status">当前账号可查看配置，保存变更需要配置维护权限。</p>
     <form @submit.prevent="act(true)">
       <label>Dify API 地址<input v-model="form.base_url" placeholder="https://dify.example/v1" autocomplete="off" :disabled="busy" /></label>
       <label>新工作流 App API Key<input v-model="form.app_key" type="password" autocomplete="new-password" :placeholder="state?.app_key_set ? '已保存，留空保留' : '只填写新 Workflow 的应用密钥'" :disabled="busy" /></label>
@@ -33,7 +33,7 @@ const { state, busy, error, notice, fill, act, download: downloadDsl } = useWork
       <label class="enable"><input v-model="form.enabled" type="checkbox" :disabled="busy" />启用智能问答工作流</label>
       <p class="tip">先导入并发布随包提供的 <code>dify/qa_workflow/workflow.yml</code>，选择已配置模型，再填写新应用密钥。密钥不会回显。</p>
       <div class="actions settings-actions">
-        <button class="btn-primary" type="submit" :disabled="busy || !state?.available || state.can_manage === false">{{ busy ? '正在处理…' : '保存工作流配置' }}</button>
+        <button class="btn-primary" type="submit" :disabled="busy || !state?.available || state.can_manage !== true">{{ busy ? '正在处理…' : '保存工作流配置' }}</button>
         <button class="btn-ghost" type="button" :disabled="busy" @click="act()">重新读取</button>
         <button class="btn-ghost" type="button" @click="downloadDsl">下载问答工作流</button>
       </div>

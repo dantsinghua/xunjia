@@ -1,4 +1,6 @@
 """Admission and retention gates for reproducible builds, using tiny fixtures."""
+from hashlib import sha256
+from tests.release.collector_bundle_support import stage_collector_patch
 from copy import deepcopy
 import json
 from types import SimpleNamespace
@@ -9,11 +11,29 @@ from scripts import build_verified_update as verified
 from tests.release.test_deployment_contract import bundle, manifest
 
 
+COLLECTOR_MATERIALS = (
+    'deploy/collector-qtrade-v22/collector-current.patch',
+    'deploy/collector-qtrade-v22/manifest.json',
+    'deploy/collector-qtrade-v22/README.md',
+    'deploy/collector-qtrade-v22/ORGANIZATION-INTEGRATION.md',
+)
+RETAINED_RELEASE_INPUTS = ("deploy/manager.py", "deploy/runtime.py", "sql/oceanbase/001_xunjia_schema_mysql.sql")
+FROZEN_RELEASE_INPUTS = ("server/app.py", "config/xunjia.env.example", *RETAINED_RELEASE_INPUTS, *COLLECTOR_MATERIALS)
+
+
 @pytest.fixture
 def build_case(tmp_path, monkeypatch):
     root = tmp_path / 'frozen-source'
+    stage_collector_patch(root)
     (root / 'tests').mkdir(parents=True)
-    (root / 'tests/run_verification.py').write_text("from pathlib import Path\nimport hashlib\n\ndef manifest():\n    root = Path(__file__).resolve().parents[1]\n    return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in ('server/app.py', 'config/xunjia.env.example')}\n")
+    (root / 'tests/run_verification.py').write_text(
+        "from hashlib import sha256\n"
+        "from pathlib import Path\n\n"
+        "def manifest():\n"
+        "    root = Path(__file__).resolve().parents[1]\n"
+        f"    names = {FROZEN_RELEASE_INPUTS!r}\n"
+        "    return {name: sha256((root / name).read_bytes()).hexdigest() for name in names}\n"
+    )
     (root / 'server').mkdir()
     from pathlib import Path
     template = root / "config/xunjia.env.example"
@@ -33,6 +53,10 @@ def build_case(tmp_path, monkeypatch):
     (reference / 'runtime').mkdir()
     (reference / 'runtime/retained-resource').write_bytes(b'retained-original-runtime')
     manifest(reference)
+    for name in RETAINED_RELEASE_INPUTS:
+        destination = root / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes((reference / name).read_bytes())
     evidence = tmp_path / 'evidence'
     evidence.mkdir()
     names = ['pytest', 'mysql-compat', 'web-unit', 'web-developer', 'web-python-developer',
@@ -43,7 +67,8 @@ def build_case(tmp_path, monkeypatch):
         for name in names])
     verification = evidence / 'result.json'
     verification.write_text(json.dumps(gate))
-    (evidence / 'source-after.json').write_text(json.dumps({'server/app.py': __import__('hashlib').sha256((root / 'server/app.py').read_bytes()).hexdigest(), 'config/xunjia.env.example': __import__('hashlib').sha256(template.read_bytes()).hexdigest()}))
+    frozen = {name: sha256((root / name).read_bytes()).hexdigest() for name in FROZEN_RELEASE_INPUTS}
+    (evidence / 'source-after.json').write_text(json.dumps(frozen))
     import deploy.frontend_build
     import deploy.build_incremental
     monkeypatch.setattr(deploy.frontend_build, 'verify_frontend_build',
@@ -136,3 +161,15 @@ def test_retained_assets_features_and_full_baseline_list_survive_source_overlay(
     assert (case.target / 'app/server/app.py').read_bytes() == (case.root / 'server/app.py').read_bytes()
     assert version['validation']['artifact_installation'] == 'requires_separate_acceptance'
     assert version['customer_database_ddl_executed_by_installer']['check_mode'] == 'no_ddl'
+    for name in (*RETAINED_RELEASE_INPUTS, *COLLECTOR_MATERIALS):
+        assert (case.target / name).read_bytes() == (case.root / name).read_bytes()
+
+
+def test_verified_update_rejects_collector_patch_changed_after_freeze(build_case):
+    case = build_case
+    patch = case.root / "deploy/collector-qtrade-v22/collector-current.patch"
+    patch.write_bytes(patch.read_bytes() + b"changed after freeze")
+    with pytest.raises(ValueError, match="SOURCE_CHANGED_AFTER_VERIFICATION"):
+        run(case, [case.baseline, case.reference])
+    assert not case.target.exists()
+    assert not case.output.exists()

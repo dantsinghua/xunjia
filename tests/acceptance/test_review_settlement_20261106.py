@@ -1,4 +1,5 @@
 """Public settlement and private QT preservation, isolated synthetic books."""
+from tests.market_source_support import public_book
 from copy import deepcopy
 from datetime import datetime
 import json
@@ -86,7 +87,7 @@ def cached_market(tmp_path, monkeypatch):
         {'our_side': 'SELL', 'target_volume': '22', 'boundary': {'kind': 'YIELD', 'value': '2.9'}},
     ]}
     repo = SimpleNamespace(market_overlays=lambda owner: ({}, {'000001.IB': instructions} if owner == 'alice' else {}))
-    market = MarketService(repo, rows_provider=reader.rows)
+    market = MarketService(repo, public_source=public_book(reader))
     try:
         yield market, reader, connection
     finally:

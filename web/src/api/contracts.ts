@@ -88,16 +88,21 @@ export interface RfqSubmission {
   commands: {command_id: string; cmd_id?: string; status: 'queued' | 'pending' | 'unknown' | 'sent' | 'failed' | 'cancelled' | 'expired'; reason?:string; peer_id: string; text: string; session_ids?: string[]}[]
 }
 export interface BulkResult { count?: number; scope?: string; [k: string]: unknown }
+export type CollectorClaimState = 'claim_pending' | 'claimed' | 'conflict'
 export interface CollectorAccount {
   account_uid: string; account_nick: string; updated_at?: number | null; stale?: boolean
+  occupancy?: 'free' | 'self' | 'other'; occupied_by?: string | null
+  claim_state?: CollectorClaimState; claim?: { state: 'occupied' | 'legacy' | 'free' }
+  select_blocked?: 'claim_upgrade_required'
   capabilities?: string[]; contacts_path?: string; available?: boolean; state?: string
 }
 export interface CollectorWorkbench {
   workbench_id: string; name?: string; updated_at?: number | null; stale?: boolean; accounts: CollectorAccount[]
 }
-export interface CollectorSelection { context_id?: string; workbench_id: string; account_uid: string; version: number }
+export interface CollectorSelection { context_id?: string; workbench_id: string; account_uid: string; version: number; claim_state?: CollectorClaimState }
 export interface CollectorCatalog {
   workbenches: CollectorWorkbench[]; selected: CollectorSelection | null; note?: string; refresh_error?: string; contract?: string; offline_seconds?: number
+  directory_pending?: boolean
 }
 export interface CollectorContacts extends OrgStatus {
   source: string; workbench_id: string; account_uid: string; contacts: import('../lib/imLink').ImPerson[]
@@ -107,6 +112,7 @@ export interface CollectorContacts extends OrgStatus {
 export interface CollectorSelectionResult {
   binding: CollectorSelection & { owner_user_id: string; transport: string }; contacts: CollectorContacts
   connected: boolean; note?: string; reset?: boolean; send_ready?: boolean
+  claim_state?: CollectorClaimState
 }
 export interface NativeHistoryMedia {
   sha256?: string; name: string; size: number; mime: string; state: 'ready' | 'pending' | 'unavailable'; download_ready: boolean
@@ -131,8 +137,7 @@ export interface TransferFilePage {
 export interface MqConfig {
   client_cert_file?: string; client_key_file?: string; ca_file?: string
   reset?: boolean
-  /** 旧后端缺省时按可维护处理 */
-  can_manage?: boolean
+  can_manage: boolean
   configured: boolean; applied: boolean; backend: 'file_gateway'; base_url: string; credentials_set: boolean
   account_uid: string | null; workbench_id: string | null; revision: string; note: string
 }
@@ -163,20 +168,19 @@ export interface UpgradeDiagnostics {
 export interface UpgradeSyncStatus {
   enabled: boolean; can_upgrade: boolean; current_build: string; retention_days: number
   job: UpgradeJob | null; hint?: string
-  /** 非操作员读不到诊断与恢复明细;旧后端缺省时按 true 处理 */
-  can_operate?: boolean; config_error?: string
+  can_operate: boolean; can_read_diagnostics: boolean; config_error?: string
   blockers?: { code: string; job_id?: string; record?: string }[]
   retention?: { days: number; last_run?: number; removed?: number; blocked?: number; hint?: string }
-  schedule?: { enabled: boolean; time: string; timezone: string; last_day: string; log_queue: string }
+  schedule?: { enabled: boolean; time: string; timezone: string; last_day: string; log_queue: string; code?: string }
   log_delivery?: { state: string; at?: number; code?: string }
 }
 
 export interface DifyFlowState {
-  can_manage?: boolean
+  can_manage: boolean
   stage:'analysis'|'reply';available:boolean;base_url:string;app_key_set:boolean;configured:boolean;revision:string;dsl_version:string
 }
 export interface QaWorkflowState {
-  can_manage?: boolean
+  can_manage: boolean
   available: boolean; enabled: boolean; configured: boolean; app_key_set: boolean
   base_url: string; tool_base_url: string; revision: string; tool_path: string; hint: string
 }
@@ -200,8 +204,7 @@ export interface QaRequestScope { session_id: string; request_id: string }
 export interface QuoteSourceState {
   account?: string; revision?: string; password_set?: boolean; sid_set?: boolean; cookie_set?: boolean; device_id_set?: boolean
   configured?: boolean; reader_configured?: boolean
-  /** 旧后端缺省时按可维护处理 */
-  can_manage?: boolean
+  can_manage: boolean
   collector_state?: string; collector_active?: boolean; note?: string; code?: string
   stats?: { quotes_received?:number; quotes_written?:number; trades_written?:number; decode_errors?:number; last_quote_at?:number|null }
   database?: {ok:boolean;note:string}|null
@@ -215,9 +218,8 @@ export interface ImContactsPayload extends OrgStatus {
 }
 export interface ImLinkTest { passed: boolean; steps: { name: string; ok: boolean; detail: string }[] }
 export interface QtSourceState {
-  revision:string; mode:string; shared:boolean; enabled:boolean; configured:boolean; mapped:boolean
-  /** 旧后端缺省时按可维护处理 */
-  can_manage?:boolean
+  revision:string; mode:'fix'; shared:boolean; enabled:boolean; configured:boolean; mapped:boolean
+  can_manage:boolean
   host:string; port:number; username:string; password_set:boolean; sender_comp_id:string; target_comp_id:string
   transport:'tls'|'tcp'; plaintext_confirmed:boolean; server_name:string; ca_file:string; client_cert_file:string; client_key_file:string
   heartbeat_seconds:number; connect_timeout_seconds:number; encoding:string; sending_timezone:string; timezone:string

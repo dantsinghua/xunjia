@@ -11,7 +11,7 @@ import pytest
 from server.auth import AuthUser
 from relay.protocol import Codec, envelope
 from tests.cutover.test_im_catalog_selection import choose
-from tests.institution_test_support import selection as institution_selection, collector, OWNER
+from tests.institution_test_support import selection as institution_selection, collector, OWNER, select_and_wait
 from relay.gateway_paths import CONTRACT
 
 
@@ -20,7 +20,12 @@ from relay.gateway_paths import CONTRACT
 def selection(institution_selection):
     s=institution_selection
     s['file_adapters']={}
-    for wb,uid in [('wb-a','account-a'),('wb-b','account-c')]:
+    for wb,uid in [('wb-b','account-c'),('wb-a','account-a')]:
+        # Populate each history while that pair is genuinely held, and return the fixture to account-a.
+        old=s['repository'].binding_for(OWNER)
+        response=select_and_wait(s,wb,uid,old['version'])
+        assert response.status_code==200
+        s['api'].headers['X-Xunjia-Context']=s['repository'].preferences(OWNER)['context_id']
         native=collector(s,wb,uid,filename='files-'+wb+'.db')
         for i in range(2):
             native.publish_event({'event_id':'files-'+wb+'-'+str(i),'peer_id':'peer-'+wb,
@@ -29,6 +34,7 @@ def selection(institution_selection):
         adapter=s['runtime'].adapter(OWNER,wb,uid)
         assert len(adapter.poll())==2
         s['file_adapters'][(wb,uid)]=adapter
+    s['now']=s['clock'][0]  # reference instant after both historical captures
     return s
 
 
@@ -148,7 +154,7 @@ def test_unbound_owner_cannot_get_file_history_or_trigger_remote_consumer(tmp_pa
     monkeypatch.setenv('XUNJIA_STATE_DIR',str(tmp_path/'unbound-state'))
     app=create_app(database_url='sqlite:///'+str(tmp_path/'unbound.db'),enable_background=False,
         quote_control=QuoteControl(directory=tmp_path/'quote'),
-        auth_config=AuthConfig(sso_secret='synthetic-only',session_secret='z'*40))
+        auth_config=AuthConfig(sso_secret='synthetic-only',session_secret='z'*40, state_dir=str(tmp_path / "state")))
     with TestClient(app) as client:
         client.headers['Authorization']='Bearer '+app.state.auth.issue_token(AuthUser(OWNER,OWNER))
         response=client.get('/api/im/files')

@@ -9,6 +9,6 @@ for(const row of cases)test('Existing application SSO contract: '+row.name,()=>{
  let cleaned:any;
  const value=consumeSsoLocation({pathname:'/xunjia/',search:'?'+query,hash:'#/link?'+hash},
    {replaceState(_state:any,_title:string,url?:string|URL|null){cleaned=url}});
- assert.deepEqual(value,{present:true,proof:{userName:'new-owner',nickName:'新身份用户',ts:'1800000000',sign:'a'.repeat(32)}});
+ assert.deepEqual(value,{present:true,proof:row.accepted ? {userName:'new-owner',nickName:'新身份用户',ts:'1800000000',sign:'a'.repeat(32)} : null});
  assert.equal(cleaned,'/xunjia/?keep=1#/link?panel=logs');
 });

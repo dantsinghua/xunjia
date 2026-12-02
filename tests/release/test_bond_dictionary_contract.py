@@ -488,7 +488,7 @@ def test_empty_dictionary_requires_explicit_innodealing_mode(tmp_path, monkeypat
     database = SchemaDatabase()
     import pymysql
     monkeypatch.setattr(pymysql, 'connect', lambda **kwargs: database)
-    monkeypatch.setattr(quote_control, 'merged', lambda *args: {'cookie': 'synthetic-cookie',
+    monkeypatch.setattr(quote_control, 'merged', lambda *args: {'account':'synthetic-account','password':'synthetic-password','cookie': 'synthetic-cookie',
                                                             'sid': '', 'device_id': 'synthetic-device'})
     async def session(*args):
         await asyncio.Event().wait()

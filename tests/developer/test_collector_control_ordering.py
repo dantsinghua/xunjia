@@ -1,4 +1,5 @@
 """Durable collector controls across polling pages and restart (no native IM)."""
+from tests.tls_material import ready_collector
 import hashlib
 from types import SimpleNamespace
 
@@ -22,8 +23,8 @@ class LocalQueue:
 def collector(root, actions, *, on_claim=None):
     binding = Binding("test-owner", "test-account", "test-workbench", b"a" * 32, b"b" * 32)
     ledger = ReceiverLedger(root / "receiver.sqlite", binding, clock=lambda: 500)
-    adapter = FileGatewayTransport(binding, LocalQueue("down"), LocalQueue("up"),
-                                   root / "publication.sqlite", role="collector", clock=lambda: 500)
+    adapter = ready_collector(FileGatewayTransport(binding, LocalQueue("down"), LocalQueue("up"),
+                                   root / "publication.sqlite", role="collector", clock=lambda: 500))
 
     def native(command):
         if on_claim:
@@ -33,13 +34,13 @@ def collector(root, actions, *, on_claim=None):
         actions.append(command["command_id"])
         return {"status": "sent", "evidence": "local-count"}
 
-    bridge = CollectorBridge(ledger=ledger, adapters={"oss": adapter}, native_send=native,
-                             native_reconcile=lambda cmd: {"status": "unknown", "evidence": "no-receipt"})
+    bridge = ready_collector(CollectorBridge(ledger=ledger, adapters={"oss": adapter}, native_send=native,
+                             native_reconcile=lambda cmd: {"status": "unknown", "evidence": "no-receipt"}))
     return SimpleNamespace(ledger=ledger, adapter=adapter, bridge=bridge)
 
 
 def cmd(identity, *, version=1, peer="test-peer"):
-    return dict(owner_user_id="test-owner", account_uid="test-account", workbench_id="test-workbench",
+    return dict(account_epoch=0, source_watermark=0, business_version='2.2', kind='send_text', op='send_text', owner_user_id="test-owner", account_uid="test-account", workbench_id="test-workbench",
                 command_id=identity, peer_id=peer, text="test", transport="oss", control_version=version,
                 content_hash=hashlib.sha256(b"test").hexdigest(), expires_at=1000)
 

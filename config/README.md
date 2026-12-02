@@ -11,14 +11,14 @@
 
 可选：
 - V2.2 不读取 XUNJIA_AGENT_SERVICE_TOKEN；解析/回复只使用两份普通 App Key，旧内部回调已退出。
-- XUNJIA_STATE_DIR：询价服务自己的持久状态根目录。现场配置应明确填写实际路径；标准安装入口会将空值派生为实际 `PREFIX/state`，直接启动应用时须显式提供。
+- XUNJIA_STATE_DIR：询价服务自己的持久状态根目录。业务进程和升级控制器必须使用同一个持久绝对路径。标准安装入口会将空值派生为实际 `PREFIX/state`；直接启动应用时必须显式提供，启动时检查账本读写权限。
 - XUNJIA_INSTITUTION_CONFIG：唯一现役机构连接 JSON 的路径（0600），结构见 `config/institution-connection.example.json`。现场应明确指定；`auth_file` 指向包含平铺 `key`、`sm4_key` 的私有 YAML（0600），`sm4_key` 的 UTF-8 编码必须恰为16字节。凭据文件、客户端证书及私钥由部署方提供，不随交付包分发。
 - XUNJIA_QUOTE_SOURCE：可保持空，不从客户其他存款业务数据库猜行情数据源。
 - XUNJIA_ALLOWED_ORIGINS：同源前端正常不需要额外指定，跨域使用时由部署者填写。
 
 - XUNJIA_DIFY_MAINTAINERS：除工作流设置外，机构网关（`/api/im/mq-config`）、Innodealing 行情（`/api/im/quote`）与 QT（`/api/im/qt-quote`）共享连接配置的写入、启停和连接测试也只对其中的 SSO 用户开放；为空时这些页面只读。非维护者仍可只提交 `qt_account_ids` 登记本人 QT 号。
 - XUNJIA_INSTITUTION_ALLOWED_HOSTS、XUNJIA_QT_ALLOWED_HOSTS：维护者填写的机构网关/QT 地址若为本机、链路本地、组播、未指定或保留地址，默认拒绝保存；确属部署网关时把主机名或 IP 以英文逗号分隔列入。当前已生效的地址保持可用。
-- 登录会话有效期 24 小时，令牌带唯一 `jti`，`POST /api/auth/logout` 即吊销；门户 SSO 签名在时间窗内只能兑换一次。吊销/兑换记录在 `XUNJIA_STATE_DIR/auth/session-ledger.json`（0600）。
+- 登录会话有效期 24 小时，令牌带唯一 `jti`，`POST /api/auth/logout` 即吊销；门户 SSO 签名在时间窗内只能兑换一次；入站证明要求 `userName`（登录 ID）、`nickName`（展示名）、`ts`、`sign` 四个字段。吊销/兑换记录在 `XUNJIA_STATE_DIR/auth/session-ledger.json`（0600）。
 - 未登录访问 `/api/health*` 只返回 service、engine、build_id、release_id、boot_id、pid、alive、ready、reasons、automation_ready、automation_state、live_chain_verified、dev_login_enabled；完整诊断需登录。
 - XUNJIA_TOOL_RATE_PER_MINUTE（默认 240）、XUNJIA_TOOL_RATE_BURST（默认 60）：公开工具 `/api/tools/*`、`/api/agent/tools/*` 按来源 IP 限流，超限 429 `TOOL_RATE_LIMITED`，请求体过大 413 `TOOL_REQUEST_TOO_LARGE`。反向代理后所有调用方按代理同一 IP 计数，请按实际并发调整。
 - XUNJIA_NEGOTIATION_<字段大写>：谈价引擎参数覆盖（如 `XUNJIA_NEGOTIATION_COMMAND_TTL_SECONDS` 默认 120），完整字段、默认值与范围见 `deploy/INSTALL.md`「谈价引擎与连接池配置」。
@@ -80,8 +80,8 @@ sm4_key: REPLACE_WITH_16B
 
 QT使用本人对话报价（手册 QuoteType=3、MarketIndicator=4、MsgType=S），不是主行QuoteType=0。
 采集通道页集中配置QT FIX账号、端点、密码、CompID、TLS及本人QT账号ID。连接和启停状态共享，业务数据仍按服务端账号归属隔离。开启后供数独立于页面，服务重启恢复开启意图。
-可选XUNJIA_QT_CONFIG指定0600配置文件；未指定则使用QB_CONFIG_DIR同级qtrade/connection.json。模板为qt-connection.example.json，旧日志模板另存qt-journal.example.json。新FIX数据写入独立受保护SQLite，不写公共缓存或公共WebSocket。
-真实供方参数必须明确填写，不猜账号/编码/时区，不通过关闭TLS校验连接。详见docs/QTRADE-FIX.md。旧journal_path配置保留兼容，未显式迁移时仍标日志供数，不假报FIX连接。
+可选XUNJIA_QT_CONFIG指定0600配置文件；未指定则使用QB_CONFIG_DIR同级qtrade/connection.json。模板为qt-connection.example.json。新FIX数据写入独立受保护SQLite，不写公共缓存或公共WebSocket。
+真实供方参数必须明确填写，不猜账号/编码/时区，不通过关闭TLS校验连接。详见docs/QTRADE-FIX.md。日志文件供数已停用。若存在非 FIX 配置，维护人可在设置页凭原配置修订号保存完整 FIX 配置。
 
 QT页每个账号/NegotiationID/Operator一行，展示49个手册业务字段、记录状态及四个前置列。
 BidSize/OfferSize从元换算到万；原始*与+数量保留在原始字段，不猜数值。
@@ -94,3 +94,5 @@ H按全量经济快照替换，不能套用IM聊天“未提量则保留”的�
 QT同价取最新一条，不叠加多个QT数量；与经纪商同价时保留经纪商来源以避免抖动。
 净价、全价、行权收益率不与到期收益率混比；清算口径不同或无法与已知经纪商口径对齐时保留明细而不强行合并。
 组合查询先形成最优行再筛选，公共缓存分页不全表拉取，导出与列表使用同一服务端规则。
+
+Innodealing 连接仅通过服务端行情设置的账号和密码登录。SID、Cookie、设备标识由供应商会话返回与服务端维护，五个私有文本文件是现行事务存储。其他凭据 JSON 文件不参与运行或自动清理。

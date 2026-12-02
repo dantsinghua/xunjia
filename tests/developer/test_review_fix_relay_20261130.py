@@ -1,4 +1,5 @@
 """2026-11-30 review fixes: relay protocol, collector bridge and institution storage."""
+from tests.tls_material import ready_collector
 import base64
 import http.client
 import json
@@ -17,7 +18,7 @@ B = Binding('synthetic-review-owner', 'synthetic-review-account', 'synthetic-rev
 
 
 def command(**changes):
-    return {'command_id': 'review-command', 'owner_user_id': B.owner_user_id, 'account_uid': B.account_uid,
+    return {'kind': 'send_text', 'op': 'send_text', 'account_epoch': 0, 'source_watermark': 0, 'business_version': '2.2', 'command_id': 'review-command', 'owner_user_id': B.owner_user_id, 'account_uid': B.account_uid,
             'workbench_id': B.workbench_id, 'peer_id': 'review-peer', 'content_hash': 'a' * 64,
             'control_version': 1, 'expires_at': NOW + 120, 'text': 'synthetic authorized text',
             'transport': 'oss', **changes}
@@ -30,12 +31,17 @@ def wire(payload, *, created=NOW, expires=None):
 
 
 class Store:
+    def execution_gate(self, command):
+        from contextlib import nullcontext
+        return nullcontext(True)
+
     def __init__(self, path):
         self.path = path
         self.source_highwater = 0
 
 
 class Downlink:
+    background_errors = {}
     """Collector-side uplink/downlink double; durable work is still the real receiver ledger."""
     polls_downlink = True
     role = 'collector'
@@ -46,7 +52,7 @@ class Downlink:
         self.rows, self.poll_error = list(rows), poll_error
         self.acked, self.receipts = [], []
 
-    def poll(self, limit=50):
+    def poll(self, limit=50, *, control_intake=False):
         if self.poll_error is not None:
             raise self.poll_error
         return [{'envelope': env, 'source_token': 'token-' + env['message_id']} for env in self.rows]
@@ -71,8 +77,8 @@ def bridge(tmp_path, clock, adapter):
     def send(value):
         sends.append(value['command_id'])
         return {'status': 'sent', 'evidence': 'synthetic native receipt', 'native_id': 'native-1'}
-    item = CollectorBridge(ledger=ledger, adapters={'oss': adapter}, native_send=send,
-                           native_reconcile=lambda value: None)
+    item = ready_collector(CollectorBridge(ledger=ledger, adapters={'oss': adapter}, native_send=send,
+                           native_reconcile=lambda value: None))
     return item, sends
 
 
@@ -91,14 +97,14 @@ def test_command_and_reset_accept_only_the_oss_route(transport):
     validate_command(command(), B)
 
 
-def test_staged_retired_route_command_is_rejected_acked_and_reported_failed(tmp_path):
+def test_staged_retired_route_command_is_rejected_acked_without_rerouting_a_receipt(tmp_path):
     clock = [NOW]
     adapter = Downlink(tmp_path / 'collector.db', [wire(command(transport='mail'))])
     item, sends = bridge(tmp_path, clock, adapter)
     result = item.run_once()
     assert result['errors'] == ['COMMAND_VALIDATION_REJECTED']
     assert adapter.acked == ['token-review-command'] and sends == []
-    assert adapter.receipts == [('review-command', 'failed', 'collector-reply-transport-unavailable')]
+    assert adapter.receipts == []  # No fabricated current-route receipt for an unsupported carrier.
     adapter.rows = []
     assert item.run_once() == {'processed': 0, 'errors': []}
 

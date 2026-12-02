@@ -78,6 +78,7 @@ def test_unchanged_frozen_restore_helper_binds_install_and_release_checks(tmp_pa
         for frozen in control_contract.FROZEN.values():
             src=SNIPPETS/('mount_bootstrap.py' if frozen==name else frozen)
             shutil.copyfile(src,deploy/frozen)
+    shutil.copyfile(SNIPPETS/'mount_bootstrap.py',old/'deploy/mount_bootstrap.py')
     shutil.copyfile(SNIPPETS/name,updated/'deploy'/name)
     shutil.copyfile(SNIPPETS/'mount_bootstrap.py',updated/'deploy/mount_bootstrap.py')
     pinned=control_contract.bootstrap_source(updated,name)

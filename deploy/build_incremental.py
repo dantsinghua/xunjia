@@ -219,7 +219,7 @@ def _schema_migration(source, target, hashes, files, allow_reply):
     if compatible_review_schema(source, target):
         return 'review_schema'
     if allow_reply and compatible_reply_column(source, target, hashes, files):
-        return 'optional_reply'
+        return 'reply_column'
     raise runtime.IncrementalError('SCHEMA_CHANGE_REQUIRES_EXPLICIT_MIGRATION')
 
 
@@ -227,12 +227,11 @@ def _inspect_baselines(baselines, target, files, allow_reply, authorize_control_
     sources, bootstrap_changes, migrations = [], [], set()
     for source in baselines:
         info, hashes = inspect(source)
-        if 'deploy/install_upgrade_control.py' in files:
-            from control_contract import check_baseline
-            try:
-                bootstrap_changes.append(check_baseline(source, target, authorize=authorize_control_bootstrap)['changes'])
-            except ValueError as exc:
-                raise runtime.IncrementalError(str(exc)) from None
+        from control_contract import check_baseline
+        try:
+            bootstrap_changes.append(check_baseline(source,target,authorize=authorize_control_bootstrap)['changes'])
+        except ValueError as exc:
+            raise runtime.IncrementalError(str(exc)) from None
         migrations.add(_schema_migration(source, target, hashes, files, allow_reply))
         sources.append((Path(source), info, hashes))
     return sources, bootstrap_changes, migrations
@@ -248,8 +247,8 @@ def _add_bundle_signature(capsule, target, files):
 
 
 def _add_upgrade_control(capsule, files, bootstrap_changes):
-    for required in ('deploy/upgrade_daemon.py', 'deploy/control_bootstrap.py', 'deploy/upgrade-recovery.html',
-                     'deploy/nginx-xunjia-locations.legacy.conf'):
+    for required in ('deploy/install_upgrade_control.py', 'deploy/remote_upgrade.py', 'deploy/upgrade_daemon.py', 'deploy/control_bootstrap.py', 'deploy/upgrade-recovery.html',
+                     'deploy/mount_bootstrap.py'):
         if required not in files:
             raise runtime.IncrementalError('UPGRADE_CONTROL_IMPLEMENTATION_REQUIRED')
     capsule['independent_upgrade_control'] = True
@@ -279,22 +278,20 @@ def _add_schema_migration(capsule, sources, version, files, name, path, required
 
 
 def _add_migrations(capsule, sources, version, files, migrations, automatic_reply_migration):
-    if 'optional_reply' in migrations:
-        capsule['optional_database_migrations'] = [{
+    if 'reply_column' in migrations:
+        capsule['database_migrations'] = [{
             'path': OPTIONAL_REPLY_MIGRATION, 'table': 'xj2_message', 'column': 'reply_json',
-            'automatic': False, 'restart_required': True,
+            'automatic': True, 'restart_required': True,
             'required_for_feature': 'qidian_quoted_reply_context',
-            'without_migration': 'existing messages continue; quoted reply context is not stored',
         }]
     if automatic_reply_migration:
-        if 'optional_reply' not in migrations or 'deploy/incremental_database.py' not in files:
+        if 'reply_column' not in migrations or 'deploy/incremental_database.py' not in files:
             raise runtime.IncrementalError('AUTOMATIC_MIGRATION_IMPLEMENTATION_REQUIRED')
         _enable_migration(capsule, 'automatic_reply_migration', sources, version, files)
-        capsule['optional_database_migrations'][0]['automatic'] = True
     if QA_HISTORY_MIGRATION in files:
         _add_schema_migration(capsule, sources, version, files, 'qa_history', QA_HISTORY_MIGRATION,
             ('deploy/qa_history_migration.py', 'deploy/database_upgrade.py', 'app/server/qa_history.py'),
-            source_retained=True, before_application_switch=True)
+            before_application_switch=True)
     if 'physical_index' in migrations:
         _add_schema_migration(capsule, sources, version, files, 'physical_index', PHYSICAL_INDEX_MIGRATION,
             (PHYSICAL_INDEX_MIGRATION, 'deploy/physical_thread_migration.py', 'app/server/negotiation/schema.py',
@@ -324,7 +321,7 @@ def _write_capsule(output, capsule, payload):
     return sha
 
 
-def build(baselines, target, output, *, allow_optional_reply_migration=False, automatic_reply_migration=False,
+def build(baselines, target, output, *, automatic_reply_migration=False,
           release_sequence=None, authorize_control_bootstrap=False):
     target, output = Path(target), Path(output)
     if output.exists() or output.with_suffix(output.suffix + '.sha256').exists():
@@ -336,7 +333,7 @@ def build(baselines, target, output, *, allow_optional_reply_migration=False, au
     if not baselines:
         raise runtime.IncrementalError('BASELINE_REQUIRED')
     sources, bootstrap_changes, migrations = _inspect_baselines(
-        baselines, target, files, allow_optional_reply_migration or automatic_reply_migration,
+        baselines, target, files, automatic_reply_migration,
         authorize_control_bootstrap)
     payload = {}
     for name, sha in files.items():
@@ -351,8 +348,7 @@ def build(baselines, target, output, *, allow_optional_reply_migration=False, au
             raise runtime.IncrementalError('RELEASE_SEQUENCE_INVALID')
         # Read by the site verifier from the signed capsule body to refuse downgrades.
         capsule['release_sequence'] = release_sequence
-    if 'deploy/install_upgrade_control.py' in files:
-        _add_upgrade_control(capsule, files, bootstrap_changes)
+    _add_upgrade_control(capsule,files,bootstrap_changes)
     _add_migrations(capsule, sources, version, files, migrations, automatic_reply_migration)
     sha = _write_capsule(output, capsule, payload)
     return {'script': str(output), 'sha256': sha, 'bytes': output.stat().st_size,
@@ -364,8 +360,6 @@ if __name__ == '__main__':
     parser.add_argument('--base', type=Path, action='append', required=True)
     parser.add_argument('--target', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--allow-optional-reply-migration', action='store_true',
-                        help='Permit only the reviewed nullable reply_json addition; DDL remains manual')
     parser.add_argument('--automatic-reply-migration', action='store_true',
                         help='Apply the reviewed additive reply_json migration before switching the application')
     parser.add_argument('--authorize-control-bootstrap', action='store_true',
@@ -374,7 +368,6 @@ if __name__ == '__main__':
                         help='Strictly increasing release number; sites refuse capsules not newer than installed')
     args = parser.parse_args()
     print(json.dumps(build(args.base, args.target, args.output,
-                           allow_optional_reply_migration=args.allow_optional_reply_migration,
                            automatic_reply_migration=args.automatic_reply_migration,
                            release_sequence=args.release_sequence,
                            authorize_control_bootstrap=args.authorize_control_bootstrap)))

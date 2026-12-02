@@ -38,6 +38,7 @@ class World:
         job=self.store.claim_analysis(self.owner,thread,force=True)
         assert job
         all_scopes={m['message_id']:[] for m in job['snapshot']['messages']}
+        all_scopes.update(job['snapshot'].get('known_outbound_scopes', {}))
         all_scopes.update(scopes or {})
         return self.store.commit_analysis(self.owner,job['analysis_id'],job['lease_token'],
             scopes=all_scopes,observations=observations or [])

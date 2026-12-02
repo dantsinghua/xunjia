@@ -174,7 +174,10 @@ def test_collector_uses_configured_directory_and_sid(tmp_path, monkeypatch):
     (tmp_path / 'device_id.txt').write_text('fake-device')
     for name in ('cookie.txt', 'sid.txt', 'device_id.txt'):
         (tmp_path / name).chmod(0o600)
-    cookie, device = qb_gateway.load_creds()
+    from server.quote_credentials import merged
+    values=merged({}, tmp_path)
+    cookie, device = qb_gateway.merge_sid(values['cookie'],values['sid']), values['device_id']
+    assert not hasattr(qb_gateway,'load_creds')
     assert cookie == 'x=1; other_sid=ignored; sid=fresh-session'
     assert device == 'fake-device'
 

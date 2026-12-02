@@ -43,6 +43,9 @@ def loop():
 
 
 class Store:
+    def native_identity(self,account_id):
+        return {'epoch':0,'outbox_seq':0}
+
     def __init__(self):
         self.accounts = [{"id": "local-acct-01", "self_uid": "990001",
                           "channel": "qidian", "state": "running"}]
@@ -60,6 +63,8 @@ class Store:
 
 
 class Bus:
+    supports_xunjia_v22_guard=True
+
     def __init__(self, response=None):
         self.calls = []
         self.response = response or SimpleNamespace(
@@ -67,12 +72,13 @@ class Bus:
             data={"ext_msg_id": "qd:verified-001", "confirmed_by": "ingest_merge"})
 
     async def submit(self, command):
+        assert command._xunjia_native_guard()
         self.calls.append(command)
         return self.response
 
 
 def command(binding, **updates):
-    return {
+    return {'op': 'send_text', 'account_epoch': 0, 'source_watermark': 0, 'business_version': '2.2',
         "command_id": "cmd-controlled",
         "owner_user_id": binding.owner_user_id,
         "account_uid": binding.account_uid,
@@ -100,7 +106,7 @@ def factory(account_id, body):
 def port(binding, loop, *, store=None, bus=None, legacy_disabled=lambda: True):
     return QTradeNativePort(binding=binding, store=store or Store(), bus=bus or Bus(),
                             loop=loop, legacy_inbox_disabled=legacy_disabled,
-                            command_factory=factory)
+                            command_factory=factory, execution_permission=lambda wire:True, identity_epoch=0)
 
 
 def test_default_native_port_uses_bound_account_without_extra_enable_switch(binding, loop, tmp_path):
@@ -245,6 +251,7 @@ def test_reconcile_rejects_idempotency_key_bound_to_other_text(binding, loop):
 def test_v22_native_still_requires_ledger_permission_and_bus_guard(binding, loop, missing):
     bus=Bus();bus.supports_xunjia_v22_guard=missing!='bus-guard'
     item=port(binding,loop,bus=bus)
+    item.execution_permission=None
     if missing!='permission':item.execution_permission=lambda _:True
     wire=command(binding,business_version='2.2',source_watermark=0,dispatch_watermark=0)
     assert item.native_send(wire)=={'status':'failed','evidence':'qtrade-v22-native-guard-not-installed'}

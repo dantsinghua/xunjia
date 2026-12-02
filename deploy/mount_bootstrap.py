@@ -31,7 +31,7 @@ def atomic_write(path, data, original=None):
     finally:
         if temp.exists():temp.unlink()
 
-def plan(config_dir, snippets):
+def plan(config_dir, snippets, *, previous_locations=None):
     config_dir=Path(config_dir);site=config_dir/'conf.d/njcb.conf';main=config_dir/'nginx.conf'
     for p in (config_dir,config_dir/'conf.d',site,main):
         if p.is_symlink():raise MountError('CONFIG_SYMLINK_UNREVIEWED')
@@ -58,8 +58,7 @@ def plan(config_dir, snippets):
     for p,data in files.items():
         if p.is_symlink():raise MountError('TARGET_SYMLINK_UNREVIEWED')
         if p!=site and p.exists()and p.read_bytes()!=data:
-            legacy = Path(snippets) / 'nginx-xunjia-locations.legacy.conf'
-            if p != location or not legacy.is_file() or p.read_bytes() != legacy.read_bytes():
+            if p != location or previous_locations is None or p.read_bytes()!=previous_locations:
                 raise MountError('EXISTING_XUNJIA_SNIPPET_DIFFERS')
     return site,before,files
 
@@ -123,18 +122,28 @@ def restore_transaction(record, runner, check=None):
     durable_record(backup/'RESULT.json',record)
 
 
-def apply(config_dir, snippets, backup_root, runner, check, *, persist=None):
-    site,before,files=plan(config_dir,snippets)
+def apply(config_dir, snippets, backup_root, runner, check, *, persist=None, previous_locations=None):
+    site,before,files=plan(config_dir,snippets,previous_locations=previous_locations)
+    snapshots={}
+    for p,wanted in files.items():
+        if p.is_symlink():raise MountError('TARGET_SYMLINK_UNREVIEWED')
+        prior=p.read_bytes() if p.exists() else None
+        if p==site:
+            if prior!=before:raise MountError('CONFIG_CHANGED_DURING_PREPARATION')
+        elif prior is not None and prior!=wanted and not (p==Path(config_dir)/'xunjia-locations.conf' and prior==previous_locations):
+            raise MountError('EXISTING_XUNJIA_SNIPPET_DIFFERS')
+        snapshots[p]=prior
     runner('test')
     check('before')
+    if any(p.is_symlink() or (p.read_bytes() if p.exists() else None)!=prior for p,prior in snapshots.items()):
+        raise MountError('CONFIG_CHANGED_DURING_PREPARATION')
     backup=Path(backup_root)/('mount-'+str(time.time_ns()));backup.mkdir(parents=True,mode=0o700)
-    snapshots={p:p.read_bytes()if p.exists()else None for p in files}
     entries=[]
     for p,data in snapshots.items():
         st=p.stat() if data is not None else None
         if data is not None:
-            shutil.copy2(p,backup/p.name)
-            with (backup/p.name).open('rb') as stream:os.fsync(stream.fileno())
+            with (backup/p.name).open('xb') as stream:
+                stream.write(data);stream.flush();os.fsync(stream.fileno())
         entries.append({'path':str(p),'before':digest(data)if data is not None else None,
                         'after':digest(files[p]),'mode':st.st_mode&0o777 if st else None,
                         'uid':st.st_uid if st else None,'gid':st.st_gid if st else None})

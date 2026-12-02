@@ -4,15 +4,15 @@ import json
 
 import pytest
 
-from test_verified_literal_fact_binding import quantity_context, reply, validated, assert_same_macro
-from test_rendered_reply_plan_revision import with_public, public_record
+from tests.cutover.test_verified_literal_fact_binding import quantity_context, reply, validated, assert_same_macro
+from tests.cutover.test_rendered_reply_plan_revision import with_public, public_record
 from server.negotiation.reply_render import public_information
 from server.negotiation.prices import InvalidFact
 from server.negotiation.chatflow import FlowUnavailable
 from server.negotiation.slots import direct_priced_calculation
 from dify.negotiation_v22.prompts import select_system_prompt
-from test_direct_calculation_route_revision import DIRECT
-from test_dify_output_contract_recovery import make_client, http_error, generated_error_carrier, sent_context
+from tests.cutover.test_direct_calculation_route_revision import DIRECT
+from tests.cutover.test_dify_output_contract_recovery import make_client, http_error, generated_error_carrier, sent_context
 
 
 @pytest.mark.parametrize('value', ['3.10', '-0.05'])

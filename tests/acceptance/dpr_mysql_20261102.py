@@ -34,43 +34,18 @@ def prepare_db(connection):
         query.execute('USE xunjia_business')
 
 
-def test_dpr05_real_mysql_roundtrip_preserves_both_ends_and_rejects_same_fact(mysql_site, tmp_path):
-    connection, url = mysql_site
+def test_dpr05_real_mysql_current_history_and_retired_sqlite_stay_separate(mysql_site,tmp_path):
+    connection,url=mysql_site
     prepare_db(connection)
-    source = QAHistory(tmp_path / 'source.db')
-    store = ApplicationStore(url)
-    target = OceanBaseHistory(store.db)
-    owner = 'owner'
-    sid = source.create(owner)['id']
-    original = completed(source, owner, sid, 'request-one', 'first')
-    def transfer(apply=True):
-        connection.begin()
-        try:
-            with migration.sqlite_source(source.path) as source_db:
-                result = migration.transfer(connection, source_db, set(migration.SCHEMA), 'e' * 64, apply=apply)
-            connection.commit()
-            return result
-        except BaseException:
-            connection.rollback()
-            raise
-    transfer()
-    completed(target, owner, sid, 'target-only-request', 'target-only')
-    completed(source, owner, sid, 'source-after-rollback', 'after rollback')
-    transfer(False)
-    transfer()
-    transfer()
-    answers = [m['text'] for m in target.read(owner, sid)['messages'] if m['role'] == 'ai']
-    assert sorted(answers) == ['after rollback', 'first', 'target-only']
-    with connection.cursor() as query:
-        query.execute('SELECT MAX(CHAR_LENGTH(source)) AS n FROM xj2_qa_import')
-        assert query.fetchone()['n'] <= 160
-    target.finish(owner, original, {'answer': 'target-edited'})
-    source.finish(owner, original, {'answer': 'source-edited'})
-    before = target.read(owner, sid)
-    with pytest.raises(migration.MigrationError, match='CONFLICT'):
-        transfer()
-    assert target.read(owner, sid) == before
-    assert source.read(owner, sid)['messages'][1]['text'] == 'source-edited'
+    source=QAHistory(tmp_path/'archive.sqlite')
+    target=OceanBaseHistory(ApplicationStore(url).db)
+    sid=source.create('A')['id'];completed(source,'A',sid,'old-turn1','old question')
+    original=source.path.read_bytes();live=target.create('A')['id']
+    completed(target,'A',live,'new-turn1','new question')
+    assert any(row['id']==live for row in target.list('A')['items'])
+    assert all(row['id']!=sid for row in target.list('A')['items'])
+    assert not target.list('B')['items']
+    assert source.path.read_bytes()==original
 
 
 def test_dpr04_mysql_claim_sees_late_other_owner_unknown_after_snapshot(mysql_site, tmp_path, monkeypatch):
@@ -129,63 +104,30 @@ def test_dpr04_mysql_claim_sees_late_other_owner_unknown_after_snapshot(mysql_si
     assert all(row['command_id'] != old for row in service.commands_core.unresolved('new-owner'))
 
 
-def test_dpr05_real_run_uses_verified_old_backup_to_continue_legacy_markers(mysql_site, tmp_path, monkeypatch):
-    connection, url = mysql_site
+def test_dpr05_real_schema_checks_never_consult_old_backup(mysql_site,tmp_path):
+    connection,url=mysql_site
     prepare_db(connection)
-    prefix = tmp_path / 'installed'
-    config = prefix / 'config/xunjia.env'
-    config.parent.mkdir(parents=True)
-    config.write_text('XUNJIA_DATABASE_URL=' + url.replace('mysql://', 'oceanbase://', 1) + '\n')
-    config.chmod(0o600)
-    # MySQL executes real schema inspection, DML, transactions and backup work.
-    # Only OceanBase product/version admission is a seam; this is not OB acceptance.
-    def version_admission(db):
-        assert migration.query(db, 'SELECT VERSION() AS version', one=True)['version'].startswith('8.')
-    monkeypatch.setattr(migration, 'verify_server', version_admission)
-    source = QAHistory(prefix / 'state/qa-history.db')
-    sid = source.create('owner')['id']
-    completed(source, 'owner', sid, 'original-request', 'original')
-    assert migration.run(prefix, apply=True)['status'] == 'MIGRATION_VERIFIED'
-    backups = {path: hashlib.sha256(path.read_bytes()).hexdigest()
-               for path in (prefix / 'deployments/qa-history-migration').glob('source-*.sqlite3')}
-    assert len(backups) == 1
-    with connection.cursor() as query:
-        query.execute("DELETE FROM xj2_qa_import WHERE source LIKE 'sqlite2:%%'")
-    target = OceanBaseHistory(ApplicationStore(url).db)
-    completed(target, 'owner', sid, 'new-side-request', 'target-only')
-    completed(source, 'owner', sid, 'old-side-request', 'source-only')
-    assert migration.run(prefix, apply=False)['status'] == 'MIGRATION_REQUIRED'
-    assert migration.run(prefix, apply=True)['status'] == 'MIGRATION_VERIFIED'
-    assert migration.run(prefix, apply=True)['status'] == 'ALREADY_APPLIED'
-    answers = [m['text'] for m in target.read('owner', sid)['messages'] if m['role'] == 'ai']
-    assert sorted(answers) == ['original', 'source-only', 'target-only']
-    assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in backups.items())
-
-
-def test_dpr05_real_mysql_transfer_failure_rolls_back_rows_and_import_markers(mysql_site, tmp_path, monkeypatch):
-    connection, url = mysql_site
-    prepare_db(connection)
-    source = QAHistory(tmp_path / 'source.db')
-    sid = source.create('owner')['id']
-    completed(source, 'owner', sid, 'request-one', 'original')
-    original_write = migration.write_many
-    def fail_turn(db, sql, rows):
-        if sql.startswith('INSERT INTO `xunjia_business`.`xj2_qa_turn`'):
-            raise RuntimeError('synthetic interrupted DML')
-        return original_write(db, sql, rows)
-    monkeypatch.setattr(migration, 'write_many', fail_turn)
+    archive=tmp_path/'retired.sqlite';archive.write_bytes(b'old backup retained')
+    expected={'xj2_qa_session','xj2_qa_turn','xj2_qa_meta','xj2_qa_import'}
+    assert set(migration.inspect(connection))==expected
     connection.begin()
-    try:
-        with pytest.raises(RuntimeError, match='interrupted DML'):
-            with migration.sqlite_source(source.path) as db:
-                migration.transfer(connection, db, set(migration.SCHEMA), 'e' * 64, apply=True)
-    finally:
-        connection.rollback()
-    with connection.cursor() as query:
-        for table in ('xj2_qa_session', 'xj2_qa_turn', 'xj2_qa_import'):
-            query.execute('SELECT COUNT(*) AS n FROM ' + table)
-            assert query.fetchone()['n'] == 0
-    assert source.read('owner', sid)['messages'][-1]['text'] == 'original'
+    try:migration.verify_writes(connection)
+    finally:connection.rollback()
+    assert archive.read_bytes()==b'old backup retained'
+
+
+def test_dpr05_real_mysql_uncommitted_qa_change_is_rolled_back(mysql_site,tmp_path):
+    connection,url=mysql_site
+    prepare_db(connection)
+    db=ApplicationStore(url).db
+    target=OceanBaseHistory(db);sid=target.create('A')['id']
+    before=target.read('A',sid)
+    with pytest.raises(RuntimeError,match='synthetic interruption'):
+        with db.transaction() as tx:
+            tx.execute('UPDATE xj2_qa_session SET title=? WHERE owner=? AND id=?',('uncommitted','A',sid))
+            raise RuntimeError('synthetic interruption')
+    assert target.read('A',sid)==before
+    with pytest.raises(LookupError):target.read('B',sid)
 
 
 @pytest.mark.parametrize('new_operation',['claim','permission'])

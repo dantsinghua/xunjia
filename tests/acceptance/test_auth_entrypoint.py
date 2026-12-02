@@ -1,4 +1,6 @@
 """Production entrypoint acceptance for R01/R03/R06 and design D03/D09."""
+from dataclasses import replace
+from server.auth import AuthConfig
 import base64
 import hashlib
 import hmac
@@ -27,13 +29,13 @@ def application(tmp_path):
 
     return create_app(
         database_url="sqlite:///" + str(tmp_path / "business.db"),
-        auth_config=AuthConfig(sso_secret=SSO_SECRET, session_secret=SESSION_SECRET, clock=lambda: NOW),
+        auth_config=AuthConfig(sso_secret=SSO_SECRET, session_secret=SESSION_SECRET, clock=lambda: NOW, state_dir=str(tmp_path / "state")),
         enable_background=False,
     )
 
 
 def login(client, user="trader-a"):
-    response = client.post("/api/auth/sso", json=sso_body(user))
+    response = client.post("/api/auth/business-sso", json=sso_body(user))
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["ok"] is True
@@ -46,7 +48,7 @@ def login(client, user="trader-a"):
     ("GET", "/api/auth/me"),
     ("GET", "/api/im/links"),
     ("GET", "/api/im/rfq/status"),
-    ("POST", "/api/im/send"),
+    ("POST", "/api/monitor/send"),
     ("POST", "/api/im/rfq/send"),
     ("POST", "/api/bot"),
 ])
@@ -68,6 +70,9 @@ def test_verified_identity_reads_only_its_fixed_account(application, header):
             token = login(client, f"trader-{index}")
             value = "Bearer " + token if header == "Authorization" else token
             response = client.get("/api/auth/me", headers={header: value})
+            if header != 'Authorization':
+                assert response.status_code==401
+                continue
             assert response.status_code == 200, response.text
             data = response.json()["data"]
             assert data["user_id"] == f"trader-{index}"
@@ -83,7 +88,7 @@ def test_sso_rejects_invalid_proofs(application, alteration):
     if alteration == "forged-name":
         body["userName"] = "other-trader"
     with TestClient(application) as client:
-        response = client.post("/api/auth/sso", json=body)
+        response = client.post("/api/auth/business-sso", json=body)
     assert response.status_code == 401
     assert "token" not in response.json()
 
@@ -100,9 +105,9 @@ def test_token_tampering_cannot_impersonate_another_trader(application):
 def test_unconfigured_auth_has_no_default_login_secret(tmp_path):
     from server.app import create_app
 
-    app = create_app(database_url="sqlite:///" + str(tmp_path / "unconfigured.db"))
+    app = create_app(database_url="sqlite:///" + str(tmp_path / "unconfigured.db"), auth_config=replace(AuthConfig.from_env(),state_dir=str(tmp_path / "state")))
     with TestClient(app) as client:
-        response = client.post("/api/auth/sso", json=sso_body())
+        response = client.post("/api/auth/business-sso", json=sso_body())
         me = client.get("/api/auth/me", headers={"X-Auth-Token": "dev"})
     assert response.status_code in (401, 503)
     assert "token" not in response.json()
@@ -124,7 +129,7 @@ def test_session_expires_at_the_exact_deadline(tmp_path):
     clock = [NOW]
     app = create_app(database_url="sqlite:///" + str(tmp_path / "expiring.db"),
                      auth_config=AuthConfig(sso_secret=SSO_SECRET, session_secret=SESSION_SECRET,
-                                            token_ttl_seconds=30, clock=lambda: clock[0]))
+                                            token_ttl_seconds=30, clock=lambda: clock[0], state_dir=str(tmp_path / "state")))
     with TestClient(app) as client:
         token = login(client)
         headers = {"Authorization": "Bearer " + token}
@@ -137,7 +142,7 @@ def test_session_expires_at_the_exact_deadline(tmp_path):
 @pytest.mark.parametrize("timestamp", [NOW - 60, NOW + 60])
 def test_valid_sso_timestamp_at_skew_boundary_is_accepted(application, timestamp):
     with TestClient(application) as client:
-        response = client.post("/api/auth/sso", json=sso_body(timestamp=timestamp))
+        response = client.post("/api/auth/business-sso", json=sso_body(timestamp=timestamp))
     assert response.status_code == 200
     assert response.json()["token"]
 
@@ -166,3 +171,40 @@ def test_query_user_id_cannot_override_verified_identity(application):
     assert response.status_code == 200
     assert response.json()["data"]["account_uid"] == "910001"
     assert "910002" not in response.text
+
+
+def test_authenticated_retired_routes_leave_business_state_untouched(application, monkeypatch):
+    from server.negotiation.schema import TABLES
+
+    store = application.state.repository
+    owner = "retired-route-owner"
+    store.bind_account(owner, "fixture-account", "fixture-workbench")
+    store.save_preferences(owner, {"floors": {"fixture-bond": {"kind": "bp", "value": "2"}}})
+
+    def business_state():
+        with store.db.transaction(write=False) as tx:
+            return {
+                table: [dict(row) for row in tx.execute(f"SELECT * FROM {table}").fetchall()]
+                for table in TABLES
+            }
+
+    tool_calls = []
+    monkeypatch.setattr(application.state.bond_tools, "invoke", lambda *args: tool_calls.append(args))
+    old_routes = (
+        ("/api/im/binding", {"account_uid": "other-account", "workbench_id": "other-workbench"}),
+        ("/api/im/send", {"uin": "fixture-peer", "text": "fixture", "request_id": "retired-manual"}),
+        ("/api/session/fixture-member/takeover", {}),
+        ("/api/instruction/floor", {"codes": ["fixture-bond"], "bp": 7}),
+        ("/api/rfq/start", {"request_id": "retired-rfq"}),
+        ("/api/tools/fixture", {"arguments_json": "{}"}),
+    )
+    with TestClient(application) as client:
+        token = login(client, owner)
+        headers = {"Authorization": "Bearer " + token}
+        me = client.get("/api/auth/me", headers=headers)
+        assert me.status_code == 200 and me.json()["data"]["user_id"] == owner
+        before = business_state()
+        for path, body in old_routes:
+            assert client.post(path, json=body, headers=headers).status_code == 404, path
+            assert business_state() == before, path
+        assert tool_calls == []

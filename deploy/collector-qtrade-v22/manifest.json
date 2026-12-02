@@ -1,107 +1,182 @@
 {
-  "format_version": 2,
-  "delivery_kind": "current_collector_reference_sources",
+  "format_version": 3,
+  "delivery_kind": "upstream_git_patch",
   "transport_contract": "https-mtls-accesstoken",
-  "collector_commit": "ae19b9d6d7df20c4c1bea44dba1a6ecf52a68750",
+  "collector_commit": "747d8949f72eb79762aef70f77d096033774a253",
+  "runtime_version": "2.2.32",
   "automatic_application_supported": false,
+  "patch": {
+    "path": "collector-current.patch",
+    "sha256": "b6da6151f3d7394e3719ea80a3461fb5b238193d43cecffc974c341d814070b6"
+  },
   "files": [
-    {
-      "target_path": "src/qtrade_agent/adapters/qidian/org.py",
-      "delivery_path": "source/src/qtrade_agent/adapters/qidian/org.py",
-      "result_sha256": "25af19484d4e2b70d566dd7e5a71a94b4e4087a0e522c38e4d995c61f71be6ca",
-      "size_bytes": 19954,
-      "source_kind": "review_fix_candidate_20261130"
-    },
-    {
-      "target_path": "src/qtrade_agent/app.py",
-      "delivery_path": "source/src/qtrade_agent/app.py",
-      "result_sha256": "b9e2435dc37f3259b589955f5df2fdfec0e823f900198ef0e170f0c885ba6f43",
-      "size_bytes": 61412,
-      "source_kind": "review_fix_candidate_20261130"
-    },
-    {
-      "target_path": "src/qtrade_agent/bus/native_guard.py",
-      "delivery_path": "source/src/qtrade_agent/bus/native_guard.py",
-      "result_sha256": "4b9d66dfe508346a40fccad44fd4ded6721eaf218a360299348953aeca24ae58",
-      "size_bytes": 1228,
-      "source_kind": "review_fix_candidate_20261130"
-    },
-    {
-      "target_path": "src/qtrade_agent/ossbox/collector_settings.py",
-      "delivery_path": "source/src/qtrade_agent/ossbox/collector_settings.py",
-      "source_kind": "review_fix_candidate_20261130",
-      "result_sha256": "0039e8a92117c771fbd6d060171e8b199d0df7532f42836504488c9737617234",
-      "size_bytes": 11746
-    },
     {
       "target_path": "src/qtrade_agent/ossbox/institution.py",
       "delivery_path": "source/src/qtrade_agent/ossbox/institution.py",
-      "result_sha256": "7bf53d35ab134514ba08e8a39fed85669566defad3f24b2de70383542717524c",
-      "size_bytes": 28532,
-      "source_kind": "review_fix_candidate_20261201"
+      "result_sha256": "17900161b27dac490e61385ad3da0e4f5b38de64e6b8d39346dacd62831f9c64",
+      "size_bytes": 20004,
+      "upstream_sha256": "4f7595f9015960d1c63c9c15fd4c878bcb1eea60b906524f1ee3d4754fa24f0b",
+      "source_kind": "candidate_overlay"
     },
     {
-      "target_path": "src/qtrade_agent/ossbox/xunjia_sources.py",
-      "delivery_path": "source/src/qtrade_agent/ossbox/xunjia_sources.py",
-      "result_sha256": "f32af7e8812b166aa857ae274b0776ffbcf17a06f2635d94f9e29e3b7f4f187e",
-      "size_bytes": 10827,
-      "source_kind": "review_fix_candidate_20261130"
+      "target_path": "src/qtrade_agent/ossbox/institution_sync.py",
+      "delivery_path": "source/src/qtrade_agent/ossbox/institution_sync.py",
+      "result_sha256": "a9456b59ec99816824a84691749c343fdb9f41beaf18f1f3b62160f22a517100",
+      "size_bytes": 14322,
+      "upstream_sha256": "e8437026cd0ff3d05c43c628d5ac96b1ed14acd37dc0463dc68d3ec37e72fa01",
+      "source_kind": "candidate_overlay"
     },
     {
-      "target_path": "src/qtrade_agent/ossbox/xunjia_v22.py",
-      "delivery_path": "source/src/qtrade_agent/ossbox/xunjia_v22.py",
-      "result_sha256": "25e537e8fa715cf99777db835477373e71d7ef29bd8821991bd0a25f51827896",
-      "size_bytes": 31214,
-      "source_kind": "review_fix_candidate_20261201"
+      "target_path": "src/qtrade_agent/ossbox/retention.py",
+      "delivery_path": "source/src/qtrade_agent/ossbox/retention.py",
+      "result_sha256": "6bf5611d60156cdff49ed27bb296ec855ed108ee6c73ac331f0dc0b177de0d2b",
+      "size_bytes": 17037,
+      "upstream_sha256": "d61c2f0095e906db38f36370acfda6622517c735b9b6adc73c79c2e2d5e981d4",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "src/qtrade_agent/ossbox/wechat_transport.py",
+      "delivery_path": "source/src/qtrade_agent/ossbox/wechat_transport.py",
+      "result_sha256": "d55d0dee16fe78f291b6931b7bf940d07d884f3254098d2ce1f4e6edc7b87e35",
+      "size_bytes": 5669,
+      "upstream_sha256": "398b95080ab22feaece4517ef0c8ccf35346a3b960462fa51b2fd692b284833b",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "src/qtrade_agent/ossbox/xunjia_events.py",
+      "delivery_path": "source/src/qtrade_agent/ossbox/xunjia_events.py",
+      "result_sha256": "f8c4910795e6fecc5e5669a51721bf6a1ed72b7aaa68c920fa2ea6a7b0b33541",
+      "size_bytes": 27814,
+      "upstream_sha256": "43910c3152955c969543dea964740e9c37f22220105259bb69842428e489377d",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "src/qtrade_agent/ossbox/xunjia_media.py",
+      "delivery_path": "source/src/qtrade_agent/ossbox/xunjia_media.py",
+      "result_sha256": "78091534550f854963df8bffc6d39adb8932258af3b68945f9486184f974bf5c",
+      "size_bytes": 18588,
+      "upstream_sha256": "e5979ffe159bd23323a3fede633c3af9c1605cf60b4b07b6ac890c7b9574ba0f",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "tests/conftest.py",
+      "delivery_path": "source/tests/conftest.py",
+      "result_sha256": "eb0c2b08b82608b80bf6ab752ad7a1cd4422207eb87486434390d1ae18a54863",
+      "size_bytes": 7537,
+      "upstream_sha256": "d640c78883b427e7ac7d8528f27418d471cde3b9bb065e369590f459b029b5a2",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "tests/test_institution_dual_end.py",
+      "delivery_path": "source/tests/test_institution_dual_end.py",
+      "result_sha256": "7c16d2b87caf2007de19aadd4254c9c4f5781621bd9017d09ee157dbe61ddbc6",
+      "size_bytes": 5210,
+      "upstream_sha256": "4af35904b51aa3d47fd7f7003078e98aec6c5cd9b15b06b77227568d2683d868",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "tests/test_institution_fresh_context.py",
+      "delivery_path": "source/tests/test_institution_fresh_context.py",
+      "result_sha256": "52f9e22cf43dbbf220d8516ea543cd056376467fa220035d1d4420a4874a727d",
+      "size_bytes": 2047,
+      "upstream_sha256": "9f5077f12da0a25704af906258f83bb38fb1ac9258edbd7675e975f453b41837",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "tests/test_institution_native_presence.py",
+      "delivery_path": "source/tests/test_institution_native_presence.py",
+      "result_sha256": "ab3e1678f31334d74d9898da2edc7ea0ede99e8119d4923c72ea2aeb5173d650",
+      "size_bytes": 5834,
+      "upstream_sha256": "5591613102927dc715769104e0bdc0b131b46720af4887174e9abe970e0b0791",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "tests/test_institution_source_lifecycle_developer.py",
+      "delivery_path": "source/tests/test_institution_source_lifecycle_developer.py",
+      "result_sha256": "ef1cfa42f039e02c10f0adc49ff4be6f233032cab52c05574567202bb62a5358",
+      "size_bytes": 4698,
+      "upstream_sha256": "5053763ceb277b59cf7e8b0e8f3cf4a15fd68ed8396f5b7e08a347b996f9799d",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "tests/test_wechat_uplink_settings.py",
+      "delivery_path": "source/tests/test_wechat_uplink_settings.py",
+      "result_sha256": "5fa447ad564cf79808953b50a12a91c39218a76b9e859bec141bec4f140114dd",
+      "size_bytes": 8783,
+      "upstream_sha256": "8c3db0f248275ec0a1b8d32dd9443e170cae04a3f4f4d6a2f2c4dedb65f635e2",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "tests/test_xunjia_file_gateway_host.py",
+      "delivery_path": "source/tests/test_xunjia_file_gateway_host.py",
+      "result_sha256": "eaf382de02e5d870d6ac986647024717470d4b550aa137e6eb97135f2959ec47",
+      "size_bytes": 7185,
+      "upstream_sha256": "0d339b9ada6541ba65e2fd6b5d374836422751b88e5bf7d40731a7cd741007fb",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "tests/test_xunjia_v22_reply_wire.py",
+      "delivery_path": "source/tests/test_xunjia_v22_reply_wire.py",
+      "result_sha256": "f59f1f4f6655521a43f639f054dc79c944a5dcd49bee0ecf45fcd4dfb750a95c",
+      "size_bytes": 29592,
+      "upstream_sha256": "1c38daf158310249f240f73ce873efa20aa4d8496f0456e3f3f063e38e656f66",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "tests/acceptance/test_current_lifecycle.py",
+      "delivery_path": "source/tests/acceptance/test_current_lifecycle.py",
+      "result_sha256": "06d7a959ba352dfc0f5865e12fa2f7cba23bbe1d739f8ba740fcb45f2b01baa3",
+      "size_bytes": 6281,
+      "upstream_sha256": null,
+      "source_kind": "candidate_addition"
+    },
+    {
+      "target_path": "tests/acceptance/test_current_media_retry.py",
+      "delivery_path": "source/tests/acceptance/test_current_media_retry.py",
+      "result_sha256": "24e8e3845ea4ec4f7607b21ccf45187ebfb2a1c7c132bd94488215a66d9bd686",
+      "size_bytes": 9221,
+      "upstream_sha256": null,
+      "source_kind": "candidate_addition"
     },
     {
       "target_path": "tests/acceptance/test_current_org_directory.py",
       "delivery_path": "source/tests/acceptance/test_current_org_directory.py",
-      "result_sha256": "af254ba0decd4fa9a3355db6974dd06c1533253629948a7d0aef4380a0b627ea",
-      "size_bytes": 5791,
-      "source_kind": "exact_collector_reference"
-    },
-    {
-      "target_path": "tests/acceptance/test_init_db_permissions.py",
-      "delivery_path": "source/tests/acceptance/test_init_db_permissions.py",
-      "result_sha256": "4811a9cd805165668bc4f2d95494c24127afbad79917c467442b48146f560774",
-      "size_bytes": 1953,
-      "source_kind": "exact_collector_reference"
-    },
-    {
-      "target_path": "tests/acceptance/test_review_fix_20261130.py",
-      "delivery_path": "source/tests/acceptance/test_review_fix_20261130.py",
-      "result_sha256": "a7dbc9fb92da4c30065178f2a3c7439b90c460d7c9a3ba99e5693faa5a8b0fcf",
-      "size_bytes": 18123,
-      "source_kind": "review_fix_candidate_20261130"
-    },
-    {
-      "target_path": "tests/acceptance/test_xunjia_v22_app_wiring.py",
-      "delivery_path": "source/tests/acceptance/test_xunjia_v22_app_wiring.py",
-      "result_sha256": "c0e1caac533ad8f6aad15f5929ff18e960a9baaecef5a524bc78a7ad6584b350",
-      "size_bytes": 4746,
-      "source_kind": "reference_contract_adaptation"
+      "result_sha256": "e469a55ab1e6f429ea8f3edb97f0ea32dbbdd5ad92efe29a336856327480c0e4",
+      "size_bytes": 6556,
+      "upstream_sha256": "5dc2b7fb95bfaaa8d69905bbce830302aa835f0da2e2fb78231e3740515513f2",
+      "source_kind": "candidate_overlay"
     },
     {
       "target_path": "tests/acceptance/test_xunjia_v22_host.py",
       "delivery_path": "source/tests/acceptance/test_xunjia_v22_host.py",
-      "result_sha256": "ba1481623409b0e8797815ab52d8c73d94ac47cc4ed5900e8028711e06f768c3",
-      "size_bytes": 16104,
-      "source_kind": "review_fix_candidate_20261201"
+      "result_sha256": "f554a39ea8f3a454dde5e98ccb3aaf0d2349809a285a00fcb359451035843daa",
+      "size_bytes": 17179,
+      "upstream_sha256": "fdf89bb457e9f8f99efc792fff975014592f4192fbbaf9522fe3eeab35ff6c21",
+      "source_kind": "candidate_overlay"
     },
     {
-      "target_path": "tests/acceptance/test_xunjia_v22_native_guard.py",
-      "delivery_path": "source/tests/acceptance/test_xunjia_v22_native_guard.py",
-      "result_sha256": "eecca27e773796515f3a37990da2251a50423173e04516f423cd557a79be3372",
-      "size_bytes": 5736,
-      "source_kind": "exact_collector_reference"
+      "target_path": "tests/acceptance/test_spec_host_retention_native_loop_20261103.py",
+      "delivery_path": "source/tests/acceptance/test_spec_host_retention_native_loop_20261103.py",
+      "result_sha256": "eba402c5bbf21c2245cb5e6add9404cf23e95b1e3fdd2610187639380153f9bc",
+      "size_bytes": 3685,
+      "upstream_sha256": "6fb35d3576c7839f022d6bfe5b8ba7ceab8caca34cb1b19dbd0585b13599ff4e",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "tests/acceptance/test_spec_replica_depth_20261102.py",
+      "delivery_path": "source/tests/acceptance/test_spec_replica_depth_20261102.py",
+      "result_sha256": "632621dd96bf04d1108cf75487b2f2bb0b19cbf9a733c843881f66dc89f12a6d",
+      "size_bytes": 11527,
+      "upstream_sha256": "3372b551a34b8b3c634cfbf9406698682ba014c7e5cd4721d78ab2b7648eb8c0",
+      "source_kind": "candidate_overlay"
+    },
+    {
+      "target_path": "tests/acceptance/test_spec_host_retention_owner_20261103.py",
+      "delivery_path": "source/tests/acceptance/test_spec_host_retention_owner_20261103.py",
+      "result_sha256": "7c41af75d5658445e9e5a1e0803570ca22e0ca2ad6daf253ade5e452d7b0159c",
+      "size_bytes": 4496,
+      "upstream_sha256": "2a0899ba73a2eec025c2cf409b7dccb9480de2367e361eee1a23d8ed2bb68afd",
+      "source_kind": "candidate_overlay"
     }
-  ],
-  "collector_source_state": "frozen_worktree",
-  "collector_frozen_inputs_sha256": "8e62d4915adc701ef0960d2921cb8c88125407dc2070a232eba8d12db6e76937",
-  "organization_chain": [
-    "AgentApp._xunjia_v22_contacts",
-    "InstitutionCollectorHost.metadata_once",
-    "SnapshotPublisher.organization"
   ]
 }

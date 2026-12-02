@@ -76,7 +76,7 @@ async function resolve(item: QuarantinedInbound, action: 'replay' | 'discard') {
   finally { if (epoch === dialogEpoch) { busy.value = false; if (props.open) void reload() } }
 }
 watch(heldState, () => { if (props.open) void reload() })
-watch(() => [props.open, accountScopeKey()], () => {
+watch([() => props.open, () => accountScopeKey()], () => {
   dialogEpoch++; generation++; controller?.abort()
   dead.value = []; held.value = []; nextHeld.value = null; selected.value = null; reason.value = ''
   loading.value = false; busy.value = false; loadError.value = ''; actionError.value = ''

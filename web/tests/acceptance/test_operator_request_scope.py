@@ -149,7 +149,7 @@ def test_prior_catalog_cannot_replace_saved_binding(ui, late_error):
     page.route("**/api/im/links", lambda r: r.fulfill(json={"ok": True, "data": {
         "links": [{**selected, "id": "channel", "active": True, "tested": True}],
     }}))
-    page.route("**/api/im/mq-config", lambda r: r.fulfill(json={"ok": True, "data": {
+    page.route("**/api/im/mq-config", lambda r: r.fulfill(json={"ok": True, "data": {'can_manage':True,
         "configured": True, "applied": True, "credentials_set": True,
     }}))
     def directory(route):

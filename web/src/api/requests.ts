@@ -1,4 +1,5 @@
 import { authFetch, requestJson } from '../lib/http'
+import { isDeterministicFailure } from '../lib/polling'
 import type { Resp } from './fields'
 
 export function jget<T>(url: string): Promise<T> { return requestJson<T>(url) }
@@ -14,9 +15,9 @@ export async function result<T>(call: () => Promise<Resp<T>>, empty: T): Promise
   try {
     const r = await call()
     if (r && r.ok === true && r.data != null) return r
-    return { ok: false, data: empty, hint: r?.hint || '服务没有返回有效数据' }
+    return { ok: false, data: empty, hint: r?.hint || '服务没有返回有效数据', ...(isDeterministicFailure(r) ? {retryable: false} : {}) }
   } catch (e) {
-    return { ok: false, data: empty, hint: e instanceof Error ? e.message : '请求失败' }
+    return { ok: false, data: empty, hint: e instanceof Error ? e.message : '请求失败', ...(isDeterministicFailure(e) ? {retryable: false} : {}) }
   }
 }
 

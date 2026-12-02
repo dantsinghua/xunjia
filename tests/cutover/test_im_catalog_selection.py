@@ -11,7 +11,7 @@ from server.app import create_app
 from server.auth import AuthConfig, AuthUser
 from server.negotiation.application_store import ApplicationStore
 from server.negotiation.prices import LimitPolicy
-from tests.institution_test_support import selection, OWNER, directory_request, collector
+from tests.institution_test_support import selection, OWNER, directory_request, collector, select_and_wait
 from relay.gateway_paths import CONTRACT, account_paths
 
 
@@ -19,8 +19,7 @@ from relay.gateway_paths import CONTRACT, account_paths
 def choose(s, wid='wb-b', uid='account-c', version=None):
     if version is None:
         version = s['repository'].binding_for(OWNER)['version']
-    return s['api'].post('/api/im/binding/select', json={
-        'workbench_id': wid, 'account_uid': uid, 'expected_version': version})
+    return select_and_wait(s, wid, uid, version)
 
 
 def snapshot(s):
@@ -328,7 +327,7 @@ def test_legacy_manual_binding_endpoint_cannot_bypass_authenticated_directory(se
     old_profile = s['profiles'].read_bytes()
     response = s['api'].post('/api/im/binding', json={
         'workbench_id': 'forged-workbench', 'account_uid': 'forged-account', 'transport': 'oss'})
-    assert response.status_code in (400, 403, 409), response.text
+    assert response.status_code == 404, response.text
     assert s['repository'].binding_for(OWNER) is None
     assert s['profiles'].read_bytes() == old_profile
 
@@ -403,3 +402,41 @@ def test_check_evidence_ages_without_new_network_data_being_made_current(selecti
     link=_verified_link(s);assert link['catalog_stale']
     assert s['runtime'].directory.account('wb-b','account-c')['updated_at']==stamp
     assert s['wire'].calls==calls
+
+def test_session_controls_address_only_member_id(selection):
+    s = selection
+    store, client = s['repository'], s['api']
+    _, member, _ = seed_business(s)
+
+    def peer_state():
+        with store.db.transaction(write=False) as tx:
+            row = tx.execute("SELECT send_allowed,control_version FROM xj2_peer WHERE member_id=?", (member,)).fetchone()
+            return row["send_allowed"], row["control_version"]
+
+    for action, allowed in (("pause", False), ("resume", True)):
+        path = "/api/im/inquiry/session/" + action
+        before = peer_state()
+        invalid = client.post(path, json={"session_id": member})
+        assert invalid.status_code == 400
+        assert peer_state() == before
+        valid = client.post(path, json={"member_id": member})
+        assert valid.status_code == 200 and valid.json()["data"]["member_id"] == member
+        assert bool(peer_state()[0]) is allowed
+
+
+def test_manual_send_repeating_id_returns_same_persisted_command(selection):
+    s = selection
+    store, client = s['repository'], s['api']
+    _, _, thread = seed_business(s)
+    with store.db.transaction(write=False) as tx:
+        peer = tx.execute("SELECT peer_uid FROM xj2_thread WHERE thread_id=?", (thread,)).fetchone()["peer_uid"]
+    body = {"cp": peer, "text": "fixture manual message", "request_id": "http-idempotency-fixture"}
+    headers = {"X-Xunjia-Context": store.binding_for(OWNER).get("context_id") or ""}
+    first = client.post("/api/monitor/send", json=body, headers=headers)
+    assert first.status_code == 200
+    repeat = client.post("/api/monitor/send", json=body, headers=headers)
+    assert repeat.status_code == 200
+    assert repeat.json()["data"]["command_id"] == first.json()["data"]["command_id"]
+    with store.db.transaction(write=False) as tx:
+        rows = tx.execute("SELECT command_id FROM xj2_command WHERE request_id=?", (body["request_id"],)).fetchall()
+    assert [r["command_id"] for r in rows] == [first.json()["data"]["command_id"]]

@@ -18,8 +18,8 @@ from server.negotiation.reply_render import render_reply_plan
 from server.negotiation.runtime import Dispatcher
 from server.negotiation.slots import collect_candidates
 from server.negotiation.store import encoded
-from test_reference_window_policy import DAY, OWNER, Desk
-from test_slot_cash_settlement_revision import Terms, Tools
+from tests.cutover.test_reference_window_policy import DAY, OWNER, Desk
+from tests.cutover.test_slot_cash_settlement_revision import Terms, Tools
 
 
 SETTLEMENT = '2026-10-20'
@@ -468,7 +468,7 @@ def test_settlement_commit_is_idempotent_and_stale_lease_cannot_write(tmp_path, 
     scopes, observations, unresolved = case.engine._normalize(context, decoded)
     assert len(observations) == 1 and not observations[0].get('validation_error'), observations
     arguments = {'scopes': scopes, 'observations': observations, 'unresolved': unresolved,
-                 'reconfirm_current_quotes': True}
+                 }
     if replace_lease:
         case.now += 3
         renewed = case.store.claim_analysis(OWNER, case.thread, force=True, lease_seconds=30)

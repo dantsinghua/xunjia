@@ -241,7 +241,7 @@ class QBSource:
         labels = set(re.findall(r'(?<![0-9A-Za-z])\+(?:[0-9]+|N)(?![0-9A-Za-z])', text.upper()))
         return next(iter(labels)) if len(labels) == 1 else None
 
-    def _best_of(self, rows: list[dict]) -> dict | None:
+    def _yield_groups(self, rows: list[dict]) -> list[dict]:
         # Keep each side in its native settlement bucket before any price or
         # size aggregation. The table remains one bond/one selected settlement.
         buckets = {}
@@ -267,6 +267,10 @@ class QBSource:
                 'firmness': '请示盘' if ((bb and bb['row'].get('bid_pending')) or (bo and bo['row'].get('ofr_pending'))) else '实盘',
                 'clearing': clearing, 'issue_time': issue_ms,
             })
+        return groups
+
+    def _best_of(self, rows: list[dict]) -> dict | None:
+        groups = self._yield_groups(rows)
         if not groups:
             return None
         bids = [g for g in groups if g['best_bid'] is not None]
@@ -563,6 +567,33 @@ class QBSource:
                 return None
             quotes = self._detail_quotes(u)
         return {"uni": u, "quotes": quotes, **self._history(u)}
+
+    def qa_quote_snapshot(self, capacity=None):
+        """Capture a poll generation. With no raw-row cap, project each bond on demand."""
+        from copy import copy
+        with self._lock:
+            if capacity is not None and sum(map(len, self.book.values())) > capacity:
+                raise ValueError('QA_QUOTE_CAPACITY_EXCEEDED')
+            # poll() replaces the outer book and each broker map before writing.
+            # Keep that generation alive; the writer and ranked reads use separate locks.
+            snapshot = copy(self)
+            snapshot._lock = threading.RLock()
+
+        def quotes(uni):
+            # The QA consumer only needs dated yields. Avoid building the history
+            # view or serializing/parsing settlement JSON for every broker.
+            dated = [(bid, row) for bid, row in snapshot.book[uni].items() if row.get('update_time') is not None]
+            for bid, row in sorted(dated, key=lambda item: (-_market_stamp(item[1]['update_time']), item[0])):
+                at = _market_stamp(row['update_time'])
+                for group in sorted(snapshot._yield_groups([row]), key=lambda g: g['clearing'] or 'unknown'):
+                    yield {**group, 'channel': snapshot.broker_name(bid), 'updated_at': at}
+
+        keys = (key for key in snapshot.book if snapshot.named(key))
+        if capacity is not None:
+            return ((snapshot.static_row(key), snapshot._detail_quotes(key)) for key in keys)
+        # Group aliases of the same instrument without materializing their prices.
+        ordered = sorted(keys, key=lambda key: (snapshot.dict[key][0].strip(), key))
+        return ((snapshot.static_row(key), quotes(key)) for key in ordered)
 
     def _detail_quotes(self, u):
         quotes = []

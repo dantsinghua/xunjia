@@ -1,4 +1,5 @@
 """Bounded supplemental gates, actual SQL/API; no live feed, send, or rebinding."""
+from tests.market_source_support import qt_book
 import importlib.util
 import json
 from pathlib import Path
@@ -123,8 +124,8 @@ def test_qt_view_requires_actual_qt_messages_not_private_instruction_rows(intent
     from server.qt_quotes import QtQuoteBook
     case=intent_desk;case.empty()
     with case.login('a') as (app,client):
-        app.state.market.qt_provider=QtQuoteBook(tmp_path/'empty-qt.sqlite',source_id='synthetic',
-            account_owners={'synthetic-qt':'a'},clock=lambda:base.NOW)
+        app.state.market.qt_provider=qt_book(QtQuoteBook(tmp_path/'empty-qt.sqlite',source_id='synthetic',
+            account_owners={'synthetic-qt':'a'},clock=lambda:base.NOW))
         r=client.get('/api/bonds',params={'filter':'{"channel":"qt"}'})
         assert r.status_code==200 and r.json()['data']==[] and r.json()['total']==0
 
@@ -177,7 +178,7 @@ def test_incomparable_or_withdrawn_qt_record_cannot_remove_same_bond_private_val
     book.ingest(fields,event_id='synthetic-qt-1',sequence=1)
     if invalid=='withdrawn':book.ingest({**fields,'TransType':'Z'},event_id='synthetic-qt-2',sequence=2)
     with case.login('a') as (app,client):
-        app.state.market.qt_provider=book
+        app.state.market.qt_provider=qt_book(book)
         all_quotes=client.get('/api/bonds').json()['data']
         base.assert_own(all_quotes,'a',external_absent=True)
         own=next(r for r in all_quotes if r['code']==base.CODE)

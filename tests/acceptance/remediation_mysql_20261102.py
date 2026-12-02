@@ -54,7 +54,7 @@ def test_fresh_plan_boots_real_mysql_api_with_all_qa_tables_and_registration(iso
     monkeypatch.setenv('XUNJIA_PREFIX',str(tmp_path/'site'))
     app=create_app(database_url=url,enable_background=False,
         quote_control=QuoteControl(directory=tmp_path/'quotes'),
-        auth_config=AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-session-secret-at-least-32'))
+        auth_config=AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-session-secret-at-least-32', state_dir=str(tmp_path / "state")))
     history=OceanBaseHistory(app.state.inquiry.store.db)
     assert history.database.mysql
     with connection.cursor() as q:
@@ -87,7 +87,7 @@ def test_runtime_without_ddl_privileges_rejects_missing_qa_schema_without_repair
     with pytest.raises(ValueError,match='QA_HISTORY_SCHEMA_MIGRATION_REQUIRED'):
         create_app(database_url=restricted,enable_background=False,
             quote_control=QuoteControl(directory=tmp_path/'quotes'),
-            auth_config=AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-session-secret-at-least-32'))
+            auth_config=AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-session-secret-at-least-32', state_dir=str(tmp_path / "state")))
     with connection.cursor() as q:
         q.execute("SELECT COUNT(*) n FROM information_schema.TABLES WHERE TABLE_SCHEMA='xunjia_business' AND TABLE_NAME='xj2_qa_import'")
         assert q.fetchone()['n']==0

@@ -20,18 +20,19 @@ def sample(basis):
 
 
 @pytest.mark.parametrize('basis', ['NET_PRICE', 'DIRTY_PRICE'])
-def test_explicit_internal_cash_enum_is_a_lossless_spelling(basis):
+def test_retired_shape_explicit_internal_cash_enum_is_a_lossless_spelling(basis):
     ctx, value = sample(basis)
     before = deepcopy(value)
     row = decode_stage_result(value, ctx, 'analysis')['observations'][0]
-    assert row['changes']['price'] == {'kind': basis, 'value': '34.19', 'notation': 'ABSOLUTE'}
-    assert row['evidence']['price'] == ['in']
+    assert row.get('validation_error') and 'changes' not in row
+    assert row['validation_path']=='observations[0].slots'
+    assert row.get('member_id') and row.get('side')
     assert value == before
 
 
-def test_price_error_keeps_member_side_and_original_field_path():
+def test_retired_shape_price_error_keeps_member_side_and_original_field_path():
     ctx, value = sample('not-a-basis')
     row = decode_stage_result(value, ctx, 'analysis')['observations'][0]
-    assert row['validation_error'] == 'Unknown explicit price basis'
-    assert row['member_id'] == 'a' and row['side'] == 'ofr'
-    assert row['validation_path'] == 'observations[0].fields[0].value'
+    assert row.get('validation_error') and 'changes' not in row
+    assert row['validation_path']=='observations[0].slots'
+    assert row.get('member_id') and row.get('side')

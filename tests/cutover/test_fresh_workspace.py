@@ -172,7 +172,7 @@ def test_receiver_context_retires_unknown_content_and_rejects_old_native_send(se
     assert choose(s,'wb-b','account-c').status_code==200
     channel=collector(s,'wb-b','account-c');ledger=ReceiverLedger(tmp_path/'receiver.db',channel.binding,clock=lambda:s['clock'][0])
     b=channel.binding
-    base={'owner_user_id':b.owner_user_id,'account_uid':b.account_uid,'workbench_id':b.workbench_id,
+    base={'kind': 'send_text', 'op': 'send_text', 'account_epoch': 0, 'source_watermark': 0, 'business_version': '2.2', 'owner_user_id':b.owner_user_id,'account_uid':b.account_uid,'workbench_id':b.workbench_id,
           'peer_id':'peer-a','command_id':'old-cmd','control_version':1,'text':'synthetic never a real message',
           'content_hash':digest('synthetic'),'expires_at':s['now']+120,'transport':'oss','context_id':'old-context'}
     version=int(s['now']*1000000)

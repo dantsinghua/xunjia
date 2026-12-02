@@ -26,7 +26,10 @@ def test_expired_read_attempt_is_explicitly_retryable_and_old_result_is_fenced(t
 
 
 @pytest.mark.parametrize('failure',[False,True])
-def test_signed_capsule_automatically_migrates_at_stop_boundary_and_recovers(tmp_path,failure):
+def test_signed_capsule_automatically_migrates_at_stop_boundary_and_recovers(tmp_path,failure,monkeypatch):
+    import sys
+    # This test owns the real schema/stop boundary; OS service installation is isolated.
+    monkeypatch.setitem(sys.modules,'install_upgrade_control',SimpleNamespace(install=lambda *a,**kw: {'status':'CONTROL_READY'}))
     root=Path(__file__).resolve().parents[2]
     old=sample(tmp_path/'old','base-one','old source\n')
     new=sample(tmp_path/'new','target-release','new source\n')
@@ -76,22 +79,11 @@ def test_migration_sql_only_creates_four_owned_tables():
         assert not any(word in statement.upper().split() for word in ('DROP','TRUNCATE','GRANT','DELETE'))
 
 
-def test_already_imported_turn_can_finish_a_recovered_attempt_without_blocking_next_upgrade(monkeypatch):
-    original={'id':'a'*32,'owner':'alice','session_id':'s'*32,'request_id':'request-one',
-              'question':'test','state':'pending','result':'{}','created_at':1000.,'updated_at':1000.}
-    current={**original,'id':'b'*32,'state':'complete','result':'{"answer":"restored"}','updated_at':1700.}
-    monkeypatch.setattr(migration,'source_rows',lambda _:iter([('xj2_qa_turn',original)]))
-    marker='sqlite:source:xj2_qa_turn:'+hashlib.sha256(migration.encoded(['xj2_qa_turn',original]).encode()).hexdigest()
-    def query(_,sql,args=(),one=False):
-        # One bulk read per present table, never a per-row lookup.
-        assert not args and not one
-        if sql=='SELECT * FROM `xunjia_business`.`xj2_qa_import`':
-            return [{'source':marker,'session_id':'s'*32,'imported_at':1.0}]
-        if sql=='SELECT * FROM `xunjia_business`.`xj2_qa_turn`':return [dict(current)]
-        raise AssertionError(sql)
-    monkeypatch.setattr(migration,'query',query)
-    result=migration.transfer(object(),object(),{'xj2_qa_turn','xj2_qa_import'},'source')
-    assert result['missing_rows']==result['unmarked_rows']==0
-    current['question']='unexpected mutation'
-    with pytest.raises(migration.MigrationError,match='IDENTITY_CHANGED'):
-        migration.transfer(object(),object(),{'xj2_qa_turn','xj2_qa_import'},'source')
+def test_established_qa_schema_is_idempotent_and_never_imports_a_retired_history(tmp_path,monkeypatch):
+    from tests.acceptance.qa_schema_fixture import qa_schema_fixture
+    prefix,server=qa_schema_fixture(tmp_path,monkeypatch)
+    assert migration.run(prefix,apply=True)['status']=='MIGRATION_VERIFIED'
+    assert migration.run(prefix)['status']=='ALREADY_APPLIED'
+    assert migration.run(prefix,apply=True)['status']=='ALREADY_APPLIED'
+    assert len(server.ddl)==4
+    assert not hasattr(migration,'transfer') and not hasattr(migration,'sqlite_source')

@@ -69,7 +69,7 @@ class Chain:
             self.collector.hosts[row['id'],row['self_uid']]=host
         self.advertise();self.collector.metadata_once();self.runtime.tick()
     def new_app(self):
-        app=create_app(database_url='sqlite:///'+str(self.root/'business.sqlite3'),enable_background=False,chatflows=self.flows,aggregation=Aggregation(0,0,1000,"mock-only-not-production"),auth_config=AuthConfig(sso_secret='s'*64,session_secret='t'*64,clock=self.clock),quote_control=QuoteControl(directory=self.root/'quote'))
+        app=create_app(database_url='sqlite:///'+str(self.root/'business.sqlite3'),enable_background=False,chatflows=self.flows,aggregation=Aggregation(0,0,1000,"mock-only-not-production"),auth_config=AuthConfig(sso_secret='s'*64,session_secret='t'*64,clock=self.clock,state_dir=str(self.root/'auth-state')),quote_control=QuoteControl(directory=self.root/'quote'))
         app.state.institution_runtime._factory=self.client
         # This harness drives these real worker methods deterministically via pump().
         # Model only the scheduling liveness, not owner/context/gateway readiness.

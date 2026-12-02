@@ -8,7 +8,6 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 import hashlib
 import json
-import logging
 import math
 import re
 import time
@@ -118,7 +117,6 @@ def verified_native_send(command, message, *, epoch, trade_day=None):
 RESET_TERMINAL = ("complete", "superseded")
 REPLY_KEYS = ("state", "text", "source_text", "source_direction", "sender_id", "ts", "source_ext_msg_id")
 _REPLY_LIMITS = {"text": 2000, "source_text": 4000, "sender_id": 128, "source_ext_msg_id": 128, "ts": 64}
-_reply_column_warned = False
 def reply_wire(value):
     """Bounded Qidian quote context. Malformed input degrades, never raises.
 
@@ -148,27 +146,8 @@ class Store:
         self._allow_unbound_threads = allow_unbound_threads
         self.clock = clock
         self.settings = settings or Settings()
-        self._reply_column = None
         if initialize:
             self.initialize()
-    def _reply_available(self, tx):
-        """Probe once per Store; a database without migration 004 stores no quote."""
-        global _reply_column_warned
-        if getattr(self, "_reply_column", None) is not None:
-            return self._reply_column
-        try:
-            if tx.mysql:
-                available = bool(tx.execute("SHOW COLUMNS FROM xj2_message LIKE 'reply_json'").fetchall())
-            else:
-                available = any(row["name"] == "reply_json" for row in tx.execute("PRAGMA table_info(xj2_message)").fetchall())
-        except Exception:
-            available = None
-        if available is not None:
-            self._reply_column = available
-        if not available and not _reply_column_warned:
-            _reply_column_warned = True
-            logging.getLogger("xunjia.runtime").warning("component=store code=REPLY_COLUMN_UNAVAILABLE error_type=none")
-        return bool(available)
     @staticmethod
     def message_row(row):
         """Context row: reply_json text becomes the seven-key reply object or None."""
@@ -634,10 +613,9 @@ class Store:
                 if any(selected[key] != value or thread[key] != value for key, value in intake_binding.items()):
                     raise PermissionError('Collector/account binding changed during intake')
                 retired_context = intake_created_at < json.loads(selected['config_json']).get('context_started_at', 0)
-            stored_reply = self._reply_available(tx)
             previous = tx.execute("SELECT * FROM xj2_message WHERE thread_id=? AND event_id=?", (thread_id, event_id)).fetchone()
             def fill_reply():
-                if stored_reply and reply is not None and dict(previous).get("reply_json") is None:
+                if reply is not None and previous["reply_json"] is None:
                     tx.execute("UPDATE xj2_message SET reply_json=? WHERE message_id=? AND reply_json IS NULL",
                                (encoded(reply), previous["message_id"]))
                 return previous["message_id"]
@@ -701,12 +679,10 @@ class Store:
                            (manual_fence_id,manual_fence_version,thread_id,manual_fence_version))
             message_id = new_id()
             revision = thread["ingest_revision"] + 1
-            columns = "message_id,thread_id,event_id,content_hash,source_seq,ingest_revision,direction,kind,text,native_id,occurred_at,received_at,trade_day,historical,target_id"
+            columns = "message_id,thread_id,event_id,content_hash,source_seq,ingest_revision,direction,kind,text,native_id,occurred_at,received_at,trade_day,historical,target_id,reply_json"
             values = [message_id, thread_id, event_id, digest, source_seq, revision, direction, kind, text,
-                      native_id, stamp, self.clock(), trade_day, int(historical or retired_context), target_id]
-            if stored_reply:
-                columns += ",reply_json"
-                values.append(None if reply is None else encoded(reply))
+                      native_id, stamp, self.clock(), trade_day, int(historical or retired_context), target_id,
+                      None if reply is None else encoded(reply)]
             tx.execute("INSERT INTO xj2_message(" + columns + ") VALUES(" + ",".join("?" * len(values)) + ")", tuple(values))
             first = thread["pending_since"] if thread["pending_since"] is not None else self.clock()
             tx.execute("UPDATE xj2_thread SET ingest_revision=?,pending_since=?,last_ingest_at=? WHERE thread_id=?", (revision, first, self.clock(), thread_id))
@@ -1048,12 +1024,12 @@ class Store:
         return known
 
     def claim_analysis(self, owner, thread_id, *, aggregation: Aggregation | None = None,
-                       force=False, lease_seconds=60, include_known_outbound_scopes=False):
+                       force=False, lease_seconds=60):
         """A manual explicit force is for tests/recovery, not a latency default.
         Lease recovery reuses the SAME immutable raw-message snapshot. A new
         intake is never skipped when an older model request finishes late.
         """
-        if (type(force) is not bool or type(include_known_outbound_scopes) is not bool
+        if (type(force) is not bool
                 or type(lease_seconds) is not int or not 1 <= lease_seconds <= 600):
             raise InvalidFact("Invalid analysis execution options")
         if aggregation is None and not force:
@@ -1104,7 +1080,7 @@ class Store:
                         "through_revision": through, "messages": raw, "members": peers,
                         "context_messages": self.settings.context_messages,
                         "account_epoch": self.thread_epoch(tx,thread,require_complete=True)}
-            known=self._known_outbound_scopes(tx,thread_id,raw,peers) if include_known_outbound_scopes else {}
+            known=self._known_outbound_scopes(tx,thread_id,raw,peers)
             if known:snapshot['known_outbound_scopes']=known
             analysis_id, token = new_id(), new_id()
             tx.execute("INSERT INTO xj2_analysis(analysis_id,thread_id,from_revision,through_revision,state,lease_token,lease_until,attempts,snapshot_json,result_json,created_at) VALUES(?,?,?,?,'RUNNING',?,?,1,?,'{}',?)",
@@ -1266,22 +1242,22 @@ class Store:
                 'evidence': {**evidence, 'confirmed_day': list(dict.fromkeys(fresh))}}
 
     @staticmethod
-    def analysis_digest(scopes, observations, unresolved, corrections, public_results, reconfirm):
+    def analysis_digest(scopes, observations, unresolved, corrections, public_results):
         inputs = [scopes, observations, unresolved or {}, corrections or []]
         if public_results:inputs.append(public_results)
-        if reconfirm:inputs.append({'reconfirm_current_quotes': True})
+        inputs.append({'reconfirm_current_quotes': True})
         return json_digest(inputs)
 
     def commit_analysis(self, owner, analysis_id, token, *, scopes, observations, unresolved=None, corrections=None,
-                        public_tool_results=None, reconfirm_current_quotes=False, repair=None, calculations=None):
+                        public_tool_results=None, repair=None, calculations=None):
         """Transaction A: valid facts survive independently of any later reply.
         A malformed observation is reported without discarding valid observations
         for other bonds/sides. The Chatflow's semantic interpretation is NOT
         proven merely by accepting this structural/evidence contract.
         """
         unresolved, corrections, public_tool_results = self._analysis_envelope(
-            scopes, observations, unresolved, corrections, public_tool_results, reconfirm_current_quotes)
-        digest = self.analysis_digest(scopes,observations,unresolved,corrections,public_tool_results,reconfirm_current_quotes)
+            scopes, observations, unresolved, corrections, public_tool_results)
+        digest = self.analysis_digest(scopes,observations,unresolved,corrections,public_tool_results)
         calculation_hash = json_digest(calculations) if calculations else None
         with self.write(owner) as tx:
             analysis = self._analysis(tx, owner, analysis_id, token)
@@ -1297,7 +1273,7 @@ class Store:
             if calculations:
                 self.audit(tx, owner, 'cash_conversion_evidence', analysis_id, {'calculations': calculations})
             accepted, rejected, invalid_members, reconfirmed_members = self._commit_observations(
-                tx, owner, analysis, snapshot, observations, touched, reconfirm_current_quotes)
+                tx, owner, analysis, snapshot, observations, touched)
             self._close_analysis_round(tx, owner, analysis, snapshot, touched, invalid_members, reconfirmed_members)
             result = {"input_hash": digest, "accepted": accepted, "rejected": rejected, "unresolved": unresolved,
                       "through_revision": analysis["through_revision"], "facts_committed": True}
@@ -1315,11 +1291,9 @@ class Store:
             tx.execute("UPDATE xj2_analysis SET state='COMMITTED',result_json=?,committed_at=? WHERE analysis_id=?", (encoded(result), self.clock(), analysis_id))
             return result
     @staticmethod
-    def _analysis_envelope(scopes, observations, unresolved, corrections, public_tool_results, reconfirm_current_quotes):
+    def _analysis_envelope(scopes, observations, unresolved, corrections, public_tool_results):
         """Shape checks before any lock; returns normalized unresolved/corrections/public results."""
         unresolved = {} if unresolved is None else unresolved
-        if type(reconfirm_current_quotes) is not bool:
-            raise InvalidFact('Invalid automatic reconfirmation policy')
         if not isinstance(scopes, dict) or not isinstance(unresolved, dict) or not isinstance(observations, list) or len(observations) > 100:
             raise InvalidFact("Invalid multi-bond analysis envelope")
         corrections = [] if corrections is None else corrections
@@ -1383,7 +1357,7 @@ class Store:
                 if msg['direction']!='in' or msg['historical']:
                     raise InvalidFact('Correction requires actual inbound clarification')
             self._correct_association(tx,owner,analysis['thread_id'],correction['message_id'],correction['member_ids'],'analysis:'+analysis['analysis_id'])
-    def _observed_quote(self, tx, owner, analysis, snapshot, observation, reconfirm_current_quotes):
+    def _observed_quote(self, tx, owner, analysis, snapshot, observation):
         """Validate one observation against current facts; returns (member, updated quote) or raises."""
         raw_messages={m['message_id']:m for m in snapshot['messages']}
         current_members={p['member_id'] for p in snapshot['members']}
@@ -1399,7 +1373,7 @@ class Store:
         member = self._member(tx, owner, mid)
         if member["thread_id"] != analysis["thread_id"]:
             raise InvalidFact("Quote cannot cross counterparty threads")
-        if reconfirm_current_quotes and not bound:
+        if not bound:
             observation = self._reconfirmed_observation(tx, member, analysis, observation, raw_messages)
         previous = self._quote(tx, mid, observation["side"])
         if bound:
@@ -1416,11 +1390,11 @@ class Store:
             updated=replace(updated,evidence={**updated.evidence,'price':list(dict.fromkeys(
                 previous.evidence.get('price',[])+updated.evidence['price']))})
         return member, observation, updated
-    def _commit_observations(self, tx, owner, analysis, snapshot, observations, touched, reconfirm_current_quotes):
+    def _commit_observations(self, tx, owner, analysis, snapshot, observations, touched):
         accepted, rejected, invalid_members, reconfirmed_members = [], [], set(), set()
         for index, observation in enumerate(observations):
             try:
-                member, observation, updated = self._observed_quote(tx, owner, analysis, snapshot, observation, reconfirm_current_quotes)
+                member, observation, updated = self._observed_quote(tx, owner, analysis, snapshot, observation)
             except (InvalidFact, TypeError, KeyError) as exc:
                 mid=observation.get('member_id') if isinstance(observation,dict) else None
                 side=observation.get('side') if isinstance(observation,dict) else None

@@ -10,8 +10,8 @@ from dify.negotiation_v22.prompts import select_system_prompt
 from server.negotiation.reply_render import render_reply_plan
 from server.negotiation.engine import Engine
 from server.negotiation.chatflow import _http_failure
-from test_literal_fact_binding_impl import current
-from test_rendered_reply_plan_revision import with_public
+from tests.developer.test_literal_fact_binding_impl import current
+from tests.cutover.test_rendered_reply_plan_revision import with_public
 
 
 @pytest.mark.parametrize('value',['3.10','-0.05'])

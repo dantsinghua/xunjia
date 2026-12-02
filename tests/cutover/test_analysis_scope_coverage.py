@@ -9,9 +9,9 @@ from server.negotiation.reply_render import render_reply_plan
 
 import pytest
 
-from test_production_flow import OWNER, desk, item, draft, confirm, raw
-from test_acceptance_contract import current, observation, parser, setup_groups
-from test_analysis_evidence_repair import repair_case, install, run as run_repair
+from tests.cutover.test_production_flow import OWNER, desk, item, draft, confirm, raw
+from tests.cutover.test_acceptance_contract import current, observation, parser, setup_groups
+from tests.cutover.test_analysis_evidence_repair import repair_case, install, run as run_repair
 from tests.negotiation_support import store_group
 
 

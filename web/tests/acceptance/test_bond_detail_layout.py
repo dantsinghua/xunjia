@@ -31,7 +31,7 @@ def open_detail(ui, ages, viewport=(1600, 1000), today=87, single_channel=False)
     if single_channel:
         bond = state["bond_detail"]["bond"]
         bond["name"] = "25GTHT04"
-        page.route("**/api/bonds?*", lambda route: route.fulfill(json={
+        page.route("**/api/bonds?*", lambda route: route.fulfill(json={'source':'public',
             "ok": True, "data": [bond], "total": 1, "hasMore": False, "nextBefore": 0,
         }))
         state["bond_detail"]["quotes"] = [{

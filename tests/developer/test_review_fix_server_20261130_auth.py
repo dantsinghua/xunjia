@@ -21,7 +21,8 @@ CREDS = {'account': 'synthetic-market', 'cookie': 'sid=synthetic-cookie', 'sid':
          'device_id': 'synthetic-device', 'password': ''}
 
 
-def config(clock=lambda: NOW, **kwargs):
+def config(clock=lambda: NOW, *, tmp_path, **kwargs):
+    kwargs.setdefault("state_dir", str(tmp_path / "state"))
     return AuthConfig(sso_secret=SSO, session_secret=SESSION, clock=clock, **kwargs)
 
 
@@ -47,7 +48,7 @@ def desk(tmp_path, monkeypatch):
     control = QuoteControl(directory=tmp_path / 'creds', reader=object(), probe=probe, session=session,
                            db_check=lambda: {'ok': True})
     save_quote(CREDS, control.directory)
-    app = create_app(database_url='sqlite:///' + str(tmp_path / 'business.db'), auth_config=config(),
+    app = create_app(database_url='sqlite:///' + str(tmp_path / 'business.db'), auth_config=config(tmp_path=tmp_path),
                      enable_background=False, quote_control=control)
     headers = {name: {'Authorization': 'Bearer ' + app.state.auth.issue_token(AuthUser(name, name))}
                for name in ('maintainer', 'trader')}
@@ -74,6 +75,7 @@ def test_non_maintainer_cannot_change_shared_connections(desk, method, path):
 
 def test_maintainer_still_manages_quote_source(desk):
     app, client, headers, control, seen = desk
+    save_quote({'password':'synthetic-operator-password'},control.directory)
     response = client.post('/api/im/quote/start', json={'expected_revision': control.status('x')['revision']},
                            headers=headers['maintainer'])
     assert response.status_code == 200, response.text
@@ -102,9 +104,9 @@ def test_ordinary_trader_may_still_claim_own_qt_account_ids(desk):
     assert response.json()['data']['qt_account_ids'] == ['qt-trader']
 
 
-def test_default_session_is_twenty_four_hours_and_carries_jti():
+def test_default_session_is_twenty_four_hours_and_carries_jti(tmp_path):
     clock = [NOW]
-    auth = AuthService(config(lambda: clock[0]))
+    auth = AuthService(config(lambda: clock[0], tmp_path=tmp_path))
     token = auth.issue_token(AuthUser('alice', 'Alice'))
     payload = json.loads(base64.urlsafe_b64decode(token.split('.')[0] + '=='))
     assert auth.config.token_ttl_seconds == 86400 and payload['exp'] == NOW + 86400
@@ -118,7 +120,7 @@ def test_default_session_is_twenty_four_hours_and_carries_jti():
 def test_logout_revokes_current_token_and_survives_restart(tmp_path):
     state = tmp_path / 'state'
     app = create_app(database_url='sqlite:///' + str(tmp_path / 'b.db'), enable_background=False,
-                     auth_config=config(state_dir=str(state)))
+                     auth_config=config(state_dir=str(state), tmp_path=tmp_path))
     token = app.state.auth.issue_token(AuthUser('alice', 'Alice'))
     other = app.state.auth.issue_token(AuthUser('alice', 'Alice'))
     with TestClient(app) as client:
@@ -129,8 +131,8 @@ def test_logout_revokes_current_token_and_survives_restart(tmp_path):
         assert response.status_code == 200 and response.json() == {'ok': True}
         assert client.get('/api/auth/me', headers=headers).status_code == 401
         assert client.get('/api/auth/me', headers={'X-Auth-Token': token}).status_code == 401
-        assert client.get('/api/auth/me', headers={'X-Auth-Token': other}).status_code == 200
-    restarted = AuthService(config(state_dir=str(state)))
+        assert client.get('/api/auth/me', headers={'Authorization':'Bearer '+other}).status_code == 200
+    restarted = AuthService(config(state_dir=str(state), tmp_path=tmp_path))
     assert restarted.verify_token(token) is None
     assert restarted.verify_token(other) == AuthUser('alice', 'Alice')
     assert (state / 'auth' / 'session-ledger.json').stat().st_mode & 0o077 == 0
@@ -142,19 +144,19 @@ def legacy_token(user='alice', exp=NOW + 600):
     return encoded + '.' + hmac.new(SESSION.encode(), encoded.encode(), hashlib.sha256).hexdigest()
 
 
-def test_pre_jti_token_is_valid_until_expiry_and_revocable_by_signature(tmp_path):
+def test_signed_token_without_jti_never_authenticates(tmp_path):
     clock = [NOW]
-    auth = AuthService(config(lambda: clock[0], state_dir=str(tmp_path)))
+    auth = AuthService(config(lambda: clock[0], state_dir=str(tmp_path), tmp_path=tmp_path))
     old, kept = legacy_token(), legacy_token('bob')
-    assert auth.verify_token(old) == AuthUser('alice', 'alice')
-    assert auth.revoke_token(old)
-    assert auth.verify_token(old) is None and auth.verify_token(kept) == AuthUser('bob', 'bob')
-    assert AuthService(config(lambda: clock[0], state_dir=str(tmp_path))).verify_token(old) is None
+    assert auth.verify_token(old) is None
+    assert not auth.revoke_token(old)
+    assert auth.verify_token(old) is None and auth.verify_token(kept) is None
+    assert AuthService(config(lambda: clock[0], state_dir=str(tmp_path), tmp_path=tmp_path)).verify_token(old) is None
 
 
 def test_revocations_are_pruned_after_their_own_expiry(tmp_path):
     clock = [NOW]
-    auth = AuthService(config(lambda: clock[0], state_dir=str(tmp_path)))
+    auth = AuthService(config(lambda: clock[0], state_dir=str(tmp_path), tmp_path=tmp_path))
     auth.revoke_token(auth.issue_token(AuthUser('alice', 'Alice')))
     ledger = tmp_path / 'auth' / 'session-ledger.json'
     assert len(json.loads(ledger.read_text())) == 1
@@ -164,7 +166,7 @@ def test_revocations_are_pruned_after_their_own_expiry(tmp_path):
 
 
 def test_websocket_rejects_revoked_token(tmp_path):
-    app = create_app(database_url='sqlite:///' + str(tmp_path / 'b.db'), enable_background=False, auth_config=config())
+    app = create_app(database_url='sqlite:///' + str(tmp_path / 'b.db'), enable_background=False, auth_config=config(tmp_path=tmp_path))
     token = app.state.auth.issue_token(AuthUser('alice', 'Alice'))
     app.state.auth.revoke_token(token)
     with TestClient(app) as client, client.websocket_connect('/ws/quote') as ws:
@@ -174,40 +176,40 @@ def test_websocket_rejects_revoked_token(tmp_path):
 
 
 def test_portal_signature_redeems_once_within_window(tmp_path):
-    auth = AuthService(config(state_dir=str(tmp_path)))
+    auth = AuthService(config(state_dir=str(tmp_path), tmp_path=tmp_path))
     assert auth.verify_sso(proof()).user_id == 'alice'
     with pytest.raises(AuthError, match='已使用'):
         auth.verify_sso(proof())
     with pytest.raises(AuthError, match='已使用'):
-        AuthService(config(state_dir=str(tmp_path))).verify_sso(proof())
+        AuthService(config(state_dir=str(tmp_path), tmp_path=tmp_path)).verify_sso(proof())
     assert auth.verify_sso(proof(ts=NOW + 1)).user_id == 'alice'
 
 
 def test_portal_signature_replay_rejected_over_http(tmp_path):
-    app = create_app(database_url='sqlite:///' + str(tmp_path / 'b.db'), enable_background=False, auth_config=config())
+    app = create_app(database_url='sqlite:///' + str(tmp_path / 'b.db'), enable_background=False, auth_config=config(tmp_path=tmp_path))
     with TestClient(app) as client:
-        assert client.post('/api/auth/sso', json=proof()).status_code == 200
-        replay = client.post('/api/auth/sso', json=proof())
+        assert client.post('/api/auth/business-sso', json=proof()).status_code == 200
+        replay = client.post('/api/auth/business-sso', json=proof())
         assert replay.status_code == 401 and 'token' not in replay.json()
 
 
 @pytest.mark.parametrize('user,name', [('ali|ce', 'Alice'), ('alice', 'Al|ice')])
-def test_separator_inside_portal_fields_is_rejected(user, name):
+def test_separator_inside_portal_fields_is_rejected(user, name, tmp_path):
     with pytest.raises(AuthError, match='登录参数无效'):
-        AuthService(config()).verify_sso(proof(user, name))
+        AuthService(config(tmp_path=tmp_path)).verify_sso(proof(user, name))
 
 
 def test_dev_login_warns_and_is_flagged_in_health(tmp_path, caplog):
     caplog.set_level(logging.WARNING, logger='server.app')
     app = create_app(database_url='sqlite:///' + str(tmp_path / 'b.db'), enable_background=False,
-                     auth_config=config(dev_login=True))
+                     auth_config=config(dev_login=True, tmp_path=tmp_path))
     assert any('XUNJIA_AUTH_DEV_LOGIN' in record.getMessage() for record in caplog.records)
     with TestClient(app) as client:
         assert client.get('/api/health').json()['data']['dev_login_enabled'] is True
 
 
 def test_anonymous_health_returns_only_deployment_identity_and_status(tmp_path):
-    app = create_app(database_url='sqlite:///' + str(tmp_path / 'b.db'), enable_background=False, auth_config=config())
+    app = create_app(database_url='sqlite:///' + str(tmp_path / 'b.db'), enable_background=False, auth_config=config(tmp_path=tmp_path))
     with app.state.repository.db.transaction() as tx:
         tx.execute('DROP TABLE xj2_audit')
     headers = {'Authorization': 'Bearer ' + app.state.auth.issue_token(AuthUser('ops', 'ops'))}
@@ -226,7 +228,7 @@ def test_schema_introspection_is_cached_between_probes(tmp_path, monkeypatch):
     calls = []
     original = health.schema_health
     monkeypatch.setattr(health, 'schema_health', lambda repo: calls.append(1) or original(repo))
-    app = create_app(database_url='sqlite:///' + str(tmp_path / 'b.db'), enable_background=False, auth_config=config())
+    app = create_app(database_url='sqlite:///' + str(tmp_path / 'b.db'), enable_background=False, auth_config=config(tmp_path=tmp_path))
     with TestClient(app) as client:
         for _ in range(5):
             assert client.get('/api/health/ready').status_code == 200
@@ -234,7 +236,7 @@ def test_schema_introspection_is_cached_between_probes(tmp_path, monkeypatch):
 
 
 def test_unclassified_value_error_text_is_not_returned(tmp_path):
-    app = create_app(database_url='sqlite:///' + str(tmp_path / 'b.db'), enable_background=False, auth_config=config())
+    app = create_app(database_url='sqlite:///' + str(tmp_path / 'b.db'), enable_background=False, auth_config=config(tmp_path=tmp_path))
 
     @app.get('/api/review-fix/internal')
     def internal():

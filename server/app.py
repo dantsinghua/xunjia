@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager,suppress
 from pathlib import Path
 from fastapi import Body,FastAPI,Request,WebSocket
 from fastapi.responses import JSONResponse
-from .auth import AuthConfig,AuthError,AuthService
+from .auth import AuthConfig,AuthError,AuthLedgerUnavailable,AuthService
 from .upgrade_config_io import institution_config_path
 from .negotiation.application_store import ApplicationStore
 from .negotiation.service import Inquiry
@@ -19,15 +19,15 @@ from .negotiation.runtime import Inbox,Dispatcher
 from .negotiation.settings import Settings,Aggregation
 
 logger=logging.getLogger(__name__)
-TOOL_PREFIXES=('/api/agent/tools/','/api/tools/')
-PUBLIC_PATHS=('/api/auth/sso-config','/api/auth/sso','/api/auth/business-sso','/api/health','/api/health/live',
+TOOL_PREFIX='/api/agent/tools/'
+PUBLIC_PATHS=('/api/auth/sso-config','/api/auth/sso','/api/auth/business-sso','/api/auth/fixed-login','/api/health','/api/health/live',
               '/api/health/ready','/api/health/automation')
 TOOL_BODY_LIMIT=262144
 
 
 def request_token(request):
     supplied=request.headers.get('Authorization','')
-    return supplied[7:] if supplied.startswith('Bearer ') else request.headers.get('X-Auth-Token','')
+    return supplied[7:] if supplied.startswith('Bearer ') else ''
 
 
 def _institution_settings(transport):
@@ -66,7 +66,7 @@ def _market_components(store,*,market,quote_source,quote_control,reference_provi
         from .quote_control import database_options
         source=QBMarket(os.environ['XUNJIA_QUOTE_CACHE'],connection_options=database_options())
     if market is None and source is not None:
-        market=MarketService(store,rows_provider=source.rows,static_provider=source.db.static_all,detail_provider=source.source.detail,brokers_provider=source.source.broker_choices)
+        market=MarketService(store,public_source=source,static_provider=source.db.static_all,detail_provider=source.source.detail,brokers_provider=source.source.broker_choices)
     from .quote_control import QuoteControl,UnavailableQuoteControl
     if quote_control is None:
         try:quote_control=QuoteControl(reader=source)
@@ -177,7 +177,7 @@ def _install_middleware(app,auth):
     @app.middleware('http')
     async def authenticated(request:Request,call_next):
         path=request.url.path
-        tool=path.startswith(TOOL_PREFIXES)
+        tool=path.startswith(TOOL_PREFIX)
         if tool:
             # Public reference tools take no token; bound their rate and body per source address.
             if not tools.allow(request.client.host if request.client else ''):
@@ -186,7 +186,9 @@ def _install_middleware(app,auth):
             if length and (not length.isdigit() or int(length)>TOOL_BODY_LIMIT):
                 return headers(JSONResponse({'ok':False,'code':'TOOL_REQUEST_TOO_LARGE','hint':'工具请求过大'},status_code=413),path)
         elif path.startswith('/api/') and path not in PUBLIC_PATHS:
-            user=auth.verify_token(request_token(request))
+            try:user=auth.verify_token(request_token(request))
+            except AuthLedgerUnavailable as exc:
+                return headers(JSONResponse({'ok':False,'hint':exc.hint,'code':exc.code},status_code=401),path)
             if user is None:return headers(JSONResponse({'ok':False,'hint':'未登录或登录已过期'},status_code=401),path)
             request.state.user=user
         return headers(await call_next(request),path)
@@ -194,6 +196,9 @@ def _install_middleware(app,auth):
 
 def _install_error_handlers(app):
     from .error_codes import public_hint,status_for
+    @app.exception_handler(AuthLedgerUnavailable)
+    async def storage_error(_req,exc):
+        return JSONResponse({'ok':False,'hint':exc.hint,'code':exc.code},status_code=401)
     @app.exception_handler(PermissionError)
     async def forbidden(_req,exc):return JSONResponse({'ok':False,'hint':str(exc)},status_code=403)
     @app.exception_handler(ValueError)
@@ -207,7 +212,9 @@ def _health_routes(app,report,identity,runtime,enabled,auth):
     from .health import public_view
     def view(request,data):
         # Deployment probes read only public identity/readiness; details need a session.
-        return data if auth.verify_token(request_token(request)) else public_view(data)
+        try:authorized=auth.verify_token(request_token(request))
+        except AuthLedgerUnavailable:authorized=False
+        return data if authorized else public_view(data)
     @app.get('/api/health')
     def health(request:Request):return {'ok':True,'data':view(request,report())}
     @app.get('/api/health/live')
@@ -219,25 +226,65 @@ def _health_routes(app,report,identity,runtime,enabled,auth):
     def auto_ready(request:Request):
         data=report()
         workers=runtime.get('workers',{})
-        running=bool(enabled and all(workers.get(n,{}).get('running') for n in ('dispatch','inbox','analysis')))
+        running=bool(AuthLedgerUnavailable.code not in data.get('reasons',()) and enabled and all(workers.get(n,{}).get('running') for n in ('dispatch','inbox','analysis')))
         data.update(automation_ready=running,automation_state='workers_running' if running else 'workers_not_running',live_chain_verified=False)
         return JSONResponse({'ok':running,'data':view(request,data)},status_code=200 if running else 503)
 
 
 def _auth_routes(app,auth,store):
+    from .rate_limit import TokenBuckets
+    # All requests target the same account, even if the address changes.
+    fixed_attempts = TokenBuckets(rate_per_minute=6, burst=5)
+
+    def password_object(pairs):
+        if len(pairs) != 1:
+            raise ValueError
+        key, value = pairs[0]
+        if key != 'password' or not isinstance(value, str):
+            raise ValueError
+        return {key:value}
+
     @app.get("/api/auth/sso-config")
     def sso_config():
         dev = auth.config.dev_login is True and auth.configured
         return {"ok": True, "dev_login": dev, "password_login": False,
+                "fixed_login": auth.fixed_user is not None,
+                **({"fixed_display_name": auth.fixed_user.display_name} if auth.fixed_user else {}),
                 "sso_configured": auth.configured, "ts_skew_seconds": auth.config.sso_skew_seconds,
                 "dev_user_name": auth.config.dev_user_name if dev else "",
                 "dev_nick_name": auth.config.dev_nick_name if dev else ""}
-    @app.post('/api/auth/sso')
+    @app.post('/api/auth/fixed-login')
+    async def fixed_login(request: Request):
+        if auth.fixed_user is None:
+            return JSONResponse({'ok':False,'hint':'固定账号登录未启用'},status_code=403)
+        if not fixed_attempts.allow('fixed-account'):
+            return JSONResponse({'ok':False,'hint':'登录尝试过于频繁，请稍后重试'},
+                                status_code=429,headers={'Retry-After':'10'})
+        invalid = {'ok':False,'hint':'登录参数无效'}
+        if request.query_params or request.headers.get('content-type','').split(';')[0].strip().lower() != 'application/json':
+            return JSONResponse(invalid,status_code=400)
+        # Keep malformed credentials out of framework validation errors, and cap chunked input as well.
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 4096:
+                return JSONResponse(invalid,status_code=413)
+            raw.extend(chunk)
+        try:
+            body = json.loads(raw, object_pairs_hook=password_object)
+        except (ValueError, RecursionError):
+            return JSONResponse(invalid,status_code=400)
+        if not isinstance(body,dict):
+            return JSONResponse(invalid,status_code=400)
+        try:
+            user, token = await asyncio.to_thread(auth.login_fixed, body['password'], replace=request_token(request))
+        except AuthError as exc:
+            return JSONResponse({'ok':False,'hint':str(exc)},status_code=401)
+        return {'ok':True,'token':token,'user_id':user.user_id,'display_name':user.display_name}
     @app.post('/api/auth/business-sso')
-    def sso(body:dict=Body(default_factory=dict)):
+    def sso(request:Request,body:dict=Body(default_factory=dict)):
         try:user=auth.verify_sso(body)
         except AuthError as exc:return JSONResponse({'ok':False,'hint':str(exc)},status_code=401 if auth.configured else 503)
-        return {'ok':True,'token':auth.issue_token(user),'user_id':user.user_id,'display_name':user.display_name}
+        return {'ok':True,'token':auth.issue_token(user, replace=request_token(request)),'user_id':user.user_id,'display_name':user.display_name}
     @app.post('/api/auth/logout')
     def logout(request:Request):
         auth.revoke_token(request_token(request))
@@ -267,17 +314,18 @@ def _mount_web(app):
 
 
 def create_app(*,database_url=None,auth_config=None,enable_background=None,transport=None,
-               chat_client=None,chatflows=None,market=None,reference_provider=None,calendar=None,
+               chatflows=None,market=None,reference_provider=None,calendar=None,
                aggregation=None,stage_budget_seconds=None,quote_control=None,quote_source=None,submission_guard=None,qt_source=None):
     state_dir,institution_config=_institution_settings(transport)
     url=database_url or os.environ.get('XUNJIA_DATABASE_URL','')
     if not url:raise ValueError('尚未配置XUNJIA_DATABASE_URL')
-    auth=AuthService(auth_config or AuthConfig.from_env())
-    if auth.config.dev_login is True:
+    auth_config=auth_config or AuthConfig.from_env()
+    if auth_config.dev_login is True:
         if (os.environ.get('XUNJIA_BUSINESS_SERVICE')=='1'
                 or (Path(__file__).resolve().parents[1]/'.deployment.json').is_file()):
             raise ValueError('MANAGED_DEV_LOGIN_FORBIDDEN')
         logger.warning('XUNJIA_AUTH_DEV_LOGIN is enabled: the development login form is exposed; never enable it in production')
+    auth=AuthService(auth_config,allow_degraded=True,role='business')
     pool=_pool_options(os.environ)
     store=ApplicationStore(url,clock=auth.config.clock,settings=Settings.from_env(os.environ),pool=pool)
     if not store.db.mysql:store.initialize()  # Explicit test SQLite; never auto-DDL on OceanBase.
@@ -295,10 +343,11 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
     qt_control=QtControl(qt_config,state_dir or qt_config.parent/'state',clock=auth.config.clock,require_existing=bool(os.environ.get('XUNJIA_QT_CONFIG')))
     if qt_source is None and getattr(market,'qt_provider',None) is None:qt_source=qt_control
     if qt_source is not None:market.qt_provider=qt_source
-    qt_source=getattr(market,'qt_provider',None)
-    client=chatflows or chat_client
+    # Only the managed collector owns a background FIX session; query-only books own no tasks.
+    qt_source=qt_control if getattr(market,'qt_provider',None) is qt_control else None
+    client=chatflows
     if client is not None and not all(callable(getattr(client,k,None)) for k in ('analyze','decide')):
-        raise ValueError('V2.2 requires analysis/reply Chatflows, not the legacy AgentTurn client')
+        raise ValueError('ANALYSIS_AND_REPLY_CHATFLOWS_REQUIRED')
     from .dify_settings import DifySettings,ConfiguredChatflows,dify_settings_router
     dify_settings=DifySettings()
     if client is None and (dify_settings.path is not None or os.environ.get('XUNJIA_DIFY_URL')):
@@ -326,8 +375,6 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
     def refresh_dify_readiness():
         runtime['analysis_enabled']=bool(client is not None and getattr(client,'configured',True) and aggregation is not None)
     refresh_dify_readiness()
-    from .upgrade_control import UpgradeControl,upgrade_router
-    upgrade=UpgradeControl()
     from .channel_readiness import ChannelAdmission
     admission=ChannelAdmission(service,institution,transport,enabled,runtime)
     service.submit_guard=admission if submission_guard is None else submission_guard
@@ -341,7 +388,7 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
         refresh_seconds=refresh_seconds,rollover_once=rollover_once,qt_source=qt_source)
     app=FastAPI(title='现券询价工作台 V2.2',lifespan=lifespan)
     app.state.repository=store;app.state.auth=auth;app.state.inquiry=service
-    app.state.transport=transport;app.state.chat_client=client;app.state.enable_background=enabled
+    app.state.transport=transport;app.state.chatflows=client;app.state.enable_background=enabled
     app.state.institution_runtime=app.state.institution=institution
     app.state.market=market;app.state.bond_tools=tools;app.state.quote_hub=hub
     app.state.chat_runner=app.state.negotiation_engine=engine
@@ -351,10 +398,6 @@ def create_app(*,database_url=None,auth_config=None,enable_background=None,trans
     app.state.business_engine='v22';app.state.rollover_once=rollover_once
     app.state.quote_control=quote_control
     app.state.qt_control=qt_control
-    app.state.upgrade_control=upgrade
-    # Managed upgrade operations are served only by the independent control unit.
-    if upgrade.prefix is None:
-        app.include_router(upgrade_router(upgrade))
     app.include_router(dify_settings_router(dify_settings,refresh_dify_readiness))
     app.include_router(qt_router(qt_control))
     from .institution_settings import connection_settings_router

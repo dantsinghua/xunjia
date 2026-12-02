@@ -1,4 +1,5 @@
 """Developer settlement regressions using only synthetic books and SQLite."""
+from tests.market_source_support import public_book, qt_book
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -23,7 +24,7 @@ def market(tmp_path, monkeypatch):
     src = QBSource(); src.brokers = {2:'A', 9:'B'}
     public = QBMarket.__new__(QBMarket); public.db = cache; public.source = src; public.groups = {}
     repo = SimpleNamespace(market_overlays=lambda owner: ({}, {'000001.IB':{'kind':'yield','value':'3.5'}} if owner=='alice' else {}))
-    service = MarketService(repo, rows_provider=public.rows)
+    service = MarketService(repo, public_source=public_book(public))
     def feed(rows):
         best = src._best_of(rows)
         cache.upsert_quotes([dict(bond_uni_code='1', group_name=cache.clearing_group(best['clearing']), **best)])[0]
@@ -100,7 +101,7 @@ def test_qt_keeps_unpriced_bond_static_identity_and_valuation(market,tmp_path):
     service.repo.market_overlays=lambda owner:({}, {})
     book=QtQuoteBook(tmp_path/'qt.db',source_id='dev',account_owners={'qt-alice':'alice'},clock=lambda:NOW)
     book.ingest(record(BidSettlType='1',OfrSettlType='1'),event_id='e',sequence=1)
-    service.qt_provider=book
+    service.qt_provider=qt_book(book)
     row=service.page('alice')['data'][0]
     assert row['bondUniCode']=='1'
     assert row['val_yield']==2.1
@@ -158,7 +159,7 @@ def test_public_variants_strip_private_and_nested_extra_fields(market):
 def test_alternate_settlement_update_is_in_public_subscription_groups(market,monkeypatch):
     from server.quote_runtime import QuoteHub
     service,src,conn,feed=market
-    public=service.rows_provider.__self__
+    public=service.public_source
     best=src._best_of([raw()]);delta=dict(bond_uni_code='1',**best)
     monkeypatch.setattr(src,'poll',lambda:[(1,delta)])
     emitted=public.poll();assert len(emitted)==1

@@ -7,9 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from server.negotiation.engine import Engine
-from test_production_flow import OWNER, desk
-from test_reply_text_repair import reply_case, install, run, replies, unchanged_facts
-from test_persistent_retry_http import latest_row
+from tests.cutover.test_production_flow import OWNER, desk
+from tests.cutover.test_reply_text_repair import reply_case, install, run, replies, unchanged_facts
+from tests.cutover.test_persistent_retry_http import latest_row
 
 
 def test_new_worker_after_final_lease_read_fences_old_cached_candidate_at_command_commit(desk, monkeypatch):
@@ -66,17 +66,17 @@ def test_replaced_lease_before_final_non_send_transaction_cannot_record_or_stop_
     engine = Engine(case.app.state.inquiry, case.flows, case.app.state.bond_tools, stage_budget_seconds=30)
     real_write = case.app.state.repository.write
     @contextmanager
-    def after_model_lease_transaction(*args, **kwargs):
+    def before_model_outcome_transaction(*args, **kwargs):
         pause = get_ident() == stage['thread'] and stage['model_returned'] and not stage['paused']
         if pause: stage['paused'] = True
-        with real_write(*args, **kwargs) as tx:
-            yield tx
         if pause:
             # The real initial lease read has completed and its DB/owner lock
             # is released; do not fake or replace the subsequent write gate.
             entered.set()
             assert release.wait(5), 'Synthetic non-send commit pause was not released'
-    monkeypatch.setattr(case.app.state.repository, 'write', after_model_lease_transaction)
+        with real_write(*args, **kwargs) as tx:
+            yield tx
+    monkeypatch.setattr(case.app.state.repository, 'write', before_model_outcome_transaction)
     with ThreadPoolExecutor(max_workers=2) as pool:
         stale_worker = pool.submit(run, case, engine)
         try:

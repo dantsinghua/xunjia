@@ -178,7 +178,7 @@ def test_application_readiness_can_serve_while_remote_operation_defers_collector
     prefix,directory,_=fenced_site
     control,called,_=control_for(directory)
     app=create_app(database_url='sqlite:///'+str(tmp_path/'business.db'),enable_background=False,
-        quote_control=control,auth_config=AuthConfig(sso_secret='synthetic',session_secret='s'*40))
+        quote_control=control,auth_config=AuthConfig(sso_secret='synthetic',session_secret='s'*40, state_dir=str(tmp_path / "state")))
     before=config_fingerprint(prefix/'config')
     with exclusive(prefix/'state/upgrade/operation.lock'):
         with TestClient(app) as client:

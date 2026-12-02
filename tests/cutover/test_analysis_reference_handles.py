@@ -5,7 +5,7 @@ import pytest
 
 from dify.negotiation_v22.build import build
 from server.negotiation.slots import collect_candidates
-from test_reference_window_policy import OWNER, Desk, window, no_upward_query
+from tests.cutover.test_reference_window_policy import OWNER, Desk, window, no_upward_query
 
 
 def generated(version='1.17.1', stage='analysis'):
@@ -135,7 +135,7 @@ def test_public_tool_arguments_are_never_reference_decoded(tmp_path):
 
 
 def test_evidence_only_keeps_its_frozen_canonical_response_and_patch_references():
-    from test_model_wire_adapter import feedback_context
+    from tests.cutover.test_model_wire_adapter import feedback_context
     context, original, patch = feedback_context()
     project, decode = generated()
     before = deepcopy(context)
@@ -146,7 +146,7 @@ def test_evidence_only_keeps_its_frozen_canonical_response_and_patch_references(
     assert result['scopes'] == original['scopes']
     assert result['observations'][0]['evidence']['price'][-1] == 'old'
     assert context == before
-    from test_verified_literal_fact_binding import quantity_context, reply
+    from tests.cutover.test_verified_literal_fact_binding import quantity_context, reply
     from server.negotiation.reply_render import render_reply_plan
     for feedback in [None, {'mode':'TEXT_ONLY','attempt':1,'max_attempts':1,
         'reason':'Reply direction differs from our authorized side'}]:
@@ -190,8 +190,8 @@ def test_system_confirmation_uses_the_same_handles_and_keeps_missing_history_unl
 
 
 def test_precise_formatter_error_is_one_slots_correction_not_a_price_or_lot_relaxation(monkeypatch):
-    from test_verified_literal_fact_binding import quantity_context, reply
-    from test_dify_output_contract_recovery import (
+    from tests.cutover.test_verified_literal_fact_binding import quantity_context, reply
+    from tests.cutover.test_dify_output_contract_recovery import (
         make_client, http_error, generated_error_carrier, structured_payload, sent_context)
     from server.negotiation.reply_render import render_reply_plan
     from server.negotiation.chatflow import FlowUnavailable

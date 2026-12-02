@@ -7,7 +7,7 @@ import { newRequestId } from './lib/requestId'
 import { STRATEGY_DEFAULT, type BondRow, type BondDetail, type ChatMsg, type Counterparty, type DetailRow, type Strategy, type TraceView } from './lib/types'
 import { authFetch, HttpError, isSubmitRejected, requestJson } from './lib/http'
 import { reviewErrorText } from './lib/manualReview'
-import { DeterministicError } from './lib/polling'
+import { DeterministicError, isDeterministicFailure } from './lib/polling'
 import { normBonds } from './api/bondRows'
 import { normalizeBondDetail } from './api/bondDetail'
 import { emptySummary, normChat, normCp, normDetailRows, normSummary } from './api/monitor'
@@ -51,7 +51,7 @@ export const api = {
    *  不用 offset —— WS 往头部灌新券会让 offset 整体右移,翻页重复取行。
    *  失败不回退示例券:仅接受正式行情或本人内部意向来源，未知来源拒绝。 */
   async bonds(before = 0, limit = 0, groups: string[] = [], channel = 'best', broker = '', beforeUni: number | string = 0, filter?: FilterSpec, signal?: AbortSignal): Promise<BondsResp> {
-    const empty = (hint: string): BondsResp => ({ ok: false, data: [], total: 0, hasMore: false, nextBefore: 0, hint })
+    const empty = (hint: string, permanent = false): BondsResp => ({ ok: false, data: [], total: 0, hasMore: false, nextBefore: 0, hint, ...(permanent ? {retryable:false} : {}) })
     try {
       const p = new URLSearchParams()
       if (filter) p.set('filter', JSON.stringify(filter))
@@ -63,14 +63,15 @@ export const api = {
       const qs = p.toString() ? `?${p}` : ''
       const r = await requestJson<Resp<Dict[]> & Omit<Partial<BondsResp>, 'data'>>(`/api/bonds${qs}`, { signal })
       if (r?.ok === true && r.data != null) {
-        if (r.source && !['innodealing', 'public', 'not_configured', 'qt_private', 'public_with_private_qt', 'private_intent'].includes(r.source)) return empty('后端未返回正式公共行情来源')
+        if (!r.source || !['public', 'not_configured', 'qt_private', 'public_with_private_qt', 'private_intent'].includes(r.source)) return empty('后端未返回正式行情来源',true)
+        if (!Array.isArray(r.data)) return empty('行情分页响应格式无效',true)
         const data = normBonds(r.data)
         return { ok: true, data, total: r.total ?? data.length, hasMore: r.hasMore ?? false, nextBefore: r.nextBefore ?? 0, nextUni: r.nextUni ?? 0, source: r.source, emptyReason: r.emptyReason, qtColumns:r.qtColumns, privateCombined:r.privateCombined, quoteConfigRevision:r.quoteConfigRevision, sourceNotice:r.sourceNotice, qtStatus:r.qtStatus }
       }
-      return empty(r.hint || '行情接口没有返回报价')
+      return empty(r?.hint || '行情接口没有返回报价', isDeterministicFailure(r))
     } catch (e) {
-      if (e instanceof HttpError) return empty(e.status >= 500 ? '行情服务暂时无法处理请求，请稍后重试' : e.message)
-      if (e instanceof SyntaxError) return empty('行情响应格式异常，请刷新后重试')
+      if (e instanceof HttpError) return empty(e.status >= 500 ? '行情服务暂时无法处理请求，请稍后重试' : e.message, isDeterministicFailure(e))
+      if (e instanceof SyntaxError) return empty('行情响应格式异常，请刷新后重试',true)
       return empty('连不上询价服务')
     }
   },
@@ -133,7 +134,7 @@ export const api = {
   },
   summary: () => result(async () => {
     const r = await jget<Resp<Dict>>('/api/monitor/summary')
-    return { ...r, revision:typeof r.data?.revision==='number'?r.data.revision:r.revision,data: normSummary(r.data ?? {}) } as Resp<{ botStatus: string; botEnabled?: boolean; stats: { k: string; v: string; d: string }[] }>
+    return { ...r, revision:typeof r.data?.revision==='number'?r.data.revision:r.revision,data: normSummary(r.data ?? {}) } as Resp<ReturnType<typeof normSummary>>
   }, emptySummary()),
   botToggle: (on: boolean) => result(() => jpost<Resp<{ botStatus: string }>>('/api/bot/toggle', { status: on ? '正常' : '停止' }), { botStatus: on ? '正常' : '停止' }),
   counterparties: (signal?: AbortSignal) => result(async () => {

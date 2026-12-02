@@ -259,7 +259,7 @@ class Inquiry:
         binding=self.repo.require_binding(tx,owner)
         preview=json.loads(row['preview_json'])
         epoch=self.repo.account_epoch(tx,owner,binding['account_uid'])
-        if row['binding_version']!=binding['version'] or preview.get('account_epoch',0)!=epoch:
+        if row['binding_version']!=binding['version'] or preview.get('account_epoch')!=epoch:
             raise InvalidFact('Stored request belongs to a retired account context; submit a new request id')
         result=json.loads(row['result_json'])
         if any(self.repo.group_is_retired(tx,owner,gid) for gid in result.get('group_ids',[])):
@@ -286,13 +286,12 @@ class Inquiry:
     def _commit_batch(self,tx,owner,row,b,preview,expected_version,fresh):
         batch_id=row['batch_id']
         epoch=self.repo.account_epoch(tx,owner,b['account_uid'],require_complete=True)
-        if preview.get('account_epoch',0)!=epoch:raise InvalidFact('Preview belongs to an earlier account reset; regenerate preview')
+        if preview.get('account_epoch')!=epoch:raise InvalidFact('Preview belongs to an earlier account reset; regenerate preview')
         if type(expected_version) is not int or expected_version!=row['version']:raise InvalidFact('Preview version changed')
         if row['binding_version']!=b['version']:raise InvalidFact('Account binding changed since preview')
         if self.clock()-row['created_at']>self.store.settings.preview_ttl_seconds:raise InvalidFact('Preview expired; review a fresh preview')
         prefs=json.loads(b['config_json'])
-        checked=pricing_preferences(prefs) if preview.get('preferences_scope')=='pricing-v1' else prefs
-        if digest(checked)!=preview['preferences_hash']:raise InvalidFact('Saved pricing settings changed; regenerate preview')
+        if preview.get('preferences_scope')!='pricing-v1' or digest(pricing_preferences(prefs))!=preview['preferences_hash']:raise InvalidFact('Saved pricing settings changed; regenerate preview')
         control=tx.execute('SELECT send_allowed FROM xj2_owner WHERE owner_id=?',(owner,)).fetchone()
         if not control['send_allowed']:
             # Confirm authorizes only this batch. Preserve the existing
@@ -302,10 +301,19 @@ class Inquiry:
                 tx.execute('UPDATE xj2_group SET send_allowed=0,control_version=control_version+1 WHERE group_id=?',(group['group_id'],))
                 self.repo._cancel_commands(tx,group_id=group['group_id'],reason='PRESERVE_PREVIOUS_BATCH_PAUSE')
         grouped=defaultdict(list);group_ids=[]
-        codes=[item['plan']['code'] for item in preview['items']]
-        for part,marks in self.repo._chunks(codes):
-            if tx.execute(f"SELECT group_id FROM xj2_group WHERE owner_id=? AND bond_code IN ({marks}) AND archived=0 AND state='OPEN' LIMIT 1",(owner,*part)).fetchone():
-                raise InvalidFact('An active bond group already exists; update or explicitly close it first')
+        # Only the same bond, counterparty and direction is a duplicate round.
+        # A different counterparty, or the opposite direction, starts its own.
+        for item in preview['items']:
+            plan=item['plan']
+            for peer in plan['peer_ids']:
+                clash=tx.execute("""SELECT g.group_id FROM xj2_group g
+                    JOIN xj2_peer p ON p.group_id=g.group_id
+                    JOIN xj2_thread t ON t.thread_id=p.thread_id
+                    WHERE g.owner_id=? AND g.bond_code=? AND g.our_side=? AND g.archived=0 AND g.state='OPEN'
+                      AND t.account_uid=? AND t.peer_uid=? LIMIT 1""",
+                    (owner,plan['code'],plan['our_side'],b['account_uid'],peer)).fetchone()
+                if clash:
+                    raise InvalidFact(f"{plan['code']} 已向同一对手以相同方向询价中；如需调整，请更新原询价，或先停止并归档原询价组")
         # One capacity check for the whole batch instead of one scan per new member.
         self.repo._ensure_peer_capacity(tx,owner,b['account_uid'],{peer for item in preview['items'] for peer in item['plan']['peer_ids']})
         for item in preview['items']:
@@ -362,7 +370,7 @@ class Inquiry:
                 epoch=self.repo.account_epoch(tx,owner,before['account_uid'],require_complete=True)
                 if old:
                     previous=json.loads(old['preview_json'])
-                    if old['binding_version']!=before['version'] or previous.get('account_epoch',0)!=epoch:
+                    if old['binding_version']!=before['version'] or previous.get('account_epoch')!=epoch:
                         raise InvalidFact('原发送请求的账号版本已变化，请重新核对后提交')
             self._guard_submit(owner)
             prefs,normalized,lines,previews=self._prepare_batch(owner,items)
@@ -378,8 +386,8 @@ class Inquiry:
                     raise InvalidFact('发送准备期间账号会话版本已变化，请重新核对后提交')
                 if row:
                     previous=json.loads(row['preview_json'])
-                    old_prefs=pricing_preferences(prefs) if previous.get('preferences_scope')=='pricing-v1' else prefs
-                    if row['binding_version']!=b['version'] or previous.get('account_epoch',0)!=epoch or digest(old_prefs)!=previous['preferences_hash']:
+                    if (previous.get('preferences_scope')!='pricing-v1' or previous['preferences_hash']!=preferences_hash
+                            or row['binding_version']!=b['version'] or previous.get('account_epoch')!=epoch):
                         raise InvalidFact('原发送请求的账号或价格授权已变化，请重新核对后提交')
                 self.repo._ensure_peer_capacity(tx,owner,b['account_uid'],{p['peer_id'] for p in previews})
                 bid=row['batch_id'] if row else new_id()

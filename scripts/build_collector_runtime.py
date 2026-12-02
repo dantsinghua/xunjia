@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 ROOT=Path(__file__).resolve().parents[1]
-VERSION = '2.2.31'
+VERSION = '2.2.32'
 FILES=('relay/__init__.py','relay/protocol.py','relay/collector_bridge.py','relay/site_egress.py',
        'relay/qtrade_native_port.py','server/__init__.py',
        'server/receiver_ledger.py','server/transports.py',

@@ -249,7 +249,7 @@ def test_standard_runtime_shared_env_enables_unbound_bootstrap_without_private_l
     # only the explicitly supported DB DI uses temporary SQLite instead of a real vendor DB.
     app = create_app(database_url='sqlite:///' + str(prefix / 'business.db'),
         quote_control=QuoteControl(directory=prefix/'quote'),
-        auth_config=AuthConfig(sso_secret='synthetic-bootstrap-sso', session_secret='q' * 40),
+        auth_config=AuthConfig(sso_secret='synthetic-bootstrap-sso', session_secret='q' * 40, state_dir=str(prefix / "state")),
         enable_background=False)
     with TestClient(app) as client:
         client.headers['Authorization'] = 'Bearer ' + app.state.auth.issue_token(AuthUser(OWNER, OWNER))

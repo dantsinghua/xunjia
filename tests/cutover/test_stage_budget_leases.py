@@ -7,7 +7,7 @@ import pytest
 import server.negotiation.engine as engine_module
 from server.negotiation.engine import Engine
 from server.negotiation.reply_render import render_reply_plan
-from test_production_flow import OWNER, desk, raw
+from tests.cutover.test_production_flow import OWNER, desk, raw
 from test_acceptance_contract import current, observation
 from test_private_history_requests import history_desk, request, scope_only
 from test_persistent_retry_http import latest_row
@@ -20,7 +20,7 @@ def configured(app, flows, seconds):
 
 
 @pytest.mark.parametrize("stage", ["analysis", "reply"])
-def test_360_second_budget_preserves_lease_after_181_seconds_and_history_round(desk, monkeypatch, stage):
+def test_360_second_budget_preserves_lease_after_181_seconds_and_public_tool_round(desk, monkeypatch, stage):
     app, client, flows, _, clock = desk
     _, peer, anchor, _ = history_desk(desk)
     incoming = raw(app, peer["thread_id"], "SYN-A 3.10出500万", seq=23)
@@ -34,20 +34,20 @@ def test_360_second_budget_preserves_lease_after_181_seconds_and_history_round(d
         assert client.post("/api/bot/toggle", json={"status": "正常"}).status_code == 200
     monkeypatch.setattr(engine_module, "time", SimpleNamespace(monotonic=lambda: clock.value))
     seen = []
+    from tests.cutover.test_analysis_tool_handoff import calculations
     def call(context):
         seen.append(deepcopy(context))
         if len(seen) == 1:
             clock.value += 181
-            return request(peer["member_id"], [anchor["message_id"]])
-        assert 0 < context["_stage_budget_seconds"] <= 179.001
-        if stage == "analysis":
+            return {'schema_version': '2.2', 'tool_requests': calculations(1)}
+        assert len(context['tool_results']) == 1 and context['tool_results'][0]['result']['status'] == 'ok'
+        assert 0 < context['_stage_budget_seconds'] <= 179.001
+        if stage == 'analysis':
             return final_analysis(context)
-        return {"schema_version": "2.2", "action": "SEND", "proposal": render_reply_plan(context,
-            {"kind": "REPLY", "quote_value": "3.19", "text": "{own_quote}{peer_volume}"})["proposal"]}
+        return {'schema_version': '2.2', 'action': 'SEND', 'proposal': render_reply_plan(context, {'kind': 'REPLY', 'quote_value': '3.19', 'text': '{own_quote}{peer_volume}'})['proposal']}
     setattr(flows, "analyze" if stage == "analysis" else "decide", call)
     engine = configured(app, flows, 360)
     # This two-round lease regression explicitly replays the old fetch policy.
-    engine.context_policy_revision = 'explicit_anchors_v0'
     result = engine.analyze_thread(OWNER, peer["thread_id"]) if stage == "analysis" else engine.decide_member(OWNER, peer["member_id"])
     assert len(seen) == 2
     if stage == "analysis":

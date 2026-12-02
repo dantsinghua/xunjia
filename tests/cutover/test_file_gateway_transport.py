@@ -1,4 +1,5 @@
 """Durable client tests over documented destructive FIFO, not a mock OSS map."""
+from tests.tls_material import ready_collector
 from concurrent.futures import ThreadPoolExecutor
 import json
 from types import SimpleNamespace
@@ -15,14 +16,14 @@ B=Binding("synthetic-owner","synthetic-account","synthetic-wb",b"k"*16,b"s"*32)
 def setup(tmp_path,gateway=None):
     g=gateway or Gateway();up=g.client("up");down=g.client("down")
     service=FileGatewayTransport(B,up,down,tmp_path/"service.db",role="service",clock=lambda:NOW)
-    collector=FileGatewayTransport(B,down,up,tmp_path/"collector.db",role="collector",clock=lambda:NOW)
+    collector=ready_collector(FileGatewayTransport(B,down,up,tmp_path/"collector.db",role="collector",clock=lambda:NOW))
     return g,service,collector
 
 def event(**changes):
     return {"event_id":"synthetic-event","peer_id":"synthetic-peer","text":"SYN-A 3.10\u51fa500\u4e07","direction":"in","occurred_at":NOW,"ext_msg_id":"synthetic-native",**changes}
 
 def command(**changes):
-    return {"owner_user_id":B.owner_user_id,"account_uid":B.account_uid,"workbench_id":B.workbench_id,"command_id":"synthetic-cmd","peer_id":"synthetic-peer","content_hash":"a"*64,"control_version":1,"expires_at":NOW+120,"text":"SYN-A 3.20%\u6536\uff0c500\u4e07","transport":"oss","business_version":"2.2","source_watermark":0,**changes}
+    return {'kind': 'send_text', 'op': 'send_text', 'account_epoch': 0, "owner_user_id":B.owner_user_id,"account_uid":B.account_uid,"workbench_id":B.workbench_id,"command_id":"synthetic-cmd","peer_id":"synthetic-peer","content_hash":"a"*64,"control_version":1,"expires_at":NOW+120,"text":"SYN-A 3.20%\u6536\uff0c500\u4e07","transport":"oss","business_version":"2.2","source_watermark":0,**changes}
 
 def test_same_queue_is_not_a_production_duplex_transport(tmp_path):
     g=Gateway();client=g.client("up")
@@ -77,7 +78,7 @@ def test_upload_timeout_is_not_retried_on_restart(tmp_path):
     g,s,c=setup(tmp_path);g.lose_upload=True
     with pytest.raises(FileGatewayError):c.publish_event(event())
     count=len(g.calls);assert len(g.queues["up.invalid"])==1
-    restart=FileGatewayTransport(B,g.client("down"),g.client("up"),tmp_path/"collector.db",role="collector",clock=lambda:NOW)
+    restart=ready_collector(FileGatewayTransport(B,g.client("down"),g.client("up"),tmp_path/"collector.db",role="collector",clock=lambda:NOW))
     with pytest.raises(FileGatewayError):restart.flush_events()
     assert len(g.calls)==count and restart.delivery_diagnostics()["upload_unknown"]
 
@@ -113,7 +114,7 @@ def test_collector_executes_once_then_receipt_reaches_service(tmp_path):
     g,s,c=setup(tmp_path);calls=[];ledger=ReceiverLedger(tmp_path/"receiver.db",B,clock=lambda:NOW)
     def native(wire):
         calls.append(wire);return {"status":"sent","evidence":"synthetic-native-ack","native_id":"synthetic-native-ack"}
-    bridge=CollectorBridge(ledger=ledger,adapters={"oss":c},native_send=native,native_reconcile=lambda _: {"status":"unknown","evidence":"synthetic"})
+    bridge=ready_collector(CollectorBridge(ledger=ledger,adapters={"oss":c},native_send=native,native_reconcile=lambda _: {"status":"unknown","evidence":"synthetic"}))
     wire=command();assert s.send(wire)["status"]=="accepted"
     step=bridge.run_once();assert step["processed"]==1 and not step["errors"],step
     answer=s.reconcile(wire);assert answer["status"]=="sent" and answer["native_id"]=="synthetic-native-ack"
@@ -121,7 +122,7 @@ def test_collector_executes_once_then_receipt_reaches_service(tmp_path):
 
 def test_new_native_message_invalidates_old_command_over_new_carrier(tmp_path):
     g,s,c=setup(tmp_path);calls=[];ledger=ReceiverLedger(tmp_path/"receiver.db",B,clock=lambda:NOW)
-    bridge=CollectorBridge(ledger=ledger,adapters={"oss":c},native_send=lambda wire:calls.append(wire),native_reconcile=lambda _:None)
+    bridge=ready_collector(CollectorBridge(ledger=ledger,adapters={"oss":c},native_send=lambda wire:calls.append(wire),native_reconcile=lambda _:None))
     wire=command();s.send(wire);bridge.publish_native(event())
     step=bridge.run_once();assert not calls and step["processed"]==1,step
     rows=s.poll();receipt=next(r for r in rows if r["kind"]=="receipt")

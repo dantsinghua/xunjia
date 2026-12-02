@@ -62,7 +62,7 @@ class QTradeNativePort:
         timeout_seconds: float = 45.0,
         command_factory: Callable[[str, dict[str, Any]], Any] = _qtrade_command,
         execution_permission: Callable[[dict[str, Any]], bool] | None = None,
-        identity_epoch: int | None = None,
+        identity_epoch: int,
     ):
         if not isinstance(binding, Binding):
             raise ValueError("v2 collector binding is required")
@@ -73,7 +73,8 @@ class QTradeNativePort:
         if not legacy_inbox_disabled():
             raise RuntimeError("Refuse native activation while legacy XunjiaInbox is enabled")
         self.binding, self.store, self.bus, self.loop = binding, store, bus, loop
-        self.channel = getattr(binding, "channel", "qidian")
+        self.channel = binding.channel
+        if type(identity_epoch) is not int or identity_epoch<0:raise ValueError("invalid native identity epoch")
         self.identity_epoch = identity_epoch
         self.legacy_inbox_disabled = legacy_inbox_disabled
         self.timeout_seconds = float(timeout_seconds)
@@ -103,8 +104,8 @@ class QTradeNativePort:
         if len(matches) != 1:
             return None
         account = matches[0]
-        identity = getattr(self.store, "native_identity", lambda _: {})(account["id"])
-        if self.identity_epoch is not None and identity.get("epoch", 0) != self.identity_epoch:
+        identity = self.store.native_identity(account["id"])
+        if identity.get("epoch", 0) != self.identity_epoch:
             return None
         return account
 
@@ -178,7 +179,7 @@ class QTradeNativePort:
         account, reason = self._preflight(command)
         if reason is not None:
             return reason
-        identity = getattr(self.store, "native_identity", lambda _: {})(account["id"])
+        identity = self.store.native_identity(account["id"])
         previous = self.store.idem_get(str(account["id"]), command["command_id"])
         if isinstance(previous, dict) and previous.get("identity_epoch", 0) != identity.get("epoch", 0):
             return {"status": "unknown", "evidence": "qtrade-native-identity-epoch-mismatch"}
@@ -187,8 +188,7 @@ class QTradeNativePort:
         except ProtocolError:
             return {"status": "failed", "evidence": "qtrade-invalid-native-session"}
         qcommand = self.command_factory(str(account["id"]), native_command)
-        ledgered = command.get('business_version') == '2.2' or 'account_epoch' in command or callable(self.execution_permission)
-        if ledgered and (not callable(self.execution_permission) or getattr(self.bus,'supports_xunjia_v22_guard',False) is not True):
+        if not callable(self.execution_permission) or getattr(self.bus,'supports_xunjia_v22_guard',False) is not True:
             return {'status':'failed','evidence':'qtrade-v22-native-guard-not-installed'}
         fixed = copy.deepcopy(command)
         expected_args = {'session':self._native_peer(fixed['peer_id']),'text':fixed['text']}
@@ -199,7 +199,7 @@ class QTradeNativePort:
                 and getattr(qcommand,'account_id',None)==str(account['id'])
                 and getattr(qcommand,'op',None)=='send_text' and getattr(qcommand,'args',None)==expected_args
                 and getattr(qcommand,'idempotency_key',None)==fixed['command_id']
-                and (not ledgered or self.execution_permission(copy.deepcopy(fixed)) is True))
+                and self.execution_permission(copy.deepcopy(fixed)) is True)
         # Every command this port submits carries its guard; the Bus refuses a xunjia command without one.
         qcommand._xunjia_native_guard = permitted
         # This call must not share the event loop thread. No resend on timeout:
@@ -242,7 +242,7 @@ class QTradeNativePort:
         account = self._account()
         if not account:
             return {"status": "unknown", "evidence": "qtrade-account-identity-not-resolved"}
-        identity = getattr(self.store, "native_identity", lambda _: {})(account["id"])
+        identity = self.store.native_identity(account["id"])
         previous = getattr(self.store, "get_command", lambda _: None)
         # Read-only: never use bus.submit (even with the same idempotency key).
         row = self.store.idem_get(str(account["id"]), command["command_id"])
@@ -295,7 +295,7 @@ class QTradeNativePort:
         account = self._account()
         if not account or row.get("account_id") != account["id"] or row.get("channel", self.channel) != self.channel:
             raise ProtocolError("QTrade record belongs to another account")
-        identity = getattr(self.store, "native_identity", lambda _: {})(account["id"])
+        identity = self.store.native_identity(account["id"])
         if (row.get("native_account_uid", self.binding.account_uid) != self.binding.account_uid
                 or row.get("identity_epoch", 0) != identity.get("epoch", 0)
                 or (identity.get("epoch", 0) and row.get("source_seq", 0) <= identity.get("outbox_seq", 0))):

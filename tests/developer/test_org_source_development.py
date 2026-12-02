@@ -1,7 +1,6 @@
 """Developer checks for the delivered account-bound organization source and host."""
 import asyncio
-import importlib
-import importlib.util
+from tests.collector_source_support import collector_module
 import json
 from pathlib import Path
 import sqlite3
@@ -12,17 +11,7 @@ from relay.file_gateway import GatewayAuth
 from relay.gateway_paths import InstitutionKeys, ORGANIZATION_PATH
 from relay.protocol import Codec
 
-ROOT = Path(__file__).resolve().parents[2]
-MIRROR = ROOT / 'deploy/collector-qtrade-v22/source/src/qtrade_agent'
-
-
-def load(name, relative):
-    spec = importlib.util.spec_from_file_location(name, MIRROR / relative)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-ORG = load('org_source_development', 'adapters/qidian/org.py')
+ORG = collector_module("adapters.qidian.org")
 
 
 def fixtures(tmp_path, *, empty=False):
@@ -97,7 +86,7 @@ def test_reader_rejects_wrong_scope_missing_key_or_schema_without_returning_fake
 
 
 # Import only the reference package's publisher and receiver core; no complete collector is installed.
-INSTITUTION = importlib.import_module('deploy.collector-qtrade-v22.source.src.qtrade_agent.ossbox.institution')
+INSTITUTION = collector_module("ossbox.institution")
 
 
 @pytest.fixture
@@ -119,17 +108,20 @@ def publisher_chain(tmp_path):
         data_dir=tmp_path, legacy_inbox_disabled=lambda: True,
         friends_provider=lambda row: [{'uin': 'friend', 'name': 'Synthetic friend'}],
         organization_provider=reader, clock=lambda: now[0], client_factory=Client)
-    instance.active = True
+    from server.receiver_ledger import account_lock
+    lease = account_lock(instance.root / 'collector-worker', keys.binding(instance.workbench, 'directory'), blocking=False)
     def publications():
         codec = Codec(keys.binding('org-wb', 'organization'), clock=lambda: now[0])
         return [codec.unpack(blob) for path, _, blob in uploaded if path == ORGANIZATION_PATH]
-    try:
-        yield SimpleNamespace(host=instance, now=now, uploaded=uploaded, publications=publications,
-                              source=source, config=cfg, key=key, org=tmp_path/'100001-org.db',
-                              people=tmp_path/'100001-org-member.db')
-    finally:
-        instance.active = False
-        loop.close()
+    with lease:
+        instance._lease = lease
+        instance.active = True
+        try:
+            yield SimpleNamespace(host=instance, now=now, uploaded=uploaded, publications=publications, source=source, config=cfg, key=key, org=tmp_path / '100001-org.db', people=tmp_path / '100001-org-member.db')
+        finally:
+            instance._lease = None
+            instance.active = False
+            loop.close()
 
 
 def test_current_provider_reads_real_org_and_publisher_signs_without_mutating_sources(publisher_chain):
@@ -164,6 +156,11 @@ def test_current_provider_failure_preserves_previous_signed_org_and_timestamp(pu
     [previous] = s.publications()
     stamp = s.host.publisher.last('organization:organization')
     previous_uploads = [item for item in s.uploaded if item[0] == ORGANIZATION_PATH]
+    import re
+    previous_packets=s.publications()
+    success=previous_packets[-1]['payload']
+    provider=s.host.organization_provider
+    original_files=[(path,path.read_bytes()) for path in (s.config,s.org) if hasattr(path,'is_file') and path.is_file()]
     if failure == 'unreported':
         s.config.write_text(json.dumps({'account_uid': '100001'}))
     elif failure == 'bad-data':
@@ -174,11 +171,28 @@ def test_current_provider_failure_preserves_previous_signed_org_and_timestamp(pu
     s.now[0] += 60
     s.host.publisher.request_sync('100001', True)
     s.host.metadata_once()
-    assert s.publications() == [previous]
-    assert [item for item in s.uploaded if item[0] == ORGANIZATION_PATH] == previous_uploads
+    records=s.publications()
+    assert records[:-1]==previous_packets
+    assert ([item for item in s.uploaded if item[0] == ORGANIZATION_PATH])[:-1]==previous_uploads
+    error=records[-1]['payload']
+    assert set(error)=={'contract','op','state','error_code','revision','updated_at'}
+    assert error['op']=='organization' and error['state'] in ('error','unreported')
+    assert error['error_code'] in s.host.errors.values()
+    assert re.fullmatch(r'(?:ORG_[A-Z0-9_]{1,75}|ORGANIZATION_REFRESH_FAILED)',error['error_code'])
+    assert error['revision']>success['revision'] and error['updated_at']>=stamp
     assert s.host.publisher.last('organization:organization') == stamp
     assert 'contacts:100001' in s.host.errors and 'synthetic-private-detail' not in json.dumps(s.host.errors)
     assert len(s.host.publisher.pending_sync()) == 1
+    # A subsequent successful read completes the exact request left pending by the error.
+    for path, raw in original_files:
+        path.write_bytes(raw)
+    s.host.organization_provider=provider
+    s.now[0]+=61
+    s.host.metadata_once()
+    restored=s.publications()[-1]['payload']
+    assert restored['state']=='ready' and restored['org']==success['org']
+    assert s.host.publisher.last('organization:organization')>stamp
+    assert not s.host.publisher.pending_sync()
 
 
 def test_current_oversize_org_preserves_last_publication_and_private_contacts(publisher_chain):

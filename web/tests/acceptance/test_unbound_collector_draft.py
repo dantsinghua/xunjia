@@ -36,7 +36,7 @@ def unbound(ui):
             fulfill(r, {'contract': 'its-relay-path-v1', 'offline_seconds': 60,
                         'selected': state['selected'], 'workbenches': state['workbenches']})
         elif path == '/api/im/mq-config':
-            fulfill(r, {'editable': True, 'configured': True, 'applied': True, 'backend': 'file_gateway',
+            fulfill(r, {'can_manage':True,'editable': True, 'configured': True, 'applied': True, 'backend': 'file_gateway',
                         'base_url': 'https://relay.synthetic.invalid', 'credentials_set': True,
                         'revision': 'synthetic-new-config', 'account_uid': '', 'workbench_id': '', 'note': ''})
         elif path == '/api/im/links':

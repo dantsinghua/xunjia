@@ -33,11 +33,18 @@ class ChannelAdmission:
                 return {'ready':False,'code':'CONNECTION_NOT_READY','hint':'通道不可用：连接配置尚未加载，本次未提交'}
             adapter=inst.current_adapter(owner)
             if adapter is None:return {'ready':False,'code':'BINDING_NOT_READY','hint':'通道不可用：请保存当前工作台与企点号选择，本次未提交'}
-            channel=inst.availability(binding['workbench_id'],binding['account_uid'])
+            channel=inst.availability(binding['workbench_id'],binding['account_uid'],
+                                      **({'owner':owner} if hasattr(inst,'claims') else {}))
             if not channel['ready']:
                 return {**channel,'hint':'通道不可用：'+channel['hint']+'；本次未提交'}
+            claim=getattr(adapter,'claim_record',{})
+            if hasattr(adapter,'managed_claim') and not inst.claims.permits_adapter(adapter):
+                if claim.get('state') in ('conflict','released','occupied'):
+                    return {'ready':False,'code':'ACCOUNT_CLAIM_CONFLICT','hint':'企点号的占用尚未确认，请在账号设置查看采集端裁决'}
+                return {'ready':False,'code':'ACCOUNT_CLAIM_PENDING','hint':'采集端尚未确认当前用户占用此企点号，请在账号设置保存原号以续接'}
             if not adapter.context_ready:
-                return {'ready':False,'code':'CONTEXT_NOT_READY','hint':'通道不可用：新账号会话尚未接通，本次未提交'}
+                renewal = '，仍需采集端确认本次中转凭据' if getattr(adapter, 'transport_renewal_pending', False) else ''
+                return {'ready':False,'code':'CONTEXT_NOT_READY','hint':f'通道不可用：已选企点号在线，当前发送会话尚未确认{renewal}，本次未提交'}
         elif self.transport is None:
             return {'ready':False,'code':'TRANSPORT_NOT_CONFIGURED','hint':'通道不可用：尚未配置收发通道，本次未提交'}
         return {'ready':True,'code':'READY','hint':'收发后台已运行'}

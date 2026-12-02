@@ -1,0 +1,16 @@
+{
+  "checked_at": "2026-10-22T00:10:51.420095+08:00",
+  "status": "candidate_implemented_real_upload_blocked_not_release_ready",
+  "result": "/home/anlin/.local/state/its-relay-implementation-20261021/continuation-2252/RESULT.json",
+  "source_manifest": "/home/anlin/.local/state/its-relay-implementation-20261021/continuation-2252/CHANGE-MANIFEST.json",
+  "remaining": [
+    "Resolve real its-relay upload HTTP502; tiny txt/bin also fail, not just history or media size",
+    "Validate actual Qidian image/file message encodings and original bytes; current seven-day native DB has text only; unsupported metadata remains explicit",
+    "Complete old UNKNOWN lineage/carryover and controlled same-version activation; backups alone are not migration",
+    "Real forced-kick/recovery and cross-gateway Dify/native receipt E2E not exercised",
+    "WinAgent stopped-service UAC acceptance/refusal and default installed launcher not exercised",
+    "Existing legacy-contract red tests and full release/installer acceptance not completed",
+    "Complete sender-side replay/media-spool retention audit; receiver archive GC is implemented, old UNKNOWN and its evidence must not be removed"
+  ],
+  "candidate_installed": false
+}

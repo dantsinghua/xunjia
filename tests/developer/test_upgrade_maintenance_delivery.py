@@ -1,3 +1,4 @@
+from server.upgrade_log_outbox import report_status
 import json
 import os
 import time
@@ -40,7 +41,7 @@ def test_uncertain_upload_is_fenced_to_its_terminal_generation(tmp_path):
     done['state']='uploaded'
     outbox.finish(store,job,done)
     outbox.finish(store,job,uncertain)
-    assert store.get('log_delivery:'+job)['sha256']==done['sha256']
+    assert report_status(store,job)['sha256']==done['sha256']
 
 
 def test_frozen_report_preserves_tail_across_detach_and_recovery(tmp_path,monkeypatch):
@@ -74,7 +75,7 @@ def test_busy_network_upload_releases_operation_lock_and_deduplicates(tmp_path,m
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
     from types import SimpleNamespace
-    from deploy import upgrade_log_return
+    from server.upgrade_automation import upload_log
     from relay import file_gateway_connection
     from relay.file_gateway import GatewayAuth
     from server.upgrade_automation import scan_logs
@@ -96,14 +97,14 @@ def test_busy_network_upload_releases_operation_lock_and_deduplicates(tmp_path,m
             assert finish.wait(5)
     monkeypatch.setattr(file_gateway_connection,'connection_client',lambda *a,**k:Gateway())
     with ThreadPoolExecutor(max_workers=1) as pool:
-        worker=pool.submit(upgrade_log_return.run,tmp_path,job)
+        worker=pool.submit(upload_log,tmp_path,job)
         try:
             assert started.wait(5)
             with store.lock():pass
             scan_logs(SimpleNamespace(prefix=tmp_path,store=lambda:store))
         finally:finish.set()
         worker.result(timeout=5)
-    assert len(deliveries)==1 and store.get('log_delivery:'+job)['state']=='uploaded'
+    assert len(deliveries)==1 and report_status(store,job)['state']=='uploaded'
 
 
 def test_empty_terminal_notice_repaired_by_log_scan_without_upload(tmp_path):
@@ -117,7 +118,7 @@ def test_empty_terminal_notice_repaired_by_log_scan_without_upload(tmp_path):
     scan_logs(control);scan_logs(control)
     with store.db() as db:
         count=db.execute('SELECT COUNT(*) FROM upgrade_event WHERE job_id=? AND code=?',(job,'UPGRADE_QUEUE_EMPTY')).fetchone()[0]
-    assert count==1 and store.get(key) is None and store.get('log_delivery:'+job) is None
+    assert count==1 and store.get(key) is None and report_status(store,job)=={'state':'pending'}
 
 
 def expired_partial(prefix):
@@ -182,3 +183,17 @@ def test_quarantine_rechecks_contents_references_and_deployments(tmp_path,monkey
     else:
         assert (path/'item').read_text()==('changed' if change=='tree' else 'original')
         assert not quarantined[0].exists()
+
+
+@pytest.mark.parametrize('status', ['uploaded', 'sending', 'unknown'])
+def test_historical_delivery_cannot_authorize_upload_or_claim_current_success(tmp_path, status):
+    from server.upgrade_log_outbox import claim, freeze_report
+    store, job = job_store(tmp_path, 'succeeded')
+    old = {'state':status,'sha256':'c'*64,'at':1}
+    store.set('log_delivery:'+job,old)
+    expected={'state':'unknown','code':'PREVIOUS_LOG_CONTENT_UNCONFIRMED'}
+    assert report_status(store,job)==expected
+    generation=freeze_report(store,job)
+    delivery,bytes_to_send=claim(store,job,generation,'xjup_test_logs')
+    assert bytes_to_send is None and delivery['state']=='unknown' and delivery['code']==expected['code']
+    assert report_status(store,job)==expected and store.get('log_delivery:'+job)==old

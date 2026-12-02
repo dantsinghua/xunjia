@@ -1,4 +1,5 @@
 """Synthetic service-side renewal checks; no relay or real credential is used."""
+from tests.tls_material import ready_collector
 import hashlib
 import json
 import threading
@@ -198,24 +199,29 @@ def test_signed_renewal_roundtrip_reuses_physical_ledger_and_freezes_old_attempt
     monkeypatch.setattr(client,'upload',upload)
     monkeypatch.setattr(client,'download',lambda c:mail[c.path].popleft() if mail[c.path] else None,raising=False)
     # Load the exact Windows candidate handler, with real wire and receiver objects.
-    name='synthetic_qtrade_renewal_ossbox'
-    package=ModuleType(name)
-    package.__path__=[str(Path(__file__).resolve().parents[2]/'deploy/collector-qtrade-v22/source/src/qtrade_agent/ossbox')]
-    monkeypatch.setitem(sys.modules,name,package)
-    host_class=importlib.import_module(name+'.institution').InstitutionCollectorHost
+    from tests.collector_source_support import collector_module
+    host_class = collector_module("ossbox.institution").InstitutionCollectorHost
     collected=[]
     paths=account_paths('wb','uid-a')
     def reopen():
         binding=runtime.keys.binding('wb','uid-a')
-        publication=InstitutionTransport(binding,runtime.client(paths['downlink_path']),runtime.client(paths['uplink_path']),
-            tmp_path/'publication.sqlite3',role='collector',institution_owner=runtime.keys.owner_id)
+        publication=ready_collector(InstitutionTransport(binding,runtime.client(paths['downlink_path']),runtime.client(paths['uplink_path']),
+            tmp_path/'publication.sqlite3',role='collector',institution_owner=runtime.keys.owner_id))
         ledger=ReceiverLedger(tmp_path/'receiver.sqlite3',binding)
         host=SimpleNamespace(hosts={('slot','uid-a'):SimpleNamespace(ledger=ledger,bridge=SimpleNamespace(adapters={'oss':publication}))},
             publisher=SimpleNamespace(request_sync=lambda *args:None),
             loop=SimpleNamespace(call_soon_threadsafe=lambda cb:cb()),_contacts_wake=SimpleNamespace(set=lambda:None))
         def receive(data):
             collected.append(dict(data['payload']))
-            host_class._sync_request(host,'uid-a',data)
+            from server.receiver_ledger import account_lock
+            pair,worker=next(iter(host.hosts.items()))
+            worker._active=True
+            lease=account_lock(tmp_path/"collector-generation",binding,blocking=False)
+            host._running=lambda current: host.active and host._lease is current
+            with lease:
+                host.active=True; host._lease=lease
+                try: host_class._sync_request(host,lease,pair,worker,data)
+                finally: host.active=False; host._lease=None
         publication.manifest_handler=receive
         return publication,ledger
 
@@ -300,7 +306,7 @@ def test_external_renewal_reconciles_once_and_survives_restart(setup_runtime):
 
 
 @pytest.mark.parametrize('proof',[True,False])
-def test_legacy_startup_requires_matching_signed_wire_evidence(setup_runtime,proof):
+def test_binding_without_current_key_tags_requires_a_fresh_challenge(setup_runtime,proof):
     runtime,store,_,_=setup_runtime
     old=runtime.current_adapter('a')
     if proof:
@@ -313,10 +319,10 @@ def test_legacy_startup_requires_matching_signed_wire_evidence(setup_runtime,pro
     changed.background_enabled=False
     changed.restore()
     adapter=changed.current_adapter('a')
-    assert adapter is not None and adapter.context_ready==proof
-    assert adapter.transport_renewal_pending!=proof
+    assert adapter is not None and not adapter.context_ready
+    assert adapter.transport_renewal_pending and adapter.wire_epoch
     assert store.binding_for('a')['version']==4
-    assert states(store)[0][0]==('PENDING' if proof else 'UNKNOWN')
+    assert states(store)[0][0]=='UNKNOWN'
 
 
 @pytest.mark.parametrize('field',['client_cert_file','client_key_file','ca_file'])

@@ -34,11 +34,11 @@ for(const initialPrivate of [false,true])test('DPR06 current historical page han
       const history=cursor==='10';
       const data=history?[sibling,revoked]:[row];
       return response({ok:true,data,total:mode===initialPrivate?3:2,hasMore:!history,nextBefore:history?8:10,
-        nextUni:data[data.length-1].bondUniCode,privateCombined:mode,quoteConfigRevision:revision});
+        nextUni:data[data.length-1].bondUniCode,source:mode?'public_with_private_qt':'public',privateCombined:mode,quoteConfigRevision:revision});
     }
     if(url.pathname==='/api/bonds/resolve'){
       resolveStarted();await new Promise<void>(done=>{finishReview=done});
-      return response({ok:true,data:[row,sibling],privateCombined:mode,quoteConfigRevision:revision});
+      return response({ok:true,data:[row,sibling],source:mode?'public_with_private_qt':'public',privateCombined:mode,quoteConfigRevision:revision});
     }
     return response({ok:true,data:{items:[]}});
   };
@@ -72,7 +72,7 @@ test('DPR06 equal public flow version still applies a newly enabled private proj
     const path=new URL(String(u),'http://localhost').pathname;
     if(path==='/api/bonds' || path==='/api/bonds/resolve')return response({
       ok:true,data:[enabled?{...base,ob:1.8,obs:'QT'}:base],total:1,hasMore:false,
-      nextBefore:10,nextUni:base.bondUniCode,privateCombined:enabled,quoteConfigRevision:enabled?'enabled':'initial'});
+      nextBefore:10,nextUni:base.bondUniCode,source:enabled?'public_with_private_qt':'public',privateCombined:enabled,quoteConfigRevision:enabled?'enabled':'initial'});
     return response({ok:true,data:{items:[]}});
   };
   const page=setup();await page.loadFirst();enabled=true;

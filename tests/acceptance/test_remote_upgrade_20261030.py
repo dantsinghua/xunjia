@@ -45,7 +45,12 @@ def signing():
     private = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                 serialization.NoEncryption())
     public = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
-    source = ('CAPSULE = ' + repr({'schema': 1, 'build_id': TARGET, 'baselines': {'c' * 64: BASE}}) + '\n').encode()
+    from pathlib import Path
+    import hashlib
+    repo=Path(__file__).resolve().parents[2]
+    files={name:hashlib.sha256((repo/name).read_bytes()).hexdigest() for name in ('deploy/install_upgrade_control.py', 'deploy/remote_upgrade.py', 'deploy/upgrade_daemon.py', 'deploy/control_bootstrap.py', 'deploy/mount_bootstrap.py')}
+    source = ('CAPSULE = ' + repr({'independent_upgrade_control':True,'files':files,'schema': 1, 'build_id': TARGET, 'baselines': {'c' * 64: BASE}}) + '\n').encode()
+    source += b"\nPAYLOAD = {}\n"
     return SimpleNamespace(key=key, private=private, public=public, source=source)
 
 
@@ -227,7 +232,7 @@ def test_job_is_durable_before_independent_systemd_submission(installation, monk
         assert argv[0] == '/usr/bin/systemd-run'
         assert '--unit=xunjia-upgrade-' + persisted['id'] in argv
         assert '--property=Type=simple' in argv
-        assert str(installation.app / 'deploy/remote_upgrade.py') in argv
+        assert str(installation.prefix/"control/current/deploy/remote_upgrade.py") in argv
         assert kwargs.get('shell', False) is False
         calls.append(argv)
         return SimpleNamespace(returncode=0)
@@ -260,12 +265,12 @@ def test_uncertain_systemd_submission_stays_non_retryable(installation, monkeypa
     with pytest.raises(ValueError): installation.ctl.start('operator')
 
 
-def test_abandoned_job_is_marked_unknown_but_live_locked_worker_is_not(installation, monkeypatch):
+def test_status_is_read_only_and_never_infers_outcome_from_missing_old_worker(installation, monkeypatch):
     job(installation, 'installing')
     monkeypatch.setattr(control_module.time, 'time', lambda: NOW + 100)
     with installation.store.lock():
         assert installation.ctl.status('operator')['job']['state'] == 'installing'
-    assert installation.ctl.status('operator')['job']['state'] == 'unknown'
+    assert installation.ctl.status('operator')['job']['state'] == 'installing'
 
 
 @pytest.mark.parametrize('damage', ['public_mode', 'symlink', 'business_queue'])
@@ -639,7 +644,7 @@ def api_client(installation, monkeypatch, tmp_path):
     monkeypatch.setattr(control_module, 'UpgradeControl', lambda: installation.ctl)
     app = create_app(database_url='sqlite:///' + str(tmp_path / 'business.db'), enable_background=False,
                      auth_config=AuthConfig(sso_secret='synthetic-portal', session_secret='synthetic-session-secret-long-enough',
-                                            clock=lambda: NOW))
+                                            clock=lambda: NOW, state_dir=str(tmp_path / "state")))
     token = app.state.auth.issue_token(AuthUser('operator', 'Synthetic Operator'))
     with TestClient(app) as business:
         assert business.get('/api/system/upgrade', headers={'Authorization': 'Bearer ' + token}).status_code == 404

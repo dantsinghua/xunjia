@@ -8,7 +8,7 @@
 | 入口 | 数据库 | Nginx | systemd |
 |---|---|---|---|
 | `01-install.sh --apply`（全量保留数据） | 不执行 DDL | 不改 | 写入并启用 `/etc/systemd/system/xunjia-upgrade-control.service`（升级控制面）；业务单元不改写 |
-| 增量 `upgrade.py --apply` / 页面升级 | 胶囊签名清单声明的迁移会在停服边界自动执行：`xj2_message.reply_json` 补列、问答历史 4 张表建表与 SQLite 历史导入、006 物理会话索引、007（新建 `xj2_inbound_quarantine` 表，幂等创建 `xj2_message(target_id)`、`xj2_audit(owner_id,kind,entity_id)`、`xj2_command(state,expires_at)`、`xj2_session_reset(state,created_at)` 等索引，删除冗余索引 `idx_xj2_quote_current`、`idx_xj2_reply_job`），以及已有 `qb_live_best_quote` 的两个行情索引；执行前保存 `SHOW CREATE TABLE` 证据，详见文末「增量升级的数据库迁移」 | 改写 `/etc/nginx/conf.d/njcb.conf`（只插入一行 include）、写入 `/etc/nginx/conf.d/xunjia-map.conf` 与 `/etc/nginx/xunjia-locations.conf`，`nginx -t` 后 reload；失败按备份逐字节还原 | 同上安装/重启升级控制面；启动临时单元 `xunjia-upgrade-*.service` |
+| 增量 `upgrade.py --apply` / 页面升级 | 胶囊签名清单声明的迁移会在停服边界自动执行：`xj2_message.reply_json` 补列、问答历史 4 张业务表建表（保留旧 SQLite 档案，不自动导入）、006 物理会话索引、007（新建 `xj2_inbound_quarantine` 表，幂等创建 `xj2_message(target_id)`、`xj2_audit(owner_id,kind,entity_id)`、`xj2_command(state,expires_at)`、`xj2_session_reset(state,created_at)` 等索引，删除冗余索引 `idx_xj2_quote_current`、`idx_xj2_reply_job`），以及已有 `qb_live_best_quote` 的两个行情索引；执行前保存 `SHOW CREATE TABLE` 证据，详见文末「增量升级的数据库迁移」 | 改写 `/etc/nginx/conf.d/njcb.conf`（只插入一行 include）、写入 `/etc/nginx/conf.d/xunjia-map.conf` 与 `/etc/nginx/xunjia-locations.conf`，`nginx -t` 后 reload；失败按备份逐字节还原 | 同上安装/重启升级控制面；启动临时单元 `xunjia-upgrade-*.service` |
 | `07-fresh-install.sh --apply` | DROP 并重建 `xunjia_business` 全部对象 | 同增量 | 写入并启用 `xunjia-agent.service` 与控制面单元 |
 
 后台生命周期按模板开启；外发仍需选定企点账号、完成通道握手并获得业务授权。
@@ -23,7 +23,6 @@
       venv -> current/venv
       releases/<release-id>/app/
       releases/<release-id>/venv/
-      backups/<id>/                      首次迁移旧目录时的原件
       deployments/<id>.json              不含密钥的持久化操作记录
       .xunjia-deploy.lock                 安装、回滚、恢复共用进程锁
 首次升级旧布局会完整合并旧 app/config/ 到 PREFIX/config/，包括引用的 JSON 和证书。
@@ -102,7 +101,7 @@ CREATE TABLE IF NOT EXISTS 不是旧表迁移，数据库升级另行审查。
 - 标准部署默认 `XUNJIA_RUN_BACKGROUND=1`，启动入站、分析、派发和对账；有效授权指令通过用户暂停状态、有效期、水位和去重检查后派发，不另设真实发送开关。需要暂停时使用工作台现有暂停功能。
 - 构建共享包执行 `python3 scripts/build_collector_runtime.py --output <fresh-dir> --wheelhouse <local-build-wheels>`；完整包和增量构建均可传入 `--collector-wheel <本次生成的wheel路径>`，文件名见同目录 `collector-runtime-manifest.json` 的 `wheel` 字段。增量构建省略此参数时会核对保留版本的 wheel 与当前源码是否一致。输出目录必须为本次新目录，构建依赖来自指定本地 wheelhouse；打包会核 wheel 与本版清单内的共享源码逐文件一致。
 - QTrade必须部署匹配的完整冻结应用，在其**专用Python环境**离线安装发行包 `VERSION.json` 的 `collector_runtime` 字段指定的 wheel；安装前检查 `pip show xunjia-collector-runtime`，安装后检查 `pip check` 和模块路径。不能在其他服务的共用Python环境中覆盖同名 server/relay 包。该 wheel 不含Web服务、现场密钥或运行数据。
-- 当前宿主由采集端自有 `CollectorReportingSettings` 自动装配唯一 `InstitutionCollectorHost`，有效授权指令经原生守卫交给绑定账号；不得以旧环境开关启用另一套 factory。参考闭包及精确文件 hash 见 `deploy/collector-qtrade-v22/README.md`、`deploy/collector-qtrade-v22/manifest.json`，其中 `deploy/collector-qtrade-v22/source/src/qtrade_agent/app.py`、`deploy/collector-qtrade-v22/source/src/qtrade_agent/ossbox/collector_settings.py`、`deploy/collector-qtrade-v22/source/src/qtrade_agent/ossbox/institution.py` 展示现役接线；该子集不能覆盖安装为完整应用。
+- Windows 完整采集端使用匹配的共享运行包，并从 `deploy/collector-qtrade-v22/collector-current.patch` 合并停机、续期增量。目标基线、各文件摘要与验收说明见同目录 `manifest.json` 和 `README.md`。账号、组织、引用、回放及原生收发沿用上游业务实现。
 - 机构目录/组织及按工作台、channel、UID派生的账号队列 path 均内置；采集端和询价端不填写远端文件路径或两方向 URL。询价UI只选择企点，微信目录/消息交由南银采集消费。
 - wheel离线安装及合成跨仓通过不等于完整QTrade安装EXE、真实文件通道或IM已验收。上线前仍需在指定测试对手范围核真实native ACK；传输 accepted/pending 始终不算已发。
 
@@ -134,27 +133,9 @@ CREATE TABLE IF NOT EXISTS 不是旧表迁移，数据库升级另行审查。
 
 
 
-## 2026-10-29：保留数据的引用回复升级
+## 引用回复字段
 
-`reply_json` 是 R6-117 新增的可空列，不改变其它表、索引和原有消息。
-制作跨版本增量包时，构建器默认仍拒绝任何 schema 改动；仅在明确使用
-`--allow-optional-reply-migration` 且新旧 schema/生成器差异恰好为该列、
-004 仅包含规定的 ADD COLUMN 语句时允许出包。该开关不执行数据库操作。
-
-现场增量 `upgrade.py --check` 与 `--apply` 会列出 `optional_database_migrations`。
-升级脚本保留现有数据库、配置、游标及 UNKNOWN 账本；`automatic: false` 的可选迁移不自动执行，
-胶囊声明 `automatic_*_migration` 的附加迁移会在停服边界自动执行（见文首表格）。
-不能改用 `fresh-install --apply`，后者是有意清库的全新安装入口。
-
-启用引用回复持久化前，由 DBA 在核实的询价业务库中先保存备份和
-`SHOW CREATE TABLE xj2_message`，再查询 `INFORMATION_SCHEMA.COLUMNS`。
-仅当 `reply_json` 不存在时执行 `sql/oceanbase/004_message_reply.sql`；
-核对其类型为 LONGTEXT、允许 NULL。列已存在且正确时不重复执行。
-旧 SQLite 测试库对应 `ALTER TABLE xj2_message ADD COLUMN reply_json TEXT;`。
-补列后需重启专用询价服务，使进程刷新列存在性缓存；可将此动作安排在本次升级重启之前。
-不补列时原有消息继续处理，但不保存新的引用上下文，健康接口带
-`OPTIONAL_COLUMN_MISSING:xj2_message.reply_json` 警告，不能宣称该功能已经完整启用。
-引用报价不是对手当轮新报价，不得将引用原文直接升级为新价格/数量授权。
+现行消息表必须有可空的 `xj2_message.reply_json` 列。缺列会导致就绪检查失败，应用不会继续写入丢失引用上下文的消息。只有经过审查并声明自动迁移的签名增量包可以在安装边界补列。`upgrade.py --check` 可核对 `database_migrations`；若由 DBA 单独补列，应先核实目标库、备份与原表定义，再执行 `sql/oceanbase/004_message_reply.sql` 并核对列类型。引用原文仍只作为证据，不构成新报价或新授权。
 
 ## Dify 配置维护
 
@@ -183,15 +164,7 @@ A/B 两阶段分别组合文件覆盖与环境默认值。只编辑一个阶段�
 
 07 全新安装会预建无登录权限的专用系统账号和同名组 `xunjia`，以该 UID 的真实启动预检检查代码、运行目录和连接材料，再执行数据库变更。独立升级控制器使用 root，业务服务只在受控目录写入，无法打开特权控制目录和升级账本。行情设置经只允许业务 UID 访问的本机套接字借用已共享锁定的只读描述符，上传或改写配置期间依然与升级互斥。
 
-从旧的 root 业务单元进行保留数据更新时，先在维护窗口运行以下命令。使用从独立可信渠道取得并核验的新版完整目标目录，`PREFIX` 是原站点目录。本步骤只把授权绑定到已安装旧版本、目标版本、专用服务和旧单元摘要，此时业务仍可运行。
-
-```sh
-sudo /usr/bin/python3 -I -B "$BUNDLE/deploy/business_access.py" "$PREFIX" --authorize-existing "$BUNDLE"
-```
-
-然后按原发布入口应用对应的已签名增量更新；旧控制引导字节变化仍需发布时明确签署旧、新摘要。安装器在业务真正停止后改写原专属单元，再迁属已核实的业务配置、默认机构连接与证书、认证账本、行情及 QA 状态和 SQLite 辅助文件。外部共享目录和凭据必须在停服前已授予该 UID 对应的访问权限，安装器不接管其所有权。授权记录失配会阻止更新。首次切换专用 UID 失败时保留 `RECOVERY_REQUIRED`，不得将旧程序重新以 root 启动。保留数据更新不执行 07 的删库操作。
-
-增量发布器 `scripts/build_verified_update.py` 的 `--rollback-compatible-build <build-id>` 可重复指定已验证能操作迁移后数据库的旧版本，且必须属于本次已验证输入。新版本不会继承参考包的兼容名单。在数据库迁移前记下回退依据，安装失败或重启后无法证明兼容时保持停服并保留证据。
+在线更新只接受现行布局：应用和虚拟环境通过 `current` 指向 `releases`，业务单元使用专用账号 `xunjia`，升级由独立控制器处理。检测到平铺的旧目录或 root 业务单元时，预检在停服和写入前终止，不会自动迁移目录或重启旧服务。请在独立位置准备并验收现行部署，按现场数据保护计划切换；全新重装可能重建数据库，不是修复预检失败的重试手段。
 
 ### 安装进程停止未确认的任务
 `INSTALLER_STOP_NOT_CONFIRMED` 等 `INSTALLER_*` 码不再永久阻塞：控制面后台在原 worker 单元静止后先重试停止 `xunjia-upgrade-apply-<id>`，两个单元均确认静止后执行原版本恢复；页面"恢复当前任务"可用。`enable_remote_upgrade.py --resolve-job` 同时核对 `xunjia-upgrade-<id>` 与 `xunjia-upgrade-apply-<id>` 两个单元。
@@ -206,7 +179,7 @@ sudo /usr/bin/python3 -I -B "$BUNDLE/deploy/business_access.py" "$PREFIX" --auth
 - 冻结引导：`control/bootstrap.py` 与 `control/bootstrap_lib/*` 只在签名胶囊带 `control_authorization` 且列出"现场已装摘要→新摘要"时替换（`build_incremental.py --authorize-control-bootstrap`，评审后显式使用），替换前写入激活日志并把旧字节存入 `control/bootstrap-previous/`，激活失败时逐字节还原。本版引导变更：supervisor 子进程崩溃指数退避（最长60秒）、`activation.json` 损坏时报告 `CONTROL_ACTIVATION_JOURNAL_INVALID` 而不是反复重启、路由复核使用激活时记录的门户 Host；冻结 mount 助手去掉不可达的命令行入口（含写死的 `/home/xunjia` 与 158.188.1.200）。因此本版构建给已有控制面的胶囊必须带 `--authorize-control-bootstrap`，否则构建期返回 `CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED`。控制面依赖（`requirements.lock`）变化仍会被拒绝（`CONTROL_DEPENDENCIES_CHANGED_REVIEW_REQUIRED`），需按维护窗口人工重建 `control/venv`。
 
 ### 每日自动升级默认开启
-上海时间每日零点自动升级默认开启。升级时恢复此前由 v2 迁移自动写入的系统关闭值，保留操作员主动保存的关闭或开启选择。领取前仍按实际通道核对权限和时间窗口。
+每日北京时间 19:00 自动检查并升级，领取窗口在 19:10 关闭。默认开启，已有设置按实际开关执行。同一个上海自然日只登记一次自动任务，当天改版前已登记的任务也计入。启动服务和启用通道均保留原开关。领取前会核对实际通道、权限和时间窗口。
 
 ### 诊断权限与状态字段
 `GET /api/system/upgrade/<任务>/diagnostics` 与 `/log` 只对升级操作员开放；升级通道配置不可读时仅任务提交人可读。状态接口新增布尔字段 `can_operate`；非操作员不再返回 `blockers`、带任务号的提示、恢复明细和错误码后缀。
@@ -221,20 +194,32 @@ sudo /usr/bin/python3 -I -B "$BUNDLE/deploy/business_access.py" "$PREFIX" --auth
 - 行情库索引：`xunjia_business` 中已有 `qb_live_best_quote` 表时，幂等补建 `idx_bond_cnbd_time (bond_uni_code, cnbd_date, update_time)` 与 `idx_update_time (update_time)`（按 `information_schema` 精确核对列序，不执行 `collector/migrate_qb_live_indexes.sql` 内的过程式语句）；无该表返回 `NOT_APPLICABLE`。行情表放在其他库的现场，由 DBA 在该库手工执行 `collector/migrate_qb_live_indexes.sql`（幂等）。
 - 全新部署 `07-fresh-install` 直接按 `server/negotiation/schema.py` 建出 17 张 `xj2_*` 表与上述新索引，不含两个已删除索引；行情表按 `collector/schema_qb_live.sql` 带新索引创建。
 - `sql/oceanbase/005_qa_history.sql` 不再写死库名：升级器连接后 `select_db` 并核对 `DATABASE()` 为 `xunjia_business` 才执行，实际语句仍限定到该库，问答历史日志的 DDL 摘要不变。手工执行时先选中该库。
-- 时长预算：007 按两个迁移单位计入安装单元超时，行情索引按一个单位。由旧版控制面启动的本次升级仍按旧控制面的预算计时；大表建索引耗时较长时请安排在维护窗口。
+- 时长预算：007 按两个迁移单位计入安装单元超时，行情索引按一个单位。大表建索引耗时较长时请安排在维护窗口。
 
 ### 共享连接配置与地址检查
 - 机构网关（`/api/im/mq-config`）、Innodealing 行情（`/api/im/quote`）、QT（`/api/im/qt-quote`）共享连接配置的写入、启停与连接测试仅 `XUNJIA_DIFY_MAINTAINERS` 中的维护者可用；普通账号只读，但仍可只提交 `qt_account_ids` 登记本人 QT 号。
 - 维护者填写的网关/QT 地址若是本机、链路本地、组播、未指定或保留地址（如 `localhost`、`127.0.0.1`、`169.254.x.x`、`0.0.0.0`），保存时拒绝（`INSTITUTION_GATEWAY_TARGET_NOT_PERMITTED` / `QT_HOST_NOT_PERMITTED`）；确属部署网关时分别加入 `XUNJIA_INSTITUTION_ALLOWED_HOSTS`、`XUNJIA_QT_ALLOWED_HOSTS`（英文逗号分隔的主机名或 IP）。当前已生效的地址保持可用；只判断字面地址，不做 DNS 解析。
 
+### 固定联调账号
+
+托管站点可在原门户入口旁启用一个固定账号。登录身份来自正式配置中的 `XUNJIA_DEV_USER_NAME` 和 `XUNJIA_DEV_NICK_NAME`，页面只接收独立联调口令，权限沿用该账号现有授权。`XUNJIA_AUTH_DEV_LOGIN` 保持为 `0`。
+
+在支持此功能的新版本安装完成后，于站点 root 终端操作。命令会在启用或换密时提示输入两次口令（12–128 个字符），配置和重载成功后才报告结果。变更期间业务服务短暂重启。重新执行 enable 可以换密，旧固定账号会话在新配置生效后失效。
+
+```bash
+/home/xunjia/app/deploy/fixed-login.sh enable
+/home/xunjia/app/deploy/fixed-login.sh status
+/home/xunjia/app/deploy/fixed-login.sh disable
+```
+
 ### 登录会话
-- 登录令牌有效期 24 小时，每个令牌带唯一 `jti`；`POST /api/auth/logout` 吊销当前令牌（旧版无 `jti` 的令牌按签名吊销）。
+- 登录令牌有效期 24 小时，每个令牌带唯一 `jti`；`POST /api/auth/logout` 吊销当前令牌，无有效 `jti` 的令牌需要重新登录。
 - 门户 SSO 签名只在时间窗内有效，且窗口内只能兑换一次；刷新带签名的入口地址需重新从门户进入。
-- 吊销与已兑换记录保存在 `XUNJIA_STATE_DIR/auth/session-ledger.json`（0600），过期条目自动清理；不要删除或改为其他用户可写。
+- 吊销与已兑换记录保存在 `XUNJIA_STATE_DIR/auth/session-ledger.json`（0600），两个服务启动时均检查同一持久账本。过期条目自动清理；不要删除或改为其他用户可写。
 
 ### 健康接口与公开工具
 - 未登录访问 `/api/health*` 只返回 `service`、`engine`、`build_id`、`release_id`、`boot_id`、`pid`、`alive`、`ready`、`reasons`、`automation_ready`、`automation_state`、`live_chain_verified`、`dev_login_enabled`，足以核对版本与进程身份；数据库诊断、表/索引缺口等完整信息需登录后查看。
-- 公开工具 `/api/tools/*`、`/api/agent/tools/*` 按来源 IP 令牌桶限流：`XUNJIA_TOOL_RATE_PER_MINUTE`（默认 240）、`XUNJIA_TOOL_RATE_BURST`（默认 60）；超限返回 429 `TOOL_RATE_LIMITED`，请求体超限返回 413 `TOOL_REQUEST_TOO_LARGE`。经 Nginx 等反向代理访问时，所有调用方会按代理的同一 IP 计数，请按 Dify 实际并发调大这两个值。
+- 公开工具 `/api/agent/tools/*` 按来源 IP 令牌桶限流：`XUNJIA_TOOL_RATE_PER_MINUTE`（默认 240）、`XUNJIA_TOOL_RATE_BURST`（默认 60）；超限返回 429 `TOOL_RATE_LIMITED`，请求体超限返回 413 `TOOL_REQUEST_TOO_LARGE`。经 Nginx 等反向代理访问时，所有调用方会按代理的同一 IP 计数，请按 Dify 实际并发调大这两个值。
 
 ### 谈价引擎与连接池配置
 `xunjia.env` 可用 `XUNJIA_NEGOTIATION_<字段大写>` 覆盖引擎参数（十进制整数，超出范围启动拒绝），未设置用默认值：

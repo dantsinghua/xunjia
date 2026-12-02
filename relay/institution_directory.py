@@ -181,13 +181,17 @@ class InstitutionDirectory:
                     if row["account_uid"]==uid and row["channel"]==channel:return row
         return None
 
+    def _organization_rows(self,db):
+        org=db.execute("SELECT * FROM ip_snapshot WHERE kind='organization'").fetchone()
+        error=db.execute("SELECT * FROM ip_directory_error WHERE kind='organization'").fetchone()
+        return org,error
+
     def contacts(self, wb, uid, owner, channel="qidian"):
         account=self.account(wb,uid,channel=channel)
         if account is None:raise ValueError("所选账号没有机构目录记录")
         with self.db() as db:
             friend=db.execute("SELECT * FROM ip_snapshot WHERE kind=? AND workbench=? AND account=?",("friends" if channel=="qidian" else "friends:"+channel,wb,uid)).fetchone()
-            org=db.execute("SELECT * FROM ip_snapshot WHERE kind=?",("organization",)).fetchone()
-            error=db.execute("SELECT * FROM ip_directory_error WHERE kind=?",("organization",)).fetchone()
+            org,error=self._organization_rows(db)
         friends=json.loads(friend["body"]) if friend else {};organization=json.loads(org["body"]) if org else {}
         result={"identity":{"owner_user_id":owner,"workbench_id":wb,"account_uid":uid},"source":"its-relay","channel":channel,"workbench_id":wb,"account_uid":uid,"contacts":friends.get("contacts",[]),"org":organization.get("org",{}),"org_state":"error" if error else organization.get("state","unreported"),"org_error":error["code"] if error else None,"org_updated_at":org["stamp"] if org else None,"updated_at":account["updated_at"],"stale":not account["available"],"available":account["available"],"publication_id":"directory-"+str(account["updated_at"]),"publication_hash":digest([friends,organization]),"friends_updated_at":friend["stamp"] if friend else None}
         if channel=="wechat":

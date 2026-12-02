@@ -47,7 +47,7 @@ def test_authentication_envelope_and_network_failures_are_distinct(
             return Response()
 
     monkeypatch.setattr(qb_gateway.httpx, 'Client', Client)
-    save_quote({'cookie': 'sid=synthetic-review-secret',
+    save_quote({'account': 'synthetic-user', 'password': 'synthetic-password', 'cookie': 'sid=synthetic-review-secret',
                 'device_id': 'synthetic-review-device'}, tmp_path)
 
     async def run():
@@ -76,12 +76,15 @@ def test_authentication_envelope_and_network_failures_are_distinct(
 
 def test_saved_cookie_sid_wins_over_older_sid_file(tmp_path, monkeypatch):
     monkeypatch.setenv('QB_CONFIG_DIR', str(tmp_path))
-    save_quote({'cookie': 'uid=synthetic; sid=old-cookie',
+    save_quote({'account': 'synthetic-user', 'password': 'synthetic-password', 'cookie': 'uid=synthetic; sid=old-cookie',
                 'sid': 'old-independent-sid', 'device_id': 'old-device'}, tmp_path)
     # The caller parses the newly authorized Cookie and saves its device as well.
     current = 'uid=synthetic; sid=current-cookie; device_id=current-device'
-    save_quote({'cookie': current, 'device_id': 'current-device'}, tmp_path)
-    cookie, device = qb_gateway.load_creds()
+    save_quote({'account': 'synthetic-user', 'password': 'synthetic-password', 'cookie': current, 'device_id': 'current-device'}, tmp_path)
+    from server.quote_credentials import merged
+    values=merged({}, tmp_path)
+    cookie, device = qb_gateway.merge_sid(values['cookie'],values['sid']), values['device_id']
+    assert not hasattr(qb_gateway,'load_creds')
     assert cookie == current
     assert device == 'current-device'
     assert snapshot(tmp_path)['sid'] == 'old-independent-sid'
@@ -156,13 +159,13 @@ def recovery(tmp_path, monkeypatch):
     for key, value in values.items(): monkeypatch.setenv(key, value)
     database = ExistingQuoteDatabase()
     monkeypatch.setattr(pymysql, 'connect', database.connect)
-    save_quote({'cookie': 'sid=synthetic-current', 'sid': 'synthetic-old',
+    save_quote({'account': 'synthetic-user', 'password': 'synthetic-password', 'cookie': 'sid=synthetic-current', 'sid': 'synthetic-old',
                 'device_id': 'synthetic-device'}, tmp_path / 'credentials')
     created = []
 
     def app():
         value = create_app(database_url='sqlite:///' + str(tmp_path / 'business.db'),
-                           auth_config=AuthConfig(sso_secret='synthetic', session_secret='s' * 40),
+                           auth_config=AuthConfig(sso_secret='synthetic', session_secret='s' * 40, state_dir=str(tmp_path / "state")),
                            enable_background=False)
         created.append(value)
         return value

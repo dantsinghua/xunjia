@@ -13,7 +13,7 @@ import pytest
 from dify.negotiation_v22.build import build
 from server.negotiation.prices import LimitPolicy
 from server.negotiation.slots import collect_candidates
-from test_reference_window_policy import DAY, OWNER, Desk
+from tests.cutover.test_reference_window_policy import DAY, OWNER, Desk
 from tests.negotiation_support import store_group
 
 

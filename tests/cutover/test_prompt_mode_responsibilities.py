@@ -7,8 +7,8 @@ from dify.negotiation_v22 import prompts
 from dify.negotiation_v22.build import build
 from server.negotiation.engine import Engine
 from server.negotiation.reply_render import render_reply_plan
-from test_verified_literal_fact_binding import cash_context, settlement, quantity_context, reply
-from test_dify_output_contract_recovery import (
+from tests.cutover.test_verified_literal_fact_binding import cash_context, settlement, quantity_context, reply
+from tests.cutover.test_dify_output_contract_recovery import (
     generated_error_carrier, structured_payload, make_client, http_error, sent_context)
 
 

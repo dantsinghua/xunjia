@@ -4,7 +4,7 @@ from playwright.sync_api import expect
 def test_logout_while_collector_directory_is_loading(ui):
     page, url, *_ = ui
     page.route("**/api/im/mq-config", lambda route: route.fulfill(json={
-        "ok": True, "data": {"configured": True, "applied": True, "credentials_set": True},
+        "ok": True, "data": {'can_manage':True,"configured": True, "applied": True, "credentials_set": True},
     }))
     page.add_init_script("""
         const originalFetch = window.fetch.bind(window);

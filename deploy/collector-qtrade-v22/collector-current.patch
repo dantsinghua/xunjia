@@ -1,0 +1,1513 @@
+diff --git a/src/qtrade_agent/ossbox/institution.py b/src/qtrade_agent/ossbox/institution.py
+index 442c846efea0047ef48460c3378461e2c868a6d0..81164c45a1e29668d672717a3e0ca48524707a53 100644
+--- a/src/qtrade_agent/ossbox/institution.py
++++ b/src/qtrade_agent/ossbox/institution.py
+@@ -10,6 +10,9 @@ from .institution_sync import InstitutionAccountSync
+ from .xunjia_v22 import XunjiaV22Host
+ from ..wechat_uplink import WechatUplinkPaused, wechat_uplink
+
++STOP_TIMEOUT_SECONDS = 125
++
++
+ class _ActiveNativeAccounts:
+     """Give the native port the same live source set as host reconciliation.
+
+@@ -70,9 +73,24 @@ class InstitutionAccountHost(XunjiaV22Host):
+         except WechatUplinkPaused:
+             return
+
++    async def stop(self):
++        try:
++            await super().stop()
++        except asyncio.TimeoutError:
++            # The parent reports its bound to the caller; this task still owns the native worker.
++            worker=self._worker
++            if worker is None:raise
++            await asyncio.shield(worker)
++            await super().stop()
++
++    def _source_ready(self):
++        return self.owns_generation() and super()._source_ready()
++
+     def permission(self, command):
+         return self.online_guard() and super().permission(command)
+     def _send(self, command):
++        from server.file_gateway_transport import require_collector_ready
++        require_collector_ready(self.owns_generation)
+         if not self.online_guard():return {"status":"failed","evidence":"collector-account-offline"}
+         return super()._send(command)
+
+@@ -90,7 +108,7 @@ class InstitutionCollectorHost(InstitutionAccountSync):
+         self.root=Path(data_dir)/"institution-path-v1"/keys.institution_id/self.workbench
+         self.publisher=SnapshotPublisher(self.root,keys,self.workbench,config["workbench_name"],self.client,clock=clock)
+         self._factory=host_factory; self.hosts={}; self.active=False; self._tasks=[]; self._lease=None
+-        self._stop_task=None
++        self._stop_task=None;self._starting=None;self._accounts_lock=asyncio.Lock()
+         self._wake=asyncio.Event(); self._contacts_wake=asyncio.Event(); self.errors={}
+         self.retention_errors={}
+         self.last_directory_at=0; self.applied_revision=None
+@@ -106,6 +124,9 @@ class InstitutionCollectorHost(InstitutionAccountSync):
+         auth=GatewayAuth(secrets["key"],secrets["sm4_key"].encode("utf8"))
+         config={**public,"auth":auth,"contract":CONTRACT}
+         return cls(settings=settings,keys=InstitutionKeys.from_auth(auth),config=config,**kwargs)
++    def _running(self,lease):
++        return lease is not None and self._lease is lease and self.active
++
+     def _make_host(self,row):
+         if self._factory:return self._factory(row)
+         from relay.gateway_paths import account_paths
+@@ -149,7 +170,6 @@ class InstitutionCollectorHost(InstitutionAccountSync):
+             adapter = WechatAccountTransport(*args, gate=gate, **options)
+         else:
+             adapter = transport_type(*args, **options)
+-        adapter.manifest_handler=lambda data:self._sync_request(uid,data,channel=channel)
+         accounts = _ActiveNativeAccounts(self.store, (row["id"], uid) if channel == "wechat" else None)
+         port=InstitutionNativePort(binding=binding,store=accounts,bus=self.bus,loop=self.loop,clock=self.clock,account_id=row["id"],
+                                    legacy_inbox_disabled=self.legacy_inbox_disabled,execution_permission=ledger.permission,
+@@ -160,7 +180,12 @@ class InstitutionCollectorHost(InstitutionAccountSync):
+             native_adapter = getattr(self.bus, "adapters", {}).get(channel)
+             host.progress["private_atomic_commit"] = ("available" if getattr(native_adapter, "atomic_private_available", False)
+                                                        else "unavailable")
+-        host.online_guard=lambda:self.online(row["id"],uid)
++        host._load_intake_faults()
++        host._replay_ready=False
++        pair=(row["id"],uid);lease=self._lease
++        host.owns_generation=lambda:self._running(lease) and self.hosts.get(pair) is host
++        host.online_guard=lambda:host.owns_generation() and self.online(*pair)
++        adapter.manifest_handler=lambda data:self._sync_request(lease,pair,host,data)
+         host.uplink_gate = gate
+         host.retention_owner=None
+         try:
+@@ -189,6 +214,7 @@ class InstitutionCollectorHost(InstitutionAccountSync):
+             self.histories[(row["id"],uid)]=NativeHistoryPublisher(root/"native-history",self.history_provider(row),adapter,clock=self.clock)
+         return host
+     def observe(self, **event):
++        if not self._running(self._lease):return
+         if event.get("channel") in ("qidian","wechat") and event.get("event")=="message":
+             for pair,host in list(self.hosts.items()):
+                 if pair[0]==event.get("account_id"):host.observe(**event)
+@@ -224,61 +250,78 @@ class InstitutionCollectorHost(InstitutionAccountSync):
+             # Capture has its own durable outbox; no receiver/control wakeups.
+             if self.active:await asyncio.sleep(2)
+     async def start(self):
+-        if self.active:return
++        if self._lease is not None:
++            if not self.active:raise RuntimeError("COLLECTOR_STOP_IN_PROGRESS")
++            await asyncio.shield(self._starting)
++            return
+         if not self.legacy_inbox_disabled():raise RuntimeError("legacy_xunjia_inbox_must_be_disabled")
+         from server.receiver_ledger import account_lock
+         lease=account_lock(self.root/"collector-worker",self.keys.binding(self.workbench,"directory"),blocking=False)
+         lease.__enter__();self._lease=lease;self.active=True
++        self.settings.state="starting";self.errors.pop("shutdown",None)
+         self._stop_task=None
+-        try:
+-            await self.reconcile_accounts()
+-            self._wake.set();self._contacts_wake.set()
+-            self._tasks=[asyncio.create_task(self._presence_loop(),name="institution-presence"),asyncio.create_task(self._contacts_loop(),name="institution-contacts")]
+-            if self.history_provider is not None:self._tasks.append(asyncio.create_task(self._history_loop(),name="institution-native-history"))
+-            if self.presence_provider is not None:self._tasks.append(asyncio.create_task(self._native_presence_loop(),name="institution-native-presence"))
+-            import os
+-            if os.environ.get("QTRADE_WECHAT_CAPTURE_GRANTS"):
+-                from .capture import WechatCaptureCoordinator
+-                self.capture=WechatCaptureCoordinator(self,refresher=self.capture_refresher)
+-                self._tasks.append(asyncio.create_task(self._capture_loop(),name="institution-wechat-capture"))
+-            saved=self.settings.saved();self.applied_revision=saved["revision"] if saved else None
+-            self.settings.state="running";self.settings.applied_revision=self.applied_revision
++        self._starting=asyncio.create_task(self._begin(lease),name="institution-start")
++        try:await asyncio.shield(self._starting)
+         except BaseException:
+-            await self.stop();raise
++            if self._running(lease):await self.stop()
++            raise
++
++    async def _begin(self,lease):
++        await self.reconcile_accounts()
++        if not self._running(lease):raise RuntimeError("COLLECTOR_START_INTERRUPTED")
++        self._wake.set();self._contacts_wake.set()
++        self._tasks=[asyncio.create_task(self._presence_loop(),name="institution-presence"),asyncio.create_task(self._contacts_loop(),name="institution-contacts")]
++        if self.history_provider is not None:self._tasks.append(asyncio.create_task(self._history_loop(),name="institution-native-history"))
++        if self.presence_provider is not None:self._tasks.append(asyncio.create_task(self._native_presence_loop(),name="institution-native-presence"))
++        import os
++        if os.environ.get("QTRADE_WECHAT_CAPTURE_GRANTS"):
++            from .capture import WechatCaptureCoordinator
++            self.capture=WechatCaptureCoordinator(self,refresher=self.capture_refresher)
++            self._tasks.append(asyncio.create_task(self._capture_loop(),name="institution-wechat-capture"))
++        saved=self.settings.saved();self.applied_revision=saved["revision"] if saved else None
++        self.settings.state="running";self.settings.applied_revision=self.applied_revision
++
+     async def stop(self):
++        lease=self._lease
++        if lease is None:return
++        self.active=False;self.settings.state="stopping"
++        self._wake.set();self._contacts_wake.set();self._history_wake.set();self._presence_wake.set()
+         task=self._stop_task
+         if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+-            task=self._stop_task=asyncio.create_task(self._stop(),name="institution-stop")
+-        await asyncio.shield(task)
+-    async def _stop(self):
+-        self.active=False;self._wake.set();self._contacts_wake.set();self._history_wake.set();self._presence_wake.set()
+-        if self._tasks:
+-            await asyncio.wait_for(asyncio.shield(asyncio.gather(*self._tasks)),timeout=125)
+-            self._tasks=[]
+-        results=await asyncio.gather(*(host.stop() for host in list(self.hosts.values())),return_exceptions=True)
++            task=self._stop_task=asyncio.create_task(self._stop(lease),name="institution-stop")
++        try:await asyncio.wait_for(asyncio.shield(task),timeout=STOP_TIMEOUT_SECONDS)
++        except asyncio.TimeoutError:
++            self.errors["shutdown"]="COLLECTOR_STOP_TIMEOUT"
++            raise
++
++    async def _stop(self,lease):
++        peers=tuple(self.hosts.values())
++        stops=asyncio.gather(*(host.stop() for host in peers),return_exceptions=True)
++        await asyncio.gather(self._starting,*self._tasks,return_exceptions=True)
++        results=list(await stops)
++        async with self._accounts_lock:
++            # Startup can finish after its first stop request. Wait for that worker too.
++            late=[host for host in self.hosts.values() if host not in peers or host._active]
++            results.extend(await asyncio.gather(*(host.stop() for host in late),return_exceptions=True))
+         if any(isinstance(result,BaseException) for result in results):
+             self.errors["shutdown"]="COLLECTOR_WORKER_STOP_FAILED"
+             raise RuntimeError("COLLECTOR_WORKER_STOP_FAILED")
+-        self.errors.pop("shutdown",None)
+-        account_quiescent=getattr(self.bus,"account_quiescent",None)
+-        if callable(account_quiescent):
+-            while any(not account_quiescent(aid) for aid,_ in self.hosts):
++        if self.bus is not None:
++            while any(not self.bus.account_quiescent(aid) for aid,_ in self.hosts):
+                 await asyncio.sleep(.05)
+-        # A failed attempt that never acquired execution ownership has no
+-        # offline publication obligation on its (possibly obsolete) gateway.
+-        if self._lease is not None:
+-            try:await asyncio.to_thread(self.publisher.directory,self.directory_rows())
+-            except Exception:
+-                self.errors["directory_shutdown"]="OFFLINE_SNAPSHOT_NOT_UPLOADED"
+-                raise RuntimeError("OFFLINE_SNAPSHOT_NOT_UPLOADED") from None
+-        self.errors.pop("directory_shutdown",None)
+-        self.hosts.clear()
+-        if self._lease:self._lease.__exit__(None,None,None);self._lease=None
++        try:await asyncio.to_thread(self.publisher.directory,self.directory_rows())
++        except Exception:
++            self.errors["directory_shutdown"]="OFFLINE_SNAPSHOT_NOT_UPLOADED"
++            raise RuntimeError("OFFLINE_SNAPSHOT_NOT_UPLOADED") from None
++        self.errors.pop("shutdown",None);self.errors.pop("directory_shutdown",None)
++        self.hosts.clear();self.histories.clear();self.presence.clear();self._identity_candidates.clear()
++        self.last_directory_at=0;self._tasks.clear();self._starting=None
++        lease.__exit__(None,None,None);self._lease=None
+         self.settings.state="stopped"
+     def status(self):
+         current = {row["id"]: row for row in self.rows()}
+         channels = {aid: row["channel"] for aid, row in current.items()}
+-        return {"contract":self.config["contract"],"active":self.active,"workbench_id":self.workbench,
++        return {"contract":self.config["contract"],"active":self.active,"state":self.settings.state,"workbench_id":self.workbench,
+                 "applied_revision":self.applied_revision,"last_directory_at":self.last_directory_at,
+                 "account_workers":len(self.hosts),"errors":dict(self.errors),
+                 "collector_progress":{aid:dict(getattr(host,"progress",{})) for (aid,_),host in self.hosts.items()},
+diff --git a/src/qtrade_agent/ossbox/institution_sync.py b/src/qtrade_agent/ossbox/institution_sync.py
+index a1b7aabbdfd27287ff28eb2c20292cac6e3c7054..f5439ae7f656c6f4d26f34b605b77c03fbc95352 100644
+--- a/src/qtrade_agent/ossbox/institution_sync.py
++++ b/src/qtrade_agent/ossbox/institution_sync.py
+@@ -1,5 +1,6 @@
+ import asyncio
+ import uuid
++import re
+ from .institution_snapshots import SnapshotPublisher, publication_error
+
+ async def _wait_for_wake(event, timeout):
+@@ -25,25 +26,42 @@ class InstitutionAccountSync:
+         native=self.presence.get((aid,uid),{})
+         confirmed=(self.presence_provider is None or (native.get("state")=="online" and 0<=self.clock()-native.get("confirmed_at",0)<60))
+         return bool(confirmed and self.active and len(rows)==1 and rows[0]["id"]==aid and rows[0]["state"] in ("running","degraded"))
+-    def _sync_request(self,uid,data,*,channel="qidian"):
++    def _sync_request(self,lease,pair,host,data):
+         from relay.gateway_paths import CONTRACT
+         from relay.protocol import ProtocolError
++        def require_owner():
++            if not self._running(lease) or self.hosts.get(pair) is not host or not host._active:
++                raise ProtocolError("CONTEXT_ACCOUNT_NOT_READY")
++        require_owner()
++        uid=pair[1];channel=host.ledger.binding.channel
+         p=data["payload"]
+         if p.get("contract")==CONTRACT and p.get("op")=="activate_context":
+-            host=next((h for pair,h in self.hosts.items() if pair[1]==uid and h.ledger.binding.channel==channel),None)
+-            if host is None:raise ProtocolError("CONTEXT_ACCOUNT_NOT_READY")
++            challenge=p.get("renewal_challenge")
++            if "renewal_challenge" in p and (not isinstance(challenge,str) or not re.fullmatch("[0-9a-f]{32}",challenge)):
++                from server.receiver_ledger import ContextShapeError
++                raise ContextShapeError("CONTEXT_RENEWAL_CHALLENGE_INVALID")
+             adapter=host.bridge.adapters["oss"]
++            highwater=adapter.store.source_highwater
++            require_owner()
+             state=host.ledger.activate_context(p.get("context_id"),p.get("context_version"),
+-                published_source_highwater=adapter.store.source_highwater)
++                published_source_highwater=highwater)
++            require_owner()
++            if challenge:state={**state,"renewal_challenge":challenge}
+             adapter.publish_manifest({"contract":CONTRACT,"op":"context_ready",**state})
+             organization = False
+         elif p.get("contract")==CONTRACT and p.get("op")=="sync_contacts" and type(p.get("organization",False)) is bool:
+             organization = p.get("organization", False)
+         else:
+             raise ProtocolError("COLLECTOR_SYNC_REQUEST_UNSUPPORTED")
++        require_owner()
+         self.publisher.request_sync(SnapshotPublisher.account_key(uid,channel),organization)
+         self.loop.call_soon_threadsafe(self._contacts_wake.set)
+     async def reconcile_accounts(self):
++        lease=self._lease
++        async with self._accounts_lock:
++            if self._running(lease):await self._reconcile_accounts(lease)
++
++    async def _reconcile_accounts(self,lease):
+         rows=self.rows(); groups={}
+         for row in rows:
+             if row["state"] in ("running","degraded"):
+@@ -60,14 +78,25 @@ class InstitutionAccountSync:
+                 except Exception as exc:
+                     self.errors[pair[0]]=type(exc).__name__;blocked.add((channel,pair[1]))
+                     continue
++                if not self._running(lease):return
+                 if self.hosts.get(pair) is host:
+                     self.hosts.pop(pair);self.histories.pop(pair,None);self.errors.pop(pair[0],None)
+                 else:blocked.add((channel,pair[1]))
+         for pair,row in wanted.items():
++            if not self._running(lease):return
+             if (pair in self.hosts or (row["channel"],pair[1]) in blocked
+                     or (None,pair[1]) in blocked or not self.online(*pair)):continue
+             try:
+-                host=self._make_host(row); await host.start(); self.hosts[pair]=host
++                host=self._make_host(row)
++                self.hosts[pair]=host
++                try:await host.start()
++                except BaseException:
++                    await host.stop()
++                    self.hosts.pop(pair,None);self.histories.pop(pair,None)
++                    raise
++                if not self._running(lease):
++                    await host.stop()
++                    return
+                 self.publisher.request_sync(SnapshotPublisher.account_key(pair[1],row["channel"]),False); self.errors.pop(pair[0],None)
+             except Exception as exc:self.errors[pair[0]]=type(exc).__name__
+     def directory_rows(self):
+@@ -90,6 +119,7 @@ class InstitutionAccountSync:
+             changed=self._wake.is_set();self._wake.clear()
+             try:
+                 await self.reconcile_accounts()
++                if not self.active:return
+                 if changed or self.clock()-self.last_directory_at>=HEARTBEAT_SECONDS:
+                     self.publisher.name=self.settings.view()["workbench_name"]
+                     await asyncio.to_thread(self.publisher.directory,self.directory_rows())
+@@ -97,6 +127,8 @@ class InstitutionAccountSync:
+             except Exception as exc:self.errors["directory"]=publication_error(exc)
+             await _wait_for_wake(self._wake, 1)
+     def metadata_once(self):
++        lease=self._lease
++        if not self._running(lease):return
+         pending={r["uid"]:r for r in self.publisher.pending_sync()}
+         rows=[r for r in self.rows() if self.online(r["id"],str(r["self_uid"]))]
+         org_due=self.clock()-self.publisher.last("organization:organization")>=86400
+@@ -104,16 +136,21 @@ class InstitutionAccountSync:
+             uid=str(row["self_uid"]);channel=row["channel"];key=SnapshotPublisher.account_key(uid,channel);request=pending.get(key);need_org=bool(request and request["organization"])
+             try:
+                 if request or self.clock()-self.publisher.last("friends:"+key)>=10:
+-                    self.publisher.friends(uid,self.friends_provider(row),channel=channel)
++                    contacts=self.friends_provider(row)
++                    if not self._running(lease):return
++                    self.publisher.friends(uid,contacts,channel=channel)
+                 if channel=="qidian" and (org_due or need_org):
+                     try:book=self.organization_provider(row)
+                     except Exception as exc:book={"org_state":getattr(exc,"state","error"),"org_error":getattr(exc,"code",None)}
++                    if not self._running(lease):return
+                     self.publisher.organization(book);org_due=False
++                if not self._running(lease):return
+                 if request:self.publisher.complete_sync(key,request["requested"],request["generation"])
+                 self.errors.pop("contacts:"+uid,None)
+             except Exception as exc:self.errors["contacts:"+uid]=publication_error(exc)
+     async def probe_presence_once(self):
+-        if self.presence_provider is None:return
++        lease=self._lease
++        if self.presence_provider is None or not self._running(lease):return
+         semaphore=asyncio.Semaphore(3)
+         async def probe(row):
+             pair=(row["id"],str(row["self_uid"]))
+@@ -122,6 +159,7 @@ class InstitutionAccountSync:
+             async with semaphore:
+                 try:report=await asyncio.wait_for(self.presence_provider(row),18)
+                 except Exception:report={"state":"unknown","code":"NATIVE_PRESENCE_UNAVAILABLE"}
++            if not self._running(lease):return
+             old=self.presence.get(pair,{})
+             if not isinstance(report,dict):report={"state":"unknown","code":"NATIVE_PRESENCE_INVALID"}
+             state=report.get("state")
+@@ -140,6 +178,7 @@ class InstitutionAccountSync:
+                     old_host=self.hosts.get(pair)
+                     if old_host is not None:
+                         await old_host.stop()
++                        if not self._running(lease) or self.hosts.get(pair) is not old_host:return
+                         port=getattr(old_host,"port",None)
+                         if ((port is not None and not port.quiescent())
+                                 or (self.bus is not None and not self.bus.account_quiescent(pair[0]))):
+diff --git a/src/qtrade_agent/ossbox/retention.py b/src/qtrade_agent/ossbox/retention.py
+index 5aee29e4ebf9d4669816c198ccd36d26412fa048..3afb86fd552cebe5a97f6e7a964319ee34ce0e1d 100644
+--- a/src/qtrade_agent/ossbox/retention.py
++++ b/src/qtrade_agent/ossbox/retention.py
+@@ -9,7 +9,7 @@ from pathlib import Path
+ import sqlite3
+
+ from relay.protocol import ProtocolError, digest, token
+-from server.receiver_ledger import _ReplicaIdentity, account_lock
++from server.receiver_ledger import ReplicaIdentity, account_lock
+ from server.transports import register_retained_deadlines, register_retained_media_refs, scrub_retained_replicas
+ from ..retention import DAY_MS, effective_message_days, shared_deadline_seconds, retention_upper_cap
+ from .capture import _capture_path_identity
+@@ -99,7 +99,7 @@ class HostOwner(RetainedReplicaCleanup):
+     def lock(self):
+         self.validate()
+         r = self.record
+-        identity = _ReplicaIdentity(r["owner_user_id"], r["workbench_id"], r["native_uid"], r["channel"])
++        identity = ReplicaIdentity(r["owner_user_id"], r["workbench_id"], r["native_uid"], r["channel"])
+         with account_lock(self.root / "host.sqlite3", identity):
+             self.validate()
+             yield
+diff --git a/src/qtrade_agent/ossbox/wechat_transport.py b/src/qtrade_agent/ossbox/wechat_transport.py
+index 57f6e628e91bc7c87b107ec9cbcad9c4f533d032..01cae0e677459971dad57f3245f28eaaf8c5d594 100644
+--- a/src/qtrade_agent/ossbox/wechat_transport.py
++++ b/src/qtrade_agent/ossbox/wechat_transport.py
+@@ -7,7 +7,7 @@ from relay.gateway_paths import HISTORY_SECONDS
+ from relay.protocol import ProtocolError
+ from server.institution_transport import InstitutionTransport
+ from server.wechat_capture_transport import CaptureTransport
+-from server.receiver_ledger import _replica_locked
++from server.receiver_ledger import replica_locked
+ from ..wechat_uplink import WechatUplinkPaused
+
+
+@@ -48,7 +48,7 @@ class WechatAccountTransport(InstitutionTransport):
+                 return super().retry_data(limit)
+             return self._retry_controls(limit)
+
+-    @_replica_locked
++    @replica_locked
+     def _retry_controls(self, limit):
+         self._require_ready()
+         if type(limit) is not int or not 1 <= limit <= 4:
+diff --git a/src/qtrade_agent/ossbox/xunjia_events.py b/src/qtrade_agent/ossbox/xunjia_events.py
+index a9a1948e24d5a6a74db392188237676481e72bcc..aefeca932eb90057beead44784f8fe94e41563a4 100644
+--- a/src/qtrade_agent/ossbox/xunjia_events.py
++++ b/src/qtrade_agent/ossbox/xunjia_events.py
+@@ -2,11 +2,94 @@ from datetime import datetime
+ import hashlib
+ import json
+ import logging
++import sqlite3
+ import time
+
+ log = logging.getLogger('qtrade.ossbox.xunjia_v22')
+
+ class CommittedEventJournal:
++    def _load_intake_faults(self):
++        with self._lock:
++            if not hasattr(self, '_intake_faults'):
++                with self._db() as db:
++                    self._intake_faults = {r['key']: json.loads(r['value']) for r in db.execute(
++                        "SELECT key,value FROM host_meta WHERE key GLOB 'intake.fault:*'")}
++                if self._intake_faults:
++                    self._intake_ok = False
++            return self._intake_faults
++
++    def _intake_fault(self, code, *, event_id=None, proof=None):
++        """Keep a durable witness for each retriable observation. A missing identity stays closed."""
++        with self._lock:
++            self._intake_ok = False
++            key = 'intake.fault:' + ('event:' + event_id if proof is not None else 'blocked')
++            value = proof if proof is not None else code
++            try:
++                self._load_intake_faults()
++                previous=self._intake_faults.get(key)
++                if proof is not None and previous is not None and previous!=proof:
++                    if previous[:3]==proof[:3] and previous[4]==proof[4] and not all((previous[3],proof[3])):
++                        value=[*proof[:3],previous[3] or proof[3],proof[4]]
++                    else:
++                        key,value='intake.fault:blocked','NATIVE_EVENT_IDENTITY_CONFLICT'
++                self._intake_faults[key] = value
++                with self._db() as db:
++                    db.execute('INSERT OR REPLACE INTO host_meta VALUES(?,?)',(key,json.dumps(value)))
++            except (OSError, sqlite3.OperationalError):
++                # If host storage itself is unavailable, keep the in-process fence. The source
++                # outbox also survives a process restart and must be replayed before any send.
++                if not hasattr(self,'_intake_faults'):
++                    self._intake_faults={'intake.fault:blocked':'INTAKE_STATE_UNREADABLE'}
++                self._intake_faults[key] = value
++
++    def _recover_intake(self):
++        faults = self._load_intake_faults()
++        if not faults or 'intake.fault:blocked' in faults:
++            return False
++        self._replay()
++        if not self._replay_ready:
++            return False
++        with self._lock:
++            # A later account or key generation cannot acknowledge the previous observation.
++            for key, proof in tuple(faults.items()):
++                if key == 'intake.fault:blocked':return False
++                aid=proof[0]
++                row = self.store.con.execute("""SELECT * FROM events_outbox WHERE target='ws'
++                    AND event_id=? AND account_id=? AND channel=? AND event='message'""",
++                    (key.removeprefix('intake.fault:event:'),aid,self.port.channel)).fetchone()
++                if not row:return False
++                payload = json.loads(row['payload_json'])
++                if not self._verified_source(proof,row,payload):return False
++                with self._db() as db:
++                    cursor = int(db.execute("SELECT value FROM host_meta WHERE key='replayed_seq'").fetchone()[0])
++                    installed = int(db.execute("SELECT value FROM host_meta WHERE key='installation_seq'").fetchone()[0])
++                if row['seq']>cursor or not self.observe(event='message',payload=payload,account_id=aid,
++                        event_id=row['event_id'],channel=row['channel'],now_ms=row['ts_ms'],
++                        source_seq=row['seq'],historical=row['seq']<=installed):
++                    return False
++            if 'intake.fault:blocked' in faults or self.port._account() is None:return False
++            if self.store.con.execute("SELECT 1 FROM events_outbox WHERE target='ws' AND seq>? LIMIT 1",(cursor,)).fetchone():
++                self._replay_ready=False
++                return False
++            with self._db() as db:
++                db.execute("DELETE FROM host_meta WHERE key GLOB 'intake.fault:*'")
++            faults.clear()
++            self._intake_ok = True
++            return True
++
++    def _verified_source(self,proof,row,payload):
++        aid,uid,epoch,seq,original=proof
++        account=self.port._account()
++        return (account is not None and row['account_id']==aid==account['id']
++                and uid==self.binding.account_uid==str(account['self_uid'])
++                and epoch==self.port.identity_epoch==self.store.native_identity(aid).get('epoch',0)
++                and (not seq or seq==row['seq']) and original==self._event_digest(payload))
++
++    def _event_digest(self,payload):
++        # QTrade's committed outbox supplies these binding fields on both live and replayed input.
++        payload={'identity_epoch':self.port.identity_epoch,'native_account_uid':self.binding.account_uid,**payload}
++        return hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
++
+     def get_session_reset_status(self, account_id):
+         """Read the shared ledger only for this port's unique bound account."""
+         account = self.port._account()
+@@ -87,10 +170,10 @@ class CommittedEventJournal:
+                     return
+                 previous = db.execute('SELECT * FROM host_native WHERE native_key=?', (native_key,)).fetchone()
+                 if previous and source_seq and source_seq <= previous['outbox_seq']:
+-                    return
++                    return True
+                 if previous and previous['text_hash'] == text_hash and previous['revoked'] == revoked:
+                     db.execute('UPDATE host_native SET outbox_seq=MAX(outbox_seq,?) WHERE native_key=?', (source_seq, native_key))
+-                    return
++                    return True
+                 original = previous['original_id'] if previous else data['event_id']
+                 if revoked or previous:
+                     kind = 'retract' if revoked else 'edit'
+@@ -108,8 +191,16 @@ class CommittedEventJournal:
+                     (native_key, original, text_hash, revoked, source_seq))
+             if self.loop.is_running():
+                 self.loop.call_soon_threadsafe(self._wake.set)
+-        except Exception:
+-            self._intake_ok = False
++            return True
++        except Exception as exc:
++            self._intake_ok=False
++            proof = None
++            aid = (account_id or payload.get('account_id')) if isinstance(payload,dict) else None
++            if (isinstance(exc,(OSError,sqlite3.OperationalError)) and isinstance(event_id,str) and event_id
++                    and aid and aid==getattr(self.port,'account_id',None) and type(self.port.identity_epoch) is int):
++                try:proof=[aid,self.binding.account_uid,self.port.identity_epoch,source_seq,self._event_digest(payload)]
++                except (ValueError,TypeError,RecursionError):pass
++            self._intake_fault(type(exc).__name__,event_id=event_id,proof=proof)
+             log.error('V2.2 native intake failed; automatic native sending blocked')
+             raise
+
+@@ -129,15 +220,16 @@ class CommittedEventJournal:
+         return source
+
+     def _replay(self):
+-        if not hasattr(self.store, 'con'):
+-            return
++        self._replay_ready = False
+         with self._db() as db:
+             cursor = int(db.execute("SELECT value FROM host_meta WHERE key='replayed_seq'").fetchone()['value'])
+             installed = int(db.execute("SELECT value FROM host_meta WHERE key='installation_seq'").fetchone()['value'])
+-        self._replay_ready = False
+         rows = self.store.con.execute("SELECT seq,event_id,event,account_id,channel,payload_json,ts_ms FROM events_outbox WHERE target='ws' AND seq>? ORDER BY seq LIMIT 200", (cursor,)).fetchall()
+         for row in rows:
+-            self.observe(event=row['event'], payload=json.loads(row['payload_json']), account_id=row['account_id'],
++            payload=json.loads(row['payload_json'])
++            proof=self._intake_faults.get('intake.fault:event:' + row['event_id'])
++            if proof and not self._verified_source(proof,row,payload):return
++            self.observe(event=row['event'], payload=payload, account_id=row['account_id'],
+                 channel=row['channel'], event_id=row['event_id'], now_ms=row['ts_ms'], historical=row['seq'] <= installed, source_seq=row['seq'])
+             with self._db() as db:
+                 db.execute("UPDATE host_meta SET value=? WHERE key='replayed_seq'", (str(row['seq']),))
+@@ -230,10 +322,58 @@ class CommittedEventJournal:
+         with self._db() as db:
+             db.execute('UPDATE host_event SET published=1 WHERE event_id=?', (canonical['event_id'],))
+
++    def _frozen_media_facts(self, event):
++        """Read the original snapshot without extending any attachment's retention."""
++        import base64
++        from relay.gateway_paths import CHUNK_BYTES, MAX_FILE_BYTES
++
++        items = event.get('attachments')
++        state = event.get('media_state')
++        if state == 'pending' and items == []:
++            return {key: event[key] for key in ('attachments', 'media', 'media_state')}
++        if state not in ('ready', 'chunked') or not isinstance(items, list) or not items or self.retention_owner is None:
++            return None
++        required = set()
++        for item in items:
++            sha, size = item.get('sha256'), item.get('size')
++            if (not isinstance(sha, str) or len(sha) != 64 or set(sha) - set('0123456789abcdef')
++                    or type(size) is not int or not 0 < size <= MAX_FILE_BYTES):
++                return None
++            if 'content_base64' in item:
++                encoded = item['content_base64']
++                if not isinstance(encoded, str) or len(encoded) != 4 * ((size+2)//3):
++                    return None
++                try: raw = base64.b64decode(encoded, validate=True)
++                except ValueError: return None
++                if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha:
++                    return None
++                required.add((sha, 'event', event['event_id']))
++            else:
++                path = self.state_path.parent / 'native-media' / sha
++                if state != 'chunked' or path.is_symlink() or not path.is_file() or path.stat().st_size != size:
++                    return None
++                with path.open('rb') as stream:
++                    if hashlib.file_digest(stream, 'sha256').hexdigest() != sha:
++                        return None
++                required.update((sha, 'manifest', f'media-{sha}-{pos}') for pos in range((size+CHUNK_BYTES-1)//CHUNK_BYTES))
++        with self._retention_guard(event) as live:
++            if not live: return None
++            with self.retention_owner.db() as db:
++                refs = self.retention_owner.media_refs(db, source='event:'+event['event_id'])
++            now_ms = int(time.time()*1000)
++            authorized = {(ref['sha256'],ref['target_kind'],ref['target_id']) for ref in refs
++                          if self.retention_owner.media_live(ref,now_ms)}
++            if not required <= authorized: return None
++        return {key: event[key] for key in ('attachments', 'media', 'media_state')}
++
+     def _flush_native(self):
+-        if not self._intake_ok or not self.legacy_inbox_disabled() or self.port._account() is None:
++        if not self.legacy_inbox_disabled() or self.port._account() is None:
++            return
++        self._load_intake_faults()
++        if self._intake_ok:
++            self._replay()
++        elif not self._recover_intake():
+             return
+-        self._replay()
+         if not self._replay_ready:
+             return
+         if self.retention_owner is not None:
+@@ -249,17 +389,24 @@ class CommittedEventJournal:
+                     or data.get('identity_epoch') != identity.get('epoch', 0)
+                     or data.get('channel') != self.port.channel):
+                 # Preserve unverifiable pre-upgrade work without replaying it as a new login.
+-                self._intake_ok = False
++                self._intake_fault('NATIVE_PENDING_IDENTITY_UNVERIFIED')
+                 log.error('Native pending identity is unverified; automatic sending blocked')
+                 return
+             if data.get('direction') == 'out':
+                 self._flush_out(data)
+                 continue
+             facts = None
+-            if data.get('media') and callable(self.media_provider):
+-                facts = self._prepare_media(data)
++            if data.get('media') and (callable(self.media_provider) or data.get('media_manifest_id')):
++                if callable(self.media_provider):
++                    try: facts = self._prepare_media(data)
++                    except Exception as exc: self._defer_media(exc)
+                 if facts is None:
+-                    continue
++                    self._media_publication_pending=True
++                    if data.get('media_manifest_id'):
++                        facts=self._frozen_media_facts(data)
++                        if facts is None:continue
++                    else:
++                        facts={'attachments':[],'media':data['media'],'media_state':'pending'}
+             with self._retention_guard(data) as live:
+                 if not live:
+                     continue
+@@ -290,8 +437,22 @@ class CommittedEventJournal:
+             # Shared body/execution locks must never be acquired under the host lock.
+             if facts is not None:
+                 self._restore_inline_event(data, facts)
+-                self._network_publication(self._publish_media_chunks, data)
++                try:self._network_publication(self._publish_media_chunks,data)
++                except Exception as exc:self._defer_media(exc)
+             self.bridge.publish_native(data, historical=data.get('historical', False))
+             with self._retention_guard(data) as live, self._db() as db:
+                 db.execute('UPDATE host_event SET published=1 WHERE event_id=?', (row['event_id'],))
+-        self._network_publication(self._flush_media)
++        try:
++            self._network_publication(self._flush_media)
++        except Exception as exc:
++            # Media is journaled independently; downlink readiness still verifies all native facts.
++            self._defer_media(exc)
++
++    def _defer_media(self,exc):
++        from relay.protocol import ProtocolError
++        from server.file_gateway_transport import CollectorNotReady
++        if (isinstance(exc,(ProtocolError,CollectorNotReady))
++                or isinstance(exc,sqlite3.DatabaseError) and not isinstance(exc,sqlite3.OperationalError)):
++            raise exc
++        self._media_publication_pending=True
++        log.warning('Media backfill deferred (%s)',type(exc).__name__)
+diff --git a/src/qtrade_agent/ossbox/xunjia_media.py b/src/qtrade_agent/ossbox/xunjia_media.py
+index 98c9edee1f2d672286b0a6bf08e9940874257013..4238420bd4221203bb0b9f3d4d7817e9e619ccb9 100644
+--- a/src/qtrade_agent/ossbox/xunjia_media.py
++++ b/src/qtrade_agent/ossbox/xunjia_media.py
+@@ -252,47 +252,55 @@ class MediaPublication:
+                 if pending:
+                     db.execute(_SAVE_CURSOR, ('media.poll_cursor', str(pending[-1]['media_rowid'])))
+         for row in pending:
+-            event = json.loads(row['body'])
++            try:
++                self._flush_media_row(row)
++            except Exception as exc:
++                # Keep the failed record for retry. The host propagates lost permission and ledger errors.
++                self._defer_media(exc)
++
++    def _flush_media_row(self, row):
++        from relay.protocol import digest
++        event = json.loads(row['body'])
++        with self._db() as db:
++            db.execute('UPDATE host_media SET checked_at=? WHERE event_id=?', (time.time(), row['event_id']))
++        facts = self._prepare_media(event)
++        if facts is None:
++            return
++        self._restore_inline_event(event, facts)
++        completed = bool(self.retention_owner is not None and row['fingerprint']
++                         and event.get('media_state') in ('ready', 'chunked'))
++        if completed:
++            # Restore the retained immutable snapshot, never today's canonical projection.
++            available = {item['sha256']: item for item in facts.get('attachments', [])}
++            restored = json.loads(row['body'])
++            _restore_inline(restored.get('attachments', []), available)
++            facts = {key: restored[key] for key in ('attachments', 'media', 'media_state')}
++            if digest(self._media_payload(event, facts)) != row['fingerprint']:
++                return
++            with self.retention_owner.db() as db:
++                refs = self.retention_owner.media_refs(db, source='event:' + event['event_id'])
++            live = {r['sha256'] for r in refs if self.retention_owner.media_live(r, int(time.time() * 1000))}
++            if not {item['sha256'] for item in facts['attachments']} <= live:
++                return
++        with self._retention_guard(event) as live:
++            if not live:
++                return
++        self._publish_media_chunks({**event, **facts})
++        payload = self._media_payload(event, facts)
++        fingerprint = digest(payload)
++        if fingerprint != row['fingerprint'] or completed:
++            inline = [item for item in facts.get('attachments', []) if 'content_base64' in item]
++            for adapter in self.bridge.adapters.values():
++                self._publish_media_manifest(adapter, event, payload, event['media_manifest_id'] + '-' + fingerprint, inline)
++        with self._retention_guard(event) as live:
++            if not live:
++                return
+             with self._db() as db:
+-                db.execute('UPDATE host_media SET checked_at=? WHERE event_id=?', (time.time(), row['event_id']))
+-            facts = self._prepare_media(event)
+-            if facts is None:
+-                continue
+-            self._restore_inline_event(event, facts)
+-            completed = bool(self.retention_owner is not None and row['fingerprint']
+-                             and event.get('media_state') in ('ready', 'chunked'))
+-            if completed:
+-                # Restore the retained immutable snapshot, never today's canonical projection.
+-                available = {item['sha256']: item for item in facts.get('attachments', [])}
+-                restored = json.loads(row['body'])
+-                _restore_inline(restored.get('attachments', []), available)
+-                facts = {key: restored[key] for key in ('attachments', 'media', 'media_state')}
+-                if digest(self._media_payload(event, facts)) != row['fingerprint']:
+-                    continue
+-                with self.retention_owner.db() as db:
+-                    refs = self.retention_owner.media_refs(db, source='event:' + event['event_id'])
+-                live = {r['sha256'] for r in refs if self.retention_owner.media_live(r, int(time.time() * 1000))}
+-                if not {item['sha256'] for item in facts['attachments']} <= live:
+-                    continue
+-            with self._retention_guard(event) as live:
+-                if not live:
+-                    continue
+-            self._publish_media_chunks({**event, **facts})
+-            payload = self._media_payload(event, facts)
+-            fingerprint = digest(payload)
+-            if fingerprint != row['fingerprint'] or completed:
+-                inline = [item for item in facts.get('attachments', []) if 'content_base64' in item]
+-                for adapter in self.bridge.adapters.values():
+-                    self._publish_media_manifest(adapter, event, payload, event['media_manifest_id'] + '-' + fingerprint, inline)
+-            with self._retention_guard(event) as live:
+-                if not live:
+-                    continue
+-                with self._db() as db:
+-                    if self.retention_owner is None and facts.get('media_state') in ('ready', 'chunked'):
+-                        db.execute('DELETE FROM host_media WHERE event_id=?', (row['event_id'],))
+-                    else:
+-                        db.execute('UPDATE host_media SET fingerprint=?,checked_at=?,body=? WHERE event_id=?',
+-                                   (fingerprint, time.time(), json.dumps({**event, **facts}, ensure_ascii=False), row['event_id']))
++                if self.retention_owner is None and facts.get('media_state') in ('ready', 'chunked'):
++                    db.execute('DELETE FROM host_media WHERE event_id=?', (row['event_id'],))
++                else:
++                    db.execute('UPDATE host_media SET fingerprint=?,checked_at=?,body=? WHERE event_id=?',
++                               (fingerprint, time.time(), json.dumps({**event, **facts}, ensure_ascii=False), row['event_id']))
+
+     def _media_payload(self, event, facts):
+         from relay.gateway_paths import CONTRACT
+diff --git a/tests/acceptance/test_current_lifecycle.py b/tests/acceptance/test_current_lifecycle.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bc95f2e6485cb12b8d233b671cf7e6bcb2df2b4
+--- /dev/null
++++ b/tests/acceptance/test_current_lifecycle.py
+@@ -0,0 +1,143 @@
++"""A closed generation cannot create workers, apply a context, or acknowledge renewal."""
++import asyncio
++from contextlib import suppress
++from types import SimpleNamespace
++import threading
++
++import pytest
++
++from qtrade_agent.ossbox import institution
++from relay.gateway_paths import CONTRACT, InstitutionKeys
++from relay.protocol import ProtocolError
++from server.receiver_ledger import account_lock
++
++PAIR = ('native-slot','1234567')
++PAYLOAD = {'payload':{'contract':CONTRACT,'op':'activate_context','context_id':'fixture-context',
++                       'context_version':1,'renewal_challenge':'a'*32}}
++
++
++class LocalHost:
++    def __init__(self, level, release=None):
++        self.level=level
++        self.release=release
++        self.entered=asyncio.Event()
++        self._active=self._intake_ok=False
++        self._worker=None
++        self.activated=[]
++        self.acks=[]
++        self.bridge=SimpleNamespace(adapters={'oss':SimpleNamespace(
++            store=SimpleNamespace(source_highwater=2),publish_manifest=self.acks.append)})
++        self.ledger=SimpleNamespace(binding=SimpleNamespace(channel='qidian'),activate_context=self.activate)
++
++    async def start(self):
++        self.entered.set()
++        if self.release:await self.release.wait()
++        self._active=self._intake_ok=True
++
++    async def stop(self):
++        self._active=False
++        if self._worker:await asyncio.shield(self._worker)
++
++    def activate(self,identity,version,**_):
++        self.activated.append(identity)
++        return {'context_id':identity,'context_version':version}
++
++
++def build(tmp, factory):
++    keys=InstitutionKeys('inst','inst',b'x'*32,b'y'*32)
++    row={'id':PAIR[0],'self_uid':PAIR[1],'channel':'qidian','state':'running'}
++    settings=SimpleNamespace(workbench_id='workbench',saved=lambda:None,view=lambda:{'workbench_name':'test'})
++    c=institution.InstitutionCollectorHost(store=SimpleNamespace(list_accounts=lambda channel:[row] if channel=='qidian' else []),
++        bus=None,loop=asyncio.get_running_loop(),keys=keys,config={'workbench_name':'test','contract':CONTRACT},
++        settings=settings,data_dir=tmp,legacy_inbox_disabled=lambda:True,host_factory=factory,
++        client_factory=lambda _:None,friends_provider=lambda _:[],organization_provider=lambda _: {})
++    c.publisher.directory=lambda rows:None
++    async def idle():
++        while c.active:await asyncio.sleep(.001)
++    c._presence_loop=c._contacts_loop=idle
++    return c
++
++
++def held(c):
++    with pytest.raises(BlockingIOError):
++        with account_lock(c.root/'collector-worker',c.keys.binding(c.workbench,'directory'),blocking=False):
++            pytest.fail('another worker acquired the draining lease')
++
++
++def test_slow_start_cannot_revive_host_and_stop_is_joinable(tmp_path,monkeypatch):
++    monkeypatch.setattr(institution,'STOP_TIMEOUT_SECONDS',.03)
++    async def scenario():
++        release=asyncio.Event()
++        first=LocalHost('first',release);second=LocalHost('second')
++        pending=iter([first,second]);c=build(tmp_path,lambda _:next(pending))
++        starting=asyncio.create_task(c.start())
++        await first.entered.wait()
++        lease=c._lease
++        results = await asyncio.gather(c.stop(), c.stop(), return_exceptions=True)
++        assert all(isinstance(result, asyncio.TimeoutError) for result in results)
++        assert c.settings.state=='stopping' and not c.active
++        held(c)
++        with pytest.raises(RuntimeError,match='STOP_IN_PROGRESS'):
++            await c.start()
++        with pytest.raises(ProtocolError):
++            c._sync_request(lease,PAIR,first,PAYLOAD)
++        release.set()
++        with pytest.raises(RuntimeError,match='START_INTERRUPTED'):await starting
++        await asyncio.wait_for(asyncio.shield(c._stop_task),1)
++        assert not first._active and c.settings.state=='stopped' and not c.hosts
++        await c.start()
++        with pytest.raises(ProtocolError):c._sync_request(lease,PAIR,first,PAYLOAD)
++        assert c.hosts[PAIR] is second and not first.activated
++        c._sync_request(c._lease,PAIR,second,PAYLOAD)
++        assert second.acks[0]['renewal_challenge']=='a'*32 and len(second.activated)==1
++        await c.stop()
++    asyncio.run(scenario())
++
++
++def test_stopping_during_context_write_never_publishes_late_ack(tmp_path,monkeypatch):
++    monkeypatch.setattr(institution,'STOP_TIMEOUT_SECONDS',.03)
++    async def scenario():
++        host=LocalHost('old');c=build(tmp_path,lambda _:host);await c.start()
++        entered=threading.Event();release=threading.Event()
++        def paused(*args,**kwargs):
++            entered.set()
++            if not release.wait(2):raise TimeoutError()
++            return host.activate(*args,**kwargs)
++        host.ledger.activate_context=paused
++        async def receive():
++            with suppress(ProtocolError):
++                await asyncio.to_thread(c._sync_request,c._lease,PAIR,host,PAYLOAD)
++        host._worker=asyncio.create_task(receive())
++        assert await asyncio.to_thread(entered.wait,1)
++        try:
++            with pytest.raises(asyncio.TimeoutError):
++                await c.stop()
++            assert c.settings.state=='stopping'
++            held(c)
++        finally:release.set()
++        await asyncio.wait_for(asyncio.shield(c._stop_task),1)
++        assert not host.acks and c.settings.state=='stopped'
++    asyncio.run(scenario())
++
++
++def test_native_call_can_outlive_worker_but_not_its_institution_lease(tmp_path,monkeypatch):
++    monkeypatch.setattr(institution,'STOP_TIMEOUT_SECONDS',.03)
++    async def scenario():
++        completed=asyncio.Event()
++        host=object.__new__(institution.InstitutionAccountHost)
++        host._active=host._intake_ok=True;host._worker=None;host._wake=asyncio.Event()
++        host._tick_lock = asyncio.Lock()
++        host.bridge = SimpleNamespace(native_quiescent=completed.is_set)
++        async def start():
++            host._active=True
++        host.start=start
++        c=build(tmp_path,lambda _:host)
++        await c.start()
++        with pytest.raises(asyncio.TimeoutError):
++            await c.stop()
++        assert c.settings.state=='stopping' and not host._active
++        held(c)
++        completed.set()
++        await asyncio.wait_for(asyncio.shield(c._stop_task),1)
++        assert c.settings.state=='stopped' and c._lease is None
++    asyncio.run(scenario())
+diff --git a/tests/acceptance/test_current_media_retry.py b/tests/acceptance/test_current_media_retry.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2dd279fb64c4e82cac6ef9602258b7c441210262
+--- /dev/null
++++ b/tests/acceptance/test_current_media_retry.py
+@@ -0,0 +1,190 @@
++"""Independent checks for stalled media at a page head or after an interrupted text publish."""
++import asyncio
++from contextlib import closing, nullcontext
++from hashlib import sha256
++import json
++import sqlite3
++from types import SimpleNamespace
++
++import pytest
++from relay.protocol import ProtocolError
++from server.file_gateway_transport import CollectorNotReady
++from test_xunjia_v22_host import build, observe
++from test_spec_replica_depth_20261102 import local, observe as commit_message
++from test_spec_host_shared_media_retention_20261103 import prepare_media
++
++
++@pytest.fixture
++def open_core(tmp_path):
++    with closing(asyncio.new_event_loop()) as loop:
++        stores = []
++        def open_host():
++            host, bridge, _ = build(tmp_path, loop)
++            stores.append(host.store.con)
++            return host, bridge
++        yield open_host
++        for connection in stores:
++            connection.close()
++
++
++def media_queue(host, count, prepare, published):
++    # Only the external source, remote publication and expiry clock are replaced.
++    # Page selection, per-row error handling and committed fingerprints use the host database.
++    host.retention_owner = SimpleNamespace(lock=nullcontext, cleanup=lambda now: None)
++    host._retention_guard = lambda event: nullcontext(True)
++    host.media_provider = prepare
++    host._prepare_media = prepare
++    host._restore_inline_event = lambda event, facts: None
++    host._publish_media_manifest = lambda adapter, event, payload, identity, attachments: published.add(event["event_id"])
++    with host._db() as db:
++        for index in range(count):
++            identity = f"item-{index}"
++            event = dict(event_id=identity, ext_msg_id=identity, peer_id="peer", media_manifest_id="media-" + identity)
++            db.execute("INSERT INTO host_media(event_id,body) VALUES(?,?)", (identity, json.dumps(event)))
++
++
++@pytest.mark.parametrize("count,blocked", [(2, {0}), (41, {0, 20})], ids=["same-page", "multiple-pages"])
++def test_bad_page_heads_preserve_other_publications_and_recover(open_core, count, blocked):
++    host, _ = open_core()
++    failed = {f"item-{n}" for n in blocked}
++    published = set()
++    def prepare(event):
++        if event["event_id"] in failed:
++            raise OSError("transient media read")
++        return dict(attachments=[], media=[], media_state="pending")
++    media_queue(host, count, prepare, published)
++    all_ids = {f"item-{n}" for n in range(count)}
++    pages = (count + 19) // 20
++    for _ in range(pages):
++        host._flush_media()
++    assert published == all_ids - failed
++    with host._db() as db:
++        states = dict(db.execute("SELECT event_id,fingerprint FROM host_media"))
++    assert set(states) == all_ids
++    assert {key for key, value in states.items() if not value} == failed
++    failed.clear()
++    for _ in range(pages):
++        host._flush_media()
++    assert published == all_ids
++
++
++@pytest.mark.parametrize("error", [ProtocolError, CollectorNotReady, sqlite3.IntegrityError])
++def test_permission_protocol_and_integrity_failures_still_abort_the_batch(open_core, error):
++    host, _ = open_core()
++    published = set()
++    failure = error("hard failure")
++    def prepare(event):
++        raise failure
++    media_queue(host, 2, prepare, published)
++    with pytest.raises(error) as stopped:
++        host._flush_media()
++    assert stopped.value is failure
++    assert not published
++    with host._db() as db:
++        assert db.execute("SELECT count(*) FROM host_media WHERE fingerprint=''").fetchone()[0] == 2
++
++
++def unavailable(event):
++    raise OSError("transient media read")
++
++
++@pytest.mark.parametrize("incomplete_inline", [False, True], ids=["pending-text", "protected-inline"])
++def test_restart_preserves_frozen_text_and_never_replaces_missing_attachment_bytes(open_core, incomplete_inline):
++    host, bridge = open_core()
++    normalize = host.port.normalize_native_message
++    references = [{"type": "file", "name": "document"}]
++    host.port.normalize_native_message = lambda row, **kw: {**normalize(row, **kw), "media": references}
++    host.media_provider = unavailable
++    bridge.fail_publication = True
++    observe(host, event_id="committed-media", text="stored text")
++    with pytest.raises(OSError):
++        host._flush_native()
++    with host._db() as db:
++        row = db.execute("SELECT event_id,body,published FROM host_event").fetchone()
++        frozen = json.loads(row["body"])
++        assert row["published"] == 0 and frozen["media"] == references
++        assert frozen["media_state"] == "pending" and frozen["attachments"] == []
++        if incomplete_inline:
++            frozen.update(media_state="ready", attachments=[{"sha256": sha256(b"old").hexdigest(), "size": 3}])
++            db.execute("UPDATE host_event SET body=? WHERE event_id=?", (json.dumps(frozen), row["event_id"]))
++    restarted, outbound = open_core()
++    restarted.media_provider = unavailable
++    restarted._active = True
++    for _ in range(2):
++        restarted._flush_native()
++    with restarted._db() as db:
++        row = db.execute("SELECT body,published FROM host_event").fetchone()
++    assert json.loads(row["body"]) == frozen
++    if incomplete_inline:
++        assert not outbound.published and row["published"] == 0 and not restarted._publication_ready()
++    else:
++        assert outbound.published == [frozen] and row["published"] == 1 and restarted._publication_ready()
++
++
++@pytest.mark.parametrize("format_", ["inline", "chunked"])
++@pytest.mark.parametrize("condition", ["intact", "missing", "corrupt", "expired", "foreign-reference"])
++def test_reopened_original_bytes_require_current_exact_retention_proof(local, registered_host, monkeypatch, format_, condition):
++    import base64
++    from relay.gateway_paths import CHUNK_BYTES
++
++    prepare_media(local)
++    raw = b"original-inline" if format_ == "inline" else b"x" * (CHUNK_BYTES + 7)
++    digest = sha256(raw).hexdigest()
++    media_id, = local.store.con.execute("SELECT id FROM media").fetchone()
++    local.store.con.execute("UPDATE media SET sha256=? WHERE id=?", (digest, media_id))
++    item = dict(sha256=digest, size=len(raw), mime="application/octet-stream")
++    def source(event):
++        facts = dict(attachments=[dict(item)], media=event["media"], media_state="ready" if format_ == "inline" else "chunked")
++        if format_ == "inline":
++            facts["attachments"][0]["content_base64"] = base64.b64encode(raw).decode("ascii")
++        else:
++            facts["_media_blobs"] = {digest: raw}
++        return facts
++    old = local.host
++    old.media_provider = source
++    commit_message(local, ext="source-reference", media=[{"media_id": media_id, "state": "ready", "kind": "file"}])
++    def interrupted(*args, **kwargs):
++        raise OSError("original publication interrupted")
++    monkeypatch.setattr(old.bridge, "publish_native", interrupted)
++    with pytest.raises(OSError):
++        old._flush_native()
++    with old._db() as db:
++        row = db.execute("SELECT event_id,body,published FROM host_event").fetchone()
++        assert row["published"] == 0
++        original = json.loads(row["body"])
++        assert original["attachments"][0]["sha256"] == digest
++        event_key = "event:" + row["event_id"]
++        refs = old.retention_owner.media_refs(db, source=event_key)
++        assert refs and all(old.retention_owner.media_live(ref, int(local.now[0] * 1000)) for ref in refs)
++        if condition in ("expired", "foreign-reference"):
++            # Affect only one required target, leaving the other chunk's proof valid.
++            changed = refs[-1]["reference_id"]
++            if condition == "expired":
++                local.now[0] = max(local.now[0], (refs[-1]["ready_ms"] + 100) / 1000)
++                db.execute("UPDATE host_media_ref SET media_deadline_ms=ready_ms WHERE reference_id=?", (changed,))
++            else:
++                db.execute("UPDATE host_media_ref SET target_kind='manifest',target_id='different-target' WHERE reference_id=?", (changed,))
++        elif condition in ("missing", "corrupt"):
++            if format_ == "inline":
++                if condition == "missing":
++                    del original["attachments"][0]["content_base64"]
++                else:
++                    original["attachments"][0]["content_base64"] = base64.b64encode(b"?" * len(raw)).decode("ascii")
++                db.execute("UPDATE host_event SET body=? WHERE event_id=?", (json.dumps(original), row["event_id"]))
++            else:
++                spool = old.state_path.parent / "native-media" / digest
++                if condition == "missing":
++                    spool.unlink()
++                else:
++                    spool.write_bytes(b"?" * len(raw))
++    host = registered_host(local.owner, local.store.get_account(old.port.account_id))
++    host.media_provider = unavailable
++    publications = []
++    monkeypatch.setattr(host.bridge, "publish_native", lambda body, **kw: publications.append(body))
++    host._flush_native()
++    with host._db() as db:
++        record = db.execute("SELECT published FROM host_event WHERE event_id=?", (row["event_id"],)).fetchone()
++    if condition == "intact":
++        assert publications == [original] and record["published"] == 1
++    else:
++        assert not publications and record["published"] == 0
+diff --git a/tests/acceptance/test_current_org_directory.py b/tests/acceptance/test_current_org_directory.py
+index 3c0a82af8d6767ea7f2c8073bcbcc701f23437b9..159154ce0fe7ed05dd161103a9a29f2ef04a1091 100644
+--- a/tests/acceptance/test_current_org_directory.py
++++ b/tests/acceptance/test_current_org_directory.py
+@@ -18,7 +18,7 @@ from relay.protocol import Codec
+
+
+ @pytest.fixture
+-def organization_chain(tmp_path):
++def organization_chain(tmp_path, leased_collector):
+     uid="3000000001"
+     source=tmp_path/(uid+".db")
+     org=tmp_path/(uid+"-org.db");people=tmp_path/(uid+"-org-member.db")
+@@ -52,7 +52,7 @@ def organization_chain(tmp_path):
+         legacy_inbox_disabled=lambda:True,
+         friends_provider=lambda row:app._xunjia_v22_contacts(row)["contacts"],
+         organization_provider=app._xunjia_v22_contacts,clock=lambda:now[0],client_factory=Client)
+-    host.active=True
++    leased_collector(host)
+     def publications():
+         binding=keys.binding("synthetic-org-wb","organization")
+         return [Codec(binding,clock=lambda:now[0]).unpack(blob) for path,_,blob in uploaded if path==ORGANIZATION_PATH]
+diff --git a/tests/acceptance/test_spec_host_retention_native_loop_20261103.py b/tests/acceptance/test_spec_host_retention_native_loop_20261103.py
+index a5b6afb86eec2ec5c0dee838536a3f41b221539f..3112f737f84e21e2a1e1bbff56a24a7a90bd6043 100644
+--- a/tests/acceptance/test_spec_host_retention_native_loop_20261103.py
++++ b/tests/acceptance/test_spec_host_retention_native_loop_20261103.py
+@@ -16,7 +16,7 @@ from test_spec_replica_depth_20261102 import local, observe, START, BODY
+ def test_inflight_native_callback_can_import_event_without_retention_lock_cycle(local, monkeypatch, background_cleanup):
+     ledger = local.host.ledger
+     binding = ledger.binding
+-    command = {"owner_user_id": binding.owner_user_id, "account_uid": binding.account_uid,
++    command = {"kind": "send_text", "op": "send_text", "account_epoch": local.host.port.identity_epoch, "owner_user_id": binding.owner_user_id, "account_uid": binding.account_uid,
+         "workbench_id": binding.workbench_id, "command_id": "synthetic-host-loop-command",
+         "peer_id": "synthetic-peer", "control_version": 1, "content_hash": "a" * 64,
+         "text": BODY, "created_at": START, "expires_at": START + 120,
+diff --git a/tests/acceptance/test_spec_host_retention_owner_20261103.py b/tests/acceptance/test_spec_host_retention_owner_20261103.py
+index e3d82be35832d325d82517b8e867f39b37f66988..3de3cfa1fb4281f8390992cee25aa58ed5672742 100644
+--- a/tests/acceptance/test_spec_host_retention_owner_20261103.py
++++ b/tests/acceptance/test_spec_host_retention_owner_20261103.py
+@@ -17,7 +17,7 @@ def test_same_registered_host_can_be_reconstructed(local):
+     assert rebuilt.retention_owner.record["account_id"] == "qd90"
+
+
+-def test_stopped_local_slot_does_not_block_replacement_with_same_native_identity(local):
++def test_stopped_local_slot_does_not_block_replacement_with_same_native_identity(local, registered_host):
+     local.store.patch_account("qd90", retention_days=7)
+     observe(local, ext="before-local-slot-replacement")
+     local.host._flush_native()
+@@ -26,7 +26,7 @@ def test_stopped_local_slot_does_not_block_replacement_with_same_native_identity
+     local.store.set_account_state("qd90", "stopped")
+     local.store.ensure_account("qd91", "qidian", state="running", self_uid="10001")
+     local.store.patch_account("qd91", retention_days=30)
+-    rebuilt = local.owner._make_host(local.store.get_account("qd91"))
++    rebuilt = registered_host(local.owner, local.store.get_account('qd91'))
+     assert rebuilt.state_path == original_path, "stable native identity must retain its existing ledger"
+     msg = Message(account_id="qd91", channel="qidian", session=Session("qd91", "20002", "private"),
+         dir="in", type="text", text=BODY, ts_ms=int(local.now[0] * 1000),
+diff --git a/tests/acceptance/test_spec_replica_depth_20261102.py b/tests/acceptance/test_spec_replica_depth_20261102.py
+index 2b04a6c145d5383a05ecdb6d98c47e1bce70c15e..9b27cd05308a015b2da5e19809acf56970c3f679 100644
+--- a/tests/acceptance/test_spec_replica_depth_20261102.py
++++ b/tests/acceptance/test_spec_replica_depth_20261102.py
+@@ -42,7 +42,7 @@ class Queue:
+
+
+ @pytest.fixture
+-def local(tmp_path, monkeypatch):
++def local(tmp_path, monkeypatch, registered_host):
+     now = [START]
+     monkeypatch.setattr("qtrade_agent.ossbox.xunjia_v22.time.time", lambda: now[0])
+     store = Store(str(tmp_path / "agent.db"), clock=lambda: int(now[0] * 1000)).open()
+@@ -58,7 +58,7 @@ def local(tmp_path, monkeypatch):
+         settings=SimpleNamespace(workbench_id="synthetic-wb"), data_dir=tmp_path,
+         legacy_inbox_disabled=lambda: True, friends_provider=lambda *_: [],
+         organization_provider=lambda: {}, clock=lambda: now[0], client_factory=client)
+-    host = owner._make_host(store.get_account("qd90"))
++    host = registered_host(owner, store.get_account('qd90'))
+     state = SimpleNamespace(now=now, store=store, owner=owner, host=host, root=tmp_path,
+                             transport=host.bridge.adapters["oss"])
+     del host, owner
+diff --git a/tests/acceptance/test_xunjia_v22_host.py b/tests/acceptance/test_xunjia_v22_host.py
+index 2c77e222a5e1077f6f1c02e7ed08d3125dfbd33f..351cacf60559583f2e4813acf74c99cc25cc160e 100644
+--- a/tests/acceptance/test_xunjia_v22_host.py
++++ b/tests/acceptance/test_xunjia_v22_host.py
+@@ -101,7 +101,7 @@ class Bridge:
+ def build(tmp_path, loop, *, legacy_disabled=lambda: True, bus_guard=True):
+     binding = SimpleNamespace(owner_user_id="synthetic-owner", account_uid="synthetic-account", workbench_id="synthetic-workbench")
+     bridge, port = Bridge(binding), Port(binding)
+-    host = XunjiaV22Host(store=SimpleNamespace(outbox_seq_bounds=lambda: (0, 0)),
++    host = XunjiaV22Host(store=SimpleNamespace(outbox_seq_bounds=lambda: (0, 0), con=Store(str(tmp_path / "native-source.sqlite")).open().con),
+         bus=SimpleNamespace(supports_xunjia_v22_guard=bus_guard), loop=loop, binding=binding,
+         bridge=bridge, port=port, state_path=tmp_path / "host.sqlite3",
+         legacy_inbox_disabled=legacy_disabled)
+@@ -244,6 +244,7 @@ def test_host_never_accepts_old_business_commands_or_another_account_event(tmp_p
+ @pytest.mark.parametrize("version", ["1", "2.2", "future-version"])
+ def test_current_institution_start_owns_real_native_core_for_any_retired_version(tmp_path, monkeypatch, version):
+     from relay.gateway_paths import InstitutionKeys, CONTRACT
++    from qtrade_agent.bus.bus import Bus
+     from relay.file_gateway import GatewayAuth
+     monkeypatch.setenv("XUNJIA_COLLECTOR_VERSION", version)
+     async def run():
+@@ -257,7 +258,7 @@ def test_current_institution_start_owns_real_native_core_for_any_retired_version
+                 loop.call_soon_threadsafe(uploaded.set)
+             def pending(self): return 0
+         settings = SimpleNamespace(workbench_id="synthetic-workbench", view=lambda: {"workbench_name":"desk"}, saved=lambda:None)
+-        host = InstitutionCollectorHost(store=store, bus=SimpleNamespace(supports_xunjia_v22_guard=True),
++        host = InstitutionCollectorHost(store=store, bus=Bus(store=store, events=None, adapters={}, cfg=None),
+             loop=loop, keys=InstitutionKeys.from_auth(GatewayAuth("synthetic", b"0123456789abcdef")),
+             config={"workbench_name":"desk", "contract":CONTRACT}, settings=settings, data_dir=tmp_path,
+             legacy_inbox_disabled=lambda:True, friends_provider=lambda _:[],
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 088027811144584b99720a974df9c4a491e27409..b6562b5d416863a99f8f80a0610c35f1808999d2 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -150,3 +150,43 @@ def jbody(resp):
+     """
+     body = resp.json()
+     return {k: v for k, v in body.items() if k != "trace_id"} if isinstance(body, dict) else body
++
++
++@pytest.fixture
++def leased_collector(tmp_path):
++    """Run a single internal step under the same directory lock used by start()."""
++    import asyncio
++    from contextlib import ExitStack
++    from relay.gateway_paths import InstitutionKeys
++    from server.receiver_ledger import account_lock
++
++    with ExitStack() as stack:
++        def acquire(host):
++            if not hasattr(host, "root"):
++                host.root = tmp_path
++                host.keys = InstitutionKeys("test", "test-owner", b"s" * 32, b"a" * 32)
++                host.workbench = "test-workbench"
++            lock = account_lock(host.root / "collector-worker", host.keys.binding(host.workbench, "directory"), blocking=False)
++            stack.enter_context(lock)
++            stack.callback(setattr, host, "_lease", None)
++            stack.callback(setattr, host, "active", False)
++            host._lease = lock
++            host.active = True
++            if not hasattr(host, "_accounts_lock"):
++                host._accounts_lock = asyncio.Lock()
++            return lock
++
++        yield acquire
++
++
++@pytest.fixture
++def registered_host(leased_collector):
++    """Stage a bound account for a single journal or transport step."""
++    def register(owner, row):
++        if owner._lease is None:
++            leased_collector(owner)
++        host = owner._make_host(row)
++        owner.hosts[row["id"], str(row["self_uid"])] = host
++        host._replay()
++        return host
++    return register
+diff --git a/tests/test_institution_dual_end.py b/tests/test_institution_dual_end.py
+index eaaf52608daae584d81686f817b951234efad96f..a65433fed15ffbcbbeaabb0bbcb8be9ce4449c49 100644
+--- a/tests/test_institution_dual_end.py
++++ b/tests/test_institution_dual_end.py
+@@ -16,7 +16,7 @@ NOW=1800000000
+
+
+ @pytest.fixture
+-def endpoints(tmp_path):
++def endpoints(tmp_path, leased_collector):
+     queues=defaultdict(list)
+     class Client:
+         def __init__(self,path):self.path=path;self.queue_identity=('synthetic-relay',path)
+@@ -33,6 +33,10 @@ def endpoints(tmp_path):
+     service=InstitutionTransport(local,Client(paths['uplink_path']),Client(paths['downlink_path']),
+         tmp_path/'service.db',role='service',institution_owner=keys.owner_id,clock=lambda:NOW)
+     service.online_guard=lambda:True
++    from types import SimpleNamespace
++    owner = SimpleNamespace(root=tmp_path, keys=keys, workbench=wire.workbench_id)
++    generation = leased_collector(owner)
++    collector.readiness_guard = collector.publication_guard = lambda: owner.active and owner._lease is generation
+     return keys,collector,service,paths,queues
+
+
+@@ -45,7 +49,7 @@ def publish_event(collector):
+
+ def command(service):
+     binding=service.binding
+-    return {'owner_user_id':binding.owner_user_id,'account_uid':binding.account_uid,
++    return {"kind": "send_text", "op": "send_text", "account_epoch": 0, 'owner_user_id':binding.owner_user_id,'account_uid':binding.account_uid,
+         'workbench_id':binding.workbench_id,'channel':'wechat','command_id':'authorized-command',
+         'peer_id':'synthetic-peer','control_version':1,'text':'synthetic authorized reply',
+         'content_hash':digest('immutable-authority'),'expires_at':NOW+120,'transport':'oss',
+diff --git a/tests/test_institution_fresh_context.py b/tests/test_institution_fresh_context.py
+index 081e3b04280d1d457003d6c19f2642f0241a0d7d..647d6d7ba8ecaefaa6dbd8ed6cf7f53542edab21 100644
+--- a/tests/test_institution_fresh_context.py
++++ b/tests/test_institution_fresh_context.py
+@@ -8,7 +8,7 @@ from relay.protocol import Binding,ProtocolError
+ from relay.gateway_paths import CONTRACT
+
+
+-def test_signed_account_context_activates_receiver_and_publishes_ack(tmp_path):
++def test_signed_account_context_activates_receiver_and_publishes_ack(tmp_path, leased_collector):
+     binding=Binding('synthetic-owner','10001','synthetic-wb',b'a'*16,b'b'*32)
+     ledger=ReceiverLedger(tmp_path/'receiver.db',binding,clock=lambda:1800000000)
+     messages=[];sync=[];loop=asyncio.new_event_loop()
+@@ -17,15 +17,18 @@ def test_signed_account_context_activates_receiver_and_publishes_ack(tmp_path):
+     channel=SimpleNamespace(store=SimpleNamespace(source_highwater=12),publish_manifest=messages.append)
+     account=SimpleNamespace(ledger=ledger,bridge=SimpleNamespace(adapters={'oss':channel}))
+     host.hosts={('qd1','10001'):account};host.publisher=SimpleNamespace(request_sync=lambda uid,org:sync.append((uid,org)))
++    pair = next(iter(host.hosts))
++    account._active = True
++    generation = leased_collector(host)
+     data={'payload':{'contract':CONTRACT,'op':'activate_context','context_id':'fresh-c1','context_version':1800000000000000}}
+     try:
+-        host._sync_request('10001',data)
++        host._sync_request(generation, (pair[0], '10001'), account,data)
+         with ledger._db() as db:
+             assert db.execute('SELECT context_id FROM rx_context').fetchone()[0]=='fresh-c1'
+         assert messages[0]['op']=='context_ready' and messages[0]['context_id']=='fresh-c1'
+         assert messages[0]['source_highwater']==12 and sync==[('10001',False)]
+-        host._sync_request('10001',data)
++        host._sync_request(generation, (pair[0], '10001'), account,data)
+         assert len(messages)==2 and messages[1]==messages[0]
+-        with pytest.raises(ProtocolError,match='NOT_READY'):host._sync_request('other-account',data)
++        with pytest.raises(ProtocolError,match='NOT_READY'):host._sync_request(generation, (pair[0], 'other-account'), account,data)
+         assert len(messages)==2
+     finally:loop.close()
+diff --git a/tests/test_institution_native_presence.py b/tests/test_institution_native_presence.py
+index 0325ca88c557413d957a0366b650f965609d5e18..37d8a84d1e80a22958fa6f2c7f6e7ad2953ec4d3 100644
+--- a/tests/test_institution_native_presence.py
++++ b/tests/test_institution_native_presence.py
+@@ -50,7 +50,7 @@ def test_wrong_native_identity_is_not_current_account_online():
+ def test_read_failure_not_classified_as_kick():
+  r=asyncio.run(NativePresenceProbe(FakeUI(failure=True))(row()));assert r['state']=='unknown' and 'KICK' not in r['code']
+ 
+-def test_timeout_does_not_renew_last_confirmed_online_lease(tmp_path):
++def test_timeout_does_not_renew_last_confirmed_online_lease(tmp_path, leased_collector):
+  async def case():
+   clock=[1800000000];answer={'state':'online','self_uid':'10001','code':'NATIVE_MAIN_VISIBLE'}
+   async def probe(_):return dict(answer)
+@@ -58,7 +58,7 @@ def test_timeout_does_not_renew_last_confirmed_online_lease(tmp_path):
+    def list_accounts(self,channel):return [row()]
+   settings=SimpleNamespace(workbench_id='wb-a',view=lambda:{'workbench_name':'desk'},saved=lambda:None)
+   m=InstitutionCollectorHost(store=Store(),bus=None,loop=asyncio.get_running_loop(),keys=InstitutionKeys.from_auth(GatewayAuth('synthetic',b'0123456789abcdef')),config={'workbench_name':'desk','contract':'its-relay-path-v1'},settings=settings,data_dir=tmp_path,legacy_inbox_disabled=lambda:True,friends_provider=lambda _:[],organization_provider=lambda _:None,clock=lambda:clock[0],presence_provider=probe)
+-  m.active=True
++  leased_collector(m)
+   assert not m.online('qd01','10001')
+   await m.probe_presence_once();assert m.online('qd01','10001')
+   answer.update(state='unknown',code='NATIVE_PRESENCE_UNAVAILABLE');clock[0]+=59
+diff --git a/tests/test_institution_source_lifecycle_developer.py b/tests/test_institution_source_lifecycle_developer.py
+index 7650ff90836ff353f6e1e8e3a347efd78f0ea696..cc0f715e3d00c19658dd0fafa732c762dd157721 100644
+--- a/tests/test_institution_source_lifecycle_developer.py
++++ b/tests/test_institution_source_lifecycle_developer.py
+@@ -24,10 +24,10 @@ class FakeHost:
+         self.events.append(('stop-done',self.aid))
+
+
+-def collector(rows, existing, events):
++def collector(rows, existing, events, leased_collector):
+     value = object.__new__(InstitutionCollectorHost)
+     value.rows = lambda: rows
+-    value.active = True
++    leased_collector(value)
+     value.presence_provider = None
+     value.presence = {}
+     value.clock = lambda: 1800000000
+@@ -39,13 +39,13 @@ def collector(rows, existing, events):
+     return value
+
+
+-def test_old_consumer_remains_tracked_until_stop_finishes_before_replacement():
++def test_old_consumer_remains_tracked_until_stop_finishes_before_replacement(leased_collector):
+     async def run():
+         events, rows = [], [row('old',state='stopped'),row('new'),row('other',uid='20002')]
+         original = deepcopy(rows)
+         gate = asyncio.Event()
+         old, other = FakeHost('old',events,gate=gate), FakeHost('other',events)
+-        value = collector(rows,{('old','10001'):old,('other','20002'):other},events)
++        value = collector(rows,{('old','10001'):old,('other','20002'):other},events, leased_collector)
+         task = asyncio.create_task(value.reconcile_accounts())
+         await asyncio.sleep(0)
+         assert ('stop-begin','old') in events and ('start','new') not in events
+@@ -60,12 +60,12 @@ def test_old_consumer_remains_tracked_until_stop_finishes_before_replacement():
+
+
+ @pytest.mark.parametrize('old_row_present',[True,False])
+-def test_stop_failure_keeps_tracking_blocks_same_uid_and_allows_other_uid(old_row_present):
++def test_stop_failure_keeps_tracking_blocks_same_uid_and_allows_other_uid(old_row_present, leased_collector):
+     async def run():
+         events = []
+         rows = ([row('old',state='stopped')] if old_row_present else []) + [row('new'),row('other',uid='20002')]
+         old = FakeHost('old',events,stop_fails=True)
+-        value = collector(rows,{('old','10001'):old},events)
++        value = collector(rows,{('old','10001'):old},events, leased_collector)
+         history = value.histories[('old','10001')]
+         await value.reconcile_accounts()
+         assert value.hosts[('old','10001')] is old and value.histories[('old','10001')] is history
+@@ -79,12 +79,12 @@ def test_stop_failure_keeps_tracking_blocks_same_uid_and_allows_other_uid(old_ro
+     asyncio.run(run())
+
+
+-def test_multiple_active_sources_retire_all_consumers_and_preserve_other_uid():
++def test_multiple_active_sources_retire_all_consumers_and_preserve_other_uid(leased_collector):
+     async def run():
+         events = []
+         rows = [row('a'),row('b',state='degraded'),row('other',uid='20002')]
+         existing = {(r['id'],r['self_uid']):FakeHost(r['id'],events) for r in rows}
+-        value = collector(rows,existing,events)
++        value = collector(rows,existing,events, leased_collector)
+         await value.reconcile_accounts()
+         assert set(value.hosts) == {('other','20002')}
+         assert ('stop-done','a') in events and ('stop-done','b') in events
+@@ -92,10 +92,10 @@ def test_multiple_active_sources_retire_all_consumers_and_preserve_other_uid():
+     asyncio.run(run())
+
+
+-def test_all_stopped_sources_retire_without_deleting_source_rows():
++def test_all_stopped_sources_retire_without_deleting_source_rows(leased_collector):
+     async def run():
+         events, rows = [], [row('old',state='stopped')]
+-        value = collector(rows,{('old','10001'):FakeHost('old',events)},events)
++        value = collector(rows,{('old','10001'):FakeHost('old',events)},events, leased_collector)
+         await value.reconcile_accounts()
+         assert value.hosts == {} and value.histories == {}
+         assert rows == [row('old',state='stopped')]
+diff --git a/tests/test_wechat_uplink_settings.py b/tests/test_wechat_uplink_settings.py
+index 5b3500d4ca5b2277072f9316d14d79973c39ee5f..efaa44f6ad9bbfdacbdba4363210465e2584db2b 100644
+--- a/tests/test_wechat_uplink_settings.py
++++ b/tests/test_wechat_uplink_settings.py
+@@ -97,9 +97,9 @@ def collector(local, rig3, tmp_path, endpoints):
+     )
+
+
+-def test_api_controls_existing_account_transport_and_preserves_pending_event(local, rig3, collector, endpoints):
++def test_api_controls_existing_account_transport_and_preserves_pending_event(local, rig3, collector, endpoints, registered_host):
+     _, _, service, paths, queues = endpoints
+-    host = collector._make_host(rig3.store.get_account("wx01"))
++    host = registered_host(collector, rig3.store.get_account('wx01'))
+     active_transport = host.bridge.adapters["oss"]
+     uplink = queues[paths["uplink_path"]]
+     status(local.put(url("wx01"), headers=headers("operator"), json={"enabled": False}), "wx01", False)
+@@ -114,20 +114,20 @@ def test_api_controls_existing_account_transport_and_preserves_pending_event(loc
+     assert service.codec.unpack(packet)["payload"]["ext_msg_id"] == "native-42"
+
+
+-def test_slot_takeover_cannot_release_another_accounts_held_packets(local, rig3, collector, endpoints):
++def test_slot_takeover_cannot_release_another_accounts_held_packets(local, rig3, collector, endpoints, registered_host):
+     _, _, service, paths, queues = endpoints
+     store = rig3.store
+     store.upsert_api_client(app_id="original", name="original", level="admin",
+                             token="synthetic-original", allow_accounts=["wx01"])
+     store.pool_set("windows", slot_holder="wx01")
+-    original = collector._make_host(store.get_account("wx01")).bridge.adapters["oss"]
++    original = registered_host(collector, store.get_account('wx01')).bridge.adapters["oss"]
+     status(local.put(url("wx01"), headers=headers("original"), json={"enabled": False}), "wx01", False)
+     assert publish_event(original) == 1
+     assert store.wechat_slot_release_holder("wx01") == 1
+     store.set_account_state("wx01", "stopped")
+     store.set_account_state("wx02", "running", self_uid="shared-native")
+     store.pool_set("windows", slot_holder="wx02")
+-    replacement = collector._make_host(store.get_account("wx02")).bridge.adapters["oss"]
++    replacement = registered_host(collector, store.get_account('wx02')).bridge.adapters["oss"]
+
+     status(local.get(url("wx02"), headers=headers("other")), "wx02", False)
+     assert replacement.flush_events() == 0
+diff --git a/tests/test_xunjia_file_gateway_host.py b/tests/test_xunjia_file_gateway_host.py
+index fa1380e562b19b088f63ea07e8d22d94ee397144..dbb849b078bcdadbb62779189678a5477434d14b 100644
+--- a/tests/test_xunjia_file_gateway_host.py
++++ b/tests/test_xunjia_file_gateway_host.py
+@@ -28,8 +28,9 @@ def assemble(tmp_path, *, same_queue=False):
+         if channel == "qidian" else []
+     )
+     bus = SimpleNamespace(supports_xunjia_v22_guard=True)
++    store.native_identity = lambda account_id: {}
+     port = QTradeNativePort(binding=binding, store=store, bus=bus, loop=asyncio.get_running_loop(),
+-        legacy_inbox_disabled=lambda: True, execution_permission=ledger.permission)
++        legacy_inbox_disabled=lambda: True, execution_permission=ledger.permission, identity_epoch=store.native_identity(binding.account_uid).get("epoch", 0))
+     bridge = CollectorBridge(ledger=ledger, adapters={'oss': carrier},
+         native_send=port.native_send, native_reconcile=port.native_reconcile)
+     return XunjiaV22Host(store=store, bus=bus, loop=asyncio.get_running_loop(), binding=binding,
+@@ -42,7 +43,7 @@ def test_current_carrier_keeps_inactive_native_guard_closed(tmp_path):
+         carrier = host.bridge.adapters['oss']
+         assert carrier.role == 'collector'
+         assert carrier.inbound.queue_identity != carrier.outbound.queue_identity
+-        with pytest.raises(TransportUnavailable, match='DIRECT_OSS_RETIRED_USE_FILE_GATEWAY'):
++        with pytest.raises(TypeError, match="object_store"):
+             CollectorBridge(ledger=host.ledger, adapters=host.bridge.adapters,
+                             native_send=host.port.native_send,
+                             native_reconcile=host.port.native_reconcile, object_store=object())
+@@ -66,7 +67,7 @@ def test_current_carrier_rejects_shared_fifo(tmp_path):
+
+
+ def command_for(host, command_id='synthetic-command'):
+-    return {'owner_user_id': host.binding.owner_user_id,
++    return {"kind": "send_text", "op": "send_text", "account_epoch": host.port.identity_epoch, 'owner_user_id': host.binding.owner_user_id,
+             'account_uid': host.binding.account_uid, 'workbench_id': host.binding.workbench_id,
+             'command_id': command_id, 'peer_id': 'synthetic-peer',
+             'text': 'synthetic offline text', 'content_hash': digest('synthetic offline text'),
+diff --git a/tests/test_xunjia_v22_reply_wire.py b/tests/test_xunjia_v22_reply_wire.py
+index 6cba84e64872bfa0e4fb539083774df21b1d4029..b693fb65704aee9e5794b8e6dde3fb35777e78fc 100644
+--- a/tests/test_xunjia_v22_reply_wire.py
++++ b/tests/test_xunjia_v22_reply_wire.py
+@@ -549,7 +549,8 @@ def relay_port():
+         binding = protocol.Binding("synthetic-owner", account_uid, "synthetic-wb", b"a" * 16, b"b" * 32, **kw)
+         loop = asyncio.new_event_loop()
+         loops.append(loop)
+-        port = native_port.QTradeNativePort(binding=binding, store=store, bus=None, loop=loop, legacy_inbox_disabled=lambda: True)
++        account = next(row for row in store.list_accounts(channel=channel) if row["self_uid"] == account_uid)
++        port = native_port.QTradeNativePort(binding=binding, store=store, bus=None, loop=loop, legacy_inbox_disabled=lambda: True, identity_epoch=store.native_identity(account["id"]).get("epoch", 0))
+         port.normalized = []
+         real = port.normalize_native_message
+

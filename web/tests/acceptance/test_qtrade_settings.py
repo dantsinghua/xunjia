@@ -8,7 +8,7 @@ from playwright.sync_api import expect
 @pytest.fixture
 def qt(ui):
     page,base,*_=ui
-    state={'revision':'qt-r1','mode':'fix','shared':True,'enabled':False,'configured':True,'mapped':True,
+    state={'can_manage':True,'revision':'qt-r1','mode':'fix','shared':True,'enabled':False,'configured':True,'mapped':True,
         'host':'qt.synthetic.invalid','port':8443,'username':'synthetic-fix-account','password_set':True,
         'sender_comp_id':'BANK','target_comp_id':'QTRADE','transport':'tls','plaintext_confirmed':False,
         'server_name':'','ca_file':'','client_cert_file':'','client_key_file':'','heartbeat_seconds':60,

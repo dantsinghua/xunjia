@@ -63,15 +63,19 @@ def test_mount_identity_required_at_install(tmp_path, existing, layout):
     elif layout == 'bad_pin':
         (bundle / 'deploy/mount_bootstrap.py').write_text('altered')
     with pytest.raises(ValueError, match='CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED'):
-        control_contract.check_installed(bundle, prefix, installing=existing)
+        control_contract.check_installed(bundle, prefix)
     assert prefix.exists() == existing
 
 
 @pytest.mark.parametrize('name', ['mount_xunjia.py', 'mount_bootstrap.py'])
-def test_frozen_mount_accepted_in_old_and_current_bundle_layout(tmp_path, name):
+def test_frozen_mount_is_accepted_only_in_its_current_bundle_location(tmp_path, name):
     bundle = synthetic_bundle(tmp_path)
     shutil.copyfile(Path(control_contract.__file__).with_name('mount_bootstrap.py'), bundle / 'deploy' / name)
-    assert control_contract.check_installed(bundle, tmp_path / 'prefix', installing=True)['compatible']
+    if name!='mount_bootstrap.py':
+        with pytest.raises(ValueError, match='CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED'):
+            control_contract.check_installed(bundle,tmp_path/'site')
+        return
+    assert control_contract.check_installed(bundle, tmp_path / 'prefix')['compatible']
 
 
 def test_worker_handles_newest_named_job_after_clock_correction(tmp_path, monkeypatch):

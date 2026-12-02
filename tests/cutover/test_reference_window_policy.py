@@ -31,7 +31,7 @@ class Desk:
         self.service = Inquiry(self.store)
         self.flows = SimpleNamespace(analyze=None, decide=None)
         self.engine = Engine(self.service, self.flows, BondTools(None))
-        assert self.engine.context_policy_revision == 'latest_quote_confirmation_v1'
+        assert not hasattr(self.engine, 'context_policy_revision')
         self.seq = 0
 
     def inbound(self, text, **changes):
@@ -114,9 +114,11 @@ def confirm_without_dispatch(case):
     return body, calls[0]
 
 
-def test_default_history_request_is_one_a_call_no_fetch_and_one_same_peer_clarification(window, monkeypatch):
+def test_private_history_request_fails_after_one_analysis_call_without_fetch_or_command(window, monkeypatch):
     case = window
     before = case.quote()
+
+    before_commands = case.service.commands(OWNER)
     incoming = case.inbound('SYN-A 按那条历史报价出500万')
     calls = []
     def model(snapshot):
@@ -125,17 +127,14 @@ def test_default_history_request_is_one_a_call_no_fetch_and_one_same_peer_clarif
     case.flows.analyze = model
     upward = no_upward_query(case, monkeypatch)
     result = case.engine.analyze_thread(OWNER, case.thread, force=True)
-    assert len(calls) == 1 and result['facts_committed'] and not result['accepted']
-    assert result['rejected'][0]['reason'] == 'REFERENCE_CONFIRMATION_REQUIRED'
+    assert len(calls) == 1 and result['facts_committed'] is False
+    assert 'Private model history requests are not supported' in result['repair']['stage_error']
     assert not result['repair']['attempted'] and not upward and case.quote() == before
     current_rows = calls[0]['members'][0]['context']
     assert len(current_rows) == 20 and [row['message_id'] for row in current_rows] == case.default_context_ids
     assert incoming in {row['message_id'] for row in calls[0]['messages']}
     assert case.anchor not in {row['message_id'] for row in current_rows}
-    body, context = confirm_without_dispatch(case)
-    assert context['member_id'] == case.member and context['reference_confirmation_required']
-    assert '3.10' in body['text'] and '上次' in body['text'] and '500' in body['text']
-    assert case.quote() == before and not upward
+    assert case.service.commands(OWNER) == before_commands
 
 
 @pytest.mark.parametrize('observation_form', ['changed_price', 'empty'])
@@ -170,7 +169,13 @@ def test_confirmation_cannot_reactivate_withdrawn_or_previous_day_facts(window, 
         assert case.quote()['confirmed_day'] is None and case.quote()['finality'] == 'UNKNOWN'
     before = case.quote()
     case.inbound('SYN-A 按那条旧报价出500万')
-    case.flows.analyze = lambda _snapshot: legacy_request(case)
+    def current_request(snapshot):
+        from dify.negotiation_v22.node_code import decode_model_output
+        incoming = snapshot['messages'][-1]['message_id']
+        wire = case.envelope(snapshot, [])
+        wire['confirmation_requests'] = [{'member_id':case.member,'side':'ofr','source_ids':[incoming]}]
+        return decode_model_output(wire, {**snapshot,'schema_version':'2.2','stage':'analysis'}, 'analysis')
+    case.flows.analyze = current_request
     upward = no_upward_query(case, monkeypatch)
     result = case.engine.analyze_thread(OWNER, case.thread, force=True)
     assert result['facts_committed'] and not result['accepted']
@@ -206,7 +211,7 @@ def test_default_b_history_request_cannot_create_a_server_fallback_sentence_or_f
     upward = no_upward_query(case, monkeypatch)
     result = case.engine.decide_member(OWNER, case.member)
     assert result['state'] == 'RETRY' and len(calls) == 1 and not upward
-    assert calls[0]['context_policy_revision'] == 'latest_quote_confirmation_v1'
+    assert 'history_results' not in calls[0]
     assert case.service.commands(OWNER) == before_commands
     assert case.reply_context()['context'] == before_window and len(before_window) == 20
     assert case.quote() == before

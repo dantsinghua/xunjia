@@ -204,7 +204,7 @@ def test_incomplete_journal_blocks_new_update_and_can_be_recovered(setup,tmp_pat
     with pytest.raises(DeployError,match='RECOVERY_REQUIRED'):m.install()
     result=m.recover()
     assert result['status']=='recovered' and m.current()==old and not m.unfinished()
-def test_legacy_full_config_migrates_and_old_version_uses_same_shared_config(setup,tmp_path):
+def test_flat_installation_cannot_migrate_in_place(setup,tmp_path):
     m,svc,_,_=setup
     write(m.prefix/'app/server/app.py',"# XUNJIA_DATABASE_URL\n# legacy\n")
     write(m.prefix/'venv/bin/python','# synthetic',0o755)
@@ -218,12 +218,16 @@ def test_legacy_full_config_migrates_and_old_version_uses_same_shared_config(set
     python.parent.mkdir(parents=True, exist_ok=True)
     assert not python.is_symlink()
     shutil.copy2(__import__("sys").executable, python)
-    m.install()
-    assert (m.prefix/'config/transport.json').read_text()=='{"legacy":true}'
-    write(m.prefix/'config/transport.json','{"new-edit":true}',0o600)
-    m.rollback()
-    assert (m.prefix/'app/config/transport.json').read_text()=='{"new-edit":true}'
-def test_legacy_partial_move_is_restored(setup,monkeypatch):
+    shared=m.prefix/'config'
+    shared.mkdir(exist_ok=True)
+    shutil.copy2(m.bundle/'config/xunjia.env',shared/'xunjia.env')
+    current=m.prefix/'current'
+    assert not current.is_symlink()
+    with pytest.raises(DeployError, match='UNSUPPORTED_DEPLOYMENT_LAYOUT'):
+        m.install()
+    assert not current.is_symlink()
+    assert (m.prefix/'app').is_dir() and not (m.prefix/'app').is_symlink()
+def test_flat_installation_never_reaches_move_or_service_switch(setup,monkeypatch):
     m,svc,_,_=setup
     write(m.prefix/'app/server/app.py',"# XUNJIA_DATABASE_URL\n# legacy\n")
     write(m.prefix/'venv/bin/python','# synthetic',0o755)
@@ -234,10 +238,15 @@ def test_legacy_partial_move_is_restored(setup,monkeypatch):
             once.append(True);raise OSError('synthetic rename failure')
         return original(source,dest)
     monkeypatch.setattr(dm.os,'replace',fail_second)
-    with pytest.raises(OSError):m.install()
-    assert (m.prefix/'app/server/app.py').is_file() and (m.prefix/'venv/bin/python').is_file()
-    assert (m.prefix/'app/config/xunjia.env').read_text()==CONFIG
-    assert not m.unfinished()
+    shared=m.prefix/'config'
+    shared.mkdir(exist_ok=True)
+    shutil.copy2(m.bundle/'config/xunjia.env',shared/'xunjia.env')
+    current=m.prefix/'current'
+    assert not current.is_symlink()
+    with pytest.raises(DeployError, match='UNSUPPORTED_DEPLOYMENT_LAYOUT'):
+        m.install()
+    assert not current.is_symlink()
+    assert (m.prefix/'app').is_dir() and not (m.prefix/'app').is_symlink()
 def test_public_tool_template_requires_no_token():
     import yaml
     path=ROOT/'dify/negotiation_v22/public-tools.openapi.yml'

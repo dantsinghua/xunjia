@@ -58,10 +58,13 @@ class FileGatewayTransport(_Transport):
             raise FileGatewayError("FILE_GATEWAY_ROLE_INVALID")
         if inbound.queue_identity == outbound.queue_identity and not allow_shared_test_queue:
             raise FileGatewayError("FILE_GATEWAY_SEPARATE_QUEUES_REQUIRED")
+        self.background_errors = {}
         self.inbound, self.outbound, self.role = inbound, outbound, role
         self.last_upload_at = None
-        self.readiness_guard = None
-        self.publication_guard = None
+        # Service publications use their own actor fences. A collector must be
+        # attached to its live host before publishing native observations or receipts.
+        self.readiness_guard = (lambda: False) if role == 'collector' else None
+        self.publication_guard = self.readiness_guard
         self.incoming_kinds = UPLINK if role == "service" else DOWNLINK
         self.outgoing_kinds = DOWNLINK if role == "service" else UPLINK
         self.stream = "file-gateway-" + role

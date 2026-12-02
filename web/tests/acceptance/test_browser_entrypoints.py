@@ -131,9 +131,9 @@ def test_authoritative_zero_today_has_no_fabricated_trades_or_chart(ui):
 
 
 def test_real_history_curve_is_preserved_when_intraday_data_is_absent(ui):
-    ui[2]["bond_detail"] = {"hist": {"avg": "41,73 82,19", "zz": "", "max": "unique-history"}, "trades": []}
+    ui[2]["bond_detail"] = {"hist": {'as_of':1706716800,'avg_trade':[{'t':1704124800,'y':2.0},{'t':1706716800,'y':2.5}],'cnbd_val':[]}, "trades": []}
     page = open_bond(ui)
-    expect(page.locator('.bond-mdl polyline[points="41,73 82,19"]')).to_be_visible()
+    expect(page.locator('polyline[points="40.00,140.00 550.00,20.00"]')).to_be_visible()
 
 
 def test_missing_concession_usage_is_not_invented_from_session_stage(ui):

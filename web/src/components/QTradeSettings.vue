@@ -9,11 +9,10 @@ const form=reactive({host:'',port:0,username:'',password:'',sender_comp_id:'',ta
   heartbeat_seconds:60,connect_timeout_seconds:10,encoding:'utf-8',sending_timezone:'Asia/Shanghai',timezone:'Asia/Shanghai',accounts:''})
 const busy=ref(false),error=ref(''),notice=ref(''),dirty=ref(false),loadedRevision=ref('')
 let disposed=false,reader:symbol|undefined
-// 旧后端不返回 can_manage 时按可维护处理。
-const canManage=computed(()=>state.value?.can_manage!==false)
+const canManage=computed(()=>state.value?.can_manage===true)
 const labels:Record<string,string>={stopped:'已停止',connecting:'正在连接',authenticating:'FIX登录中',
   streaming:'持续接收中',recovering:'序号恢复中',retrying:'断线重连中',auth_failed:'认证失效',
-  protocol_error:'协议校验失败',configuration_error:'配置不可用',journal:'旧日志供数'}
+  protocol_error:'协议校验失败',configuration_error:'配置不可用'}
 const hints:Record<string,string>={QT_CONFIG_CHANGED_RELOAD:'共享配置已被其他用户修改，请重新读取后保存。',
   QT_ACCOUNT_ALREADY_BOUND:'该QT账号已绑定其他用户，未变更归属。',QT_STOP_BEFORE_CONFIG_CHANGE:'请先停止QT采集再修改配置。',
   QT_CONNECTION_AND_ACCOUNT_MAPPING_REQUIRED:'请完整配置FIX地址、账号、密码、双方CompID和本人QT账号ID。',

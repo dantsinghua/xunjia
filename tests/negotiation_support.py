@@ -13,3 +13,11 @@ def command_basis(commands, owner, member_id, *, depends_on_group_volume=False):
         raise InvalidFact("Explicit group-volume dependency required")
     with commands.store.db.transaction(write=False) as tx:
         return commands._basis(tx, owner, member_id, depends_on_group_volume)
+
+
+def bound_watermark_adapters(owner, account, workbench):
+    from types import SimpleNamespace
+    binding = SimpleNamespace(owner_user_id=owner, account_uid=account, workbench_id=workbench)
+    def catalog():
+        return {'account_uid': account, 'capabilities': ['negotiation-v22-watermark']}
+    return {(owner, account, 'oss'): SimpleNamespace(binding=binding, catalog=catalog)}

@@ -120,5 +120,5 @@ export interface ChartSpec {
 }
 export interface QaResult { answer: string; chart?: ChartSpec }
 
-export interface TraceStep { title: string; desc: string; chips: { k: string; v: string }[]; cost: string; reached?: boolean }
+export interface TraceStep { title: string; desc: string; chips: { k: string; v: string }[]; cost: string; cost_label?: string | null; cost_ms?: number | null; reached?: boolean }
 export interface TraceView { id: string; text: string; status: string; summary: string; dirLabel: string; steps: TraceStep[]; meta: { k: string; v: string }[] }

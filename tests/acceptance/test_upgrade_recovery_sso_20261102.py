@@ -36,8 +36,8 @@ def make_case(path,*,broken_channel=True,job_owner='prior-owner'):
     store=UpgradeStore(prefix/'state/upgrade')
     with store.db() as db:db.execute('INSERT INTO job(id,state,owner,created_at,updated_at) VALUES(?,?,?,?,?)',(JOB,'unknown',job_owner,1,1))
     app=create_app(prefix,background=False)
-    auth=AuthService(AuthConfig(sso_secret=SSO,session_secret=SESSION))
-    expired=AuthService(AuthConfig(sso_secret=SSO,session_secret=SESSION,clock=lambda:time.time()-86410)).issue_token(AuthUser('prior-owner','旧身份'))
+    auth=AuthService(AuthConfig(sso_secret=SSO,session_secret=SESSION, state_dir=str(prefix / "state")))
+    expired=AuthService(AuthConfig(sso_secret=SSO,session_secret=SESSION,clock=lambda:time.time()-86410, state_dir=str(prefix / "state"))).issue_token(AuthUser('prior-owner','旧身份'))
     valid_old=auth.issue_token(AuthUser('prior-owner','旧身份'))
     return SimpleNamespace(prefix=prefix,app=app,store=store,auth=auth,expired=expired,valid_old=valid_old)
 
@@ -50,12 +50,17 @@ def test_fresh_portal_proof_exchanges_expired_session_without_business_or_valid_
     with TestClient(case.app) as client:
         assert client.get('/api/system/upgrade',headers={'Authorization':'Bearer '+case.expired}).status_code==401
         response=client.post(endpoint,json=body)
+        if legacy:
+            assert response.status_code == 401
+            assert 'token' not in response.json()
+            assert case.auth.verify_token(case.expired) is None
+            return
         assert response.status_code==200,response.text
         token=response.json()['token'];user=case.auth.verify_token(token)
         assert user==AuthUser('new-owner','新身份用户')
         payload=json.loads(base64.urlsafe_b64decode(token.split('.')[0]+'==='))
         assert 86398<=payload['exp']-int(time.time())<=86400
-        assert AuthService(AuthConfig(sso_secret=SSO,session_secret=SESSION,clock=lambda:time.time()+86401)).verify_token(token) is None
+        assert AuthService(AuthConfig(sso_secret=SSO,session_secret=SESSION,clock=lambda:time.time()+86401, state_dir=str(tmp_path / "state"))).verify_token(token) is None
         headers={'Authorization':'Bearer '+token}
         state=client.get('/api/system/upgrade',headers=headers)
         assert state.status_code==200 and state.json()['data']['job']['id']==JOB
@@ -107,7 +112,7 @@ def test_eeb_frozen_nginx_route_bytes_are_preserved_for_existing_control():
 def test_business_sso_without_control_uses_the_same_signature_and_token_contract(tmp_path,valid):
     from server.app import create_app as business_app
     from server.quote_control import QuoteControl
-    config=AuthConfig(sso_secret=SSO,session_secret=SESSION)
+    config=AuthConfig(sso_secret=SSO,session_secret=SESSION, state_dir=str(tmp_path / "state"))
     app=business_app(database_url='sqlite:///'+str(tmp_path/'business.db'),enable_background=False,
         auth_config=config,quote_control=QuoteControl(directory=tmp_path/'quotes'))
     body=proof()
@@ -128,7 +133,7 @@ def test_recovery_page_matches_existing_sso_parser_matrix():
     result=subprocess.run(['node','web/tests/developer/run.mjs','tests/acceptance/recovery_sso_contract_20261102.test.ts'],
         cwd=ROOT,text=True,capture_output=True,timeout=60)
     assert result.returncode==0,result.stdout+result.stderr
-    assert 'pass 6' in result.stdout,result.stdout
+    assert 'pass 8' in result.stdout,result.stdout
     print(result.stdout)
 
 
@@ -136,5 +141,5 @@ def test_actual_recovery_browser_with_real_sso_and_broken_business():
     result=subprocess.run([sys.executable,'-B','-m','pytest','-q','tests/acceptance/recovery_sso_browser_20261102.py'],
         cwd=ROOT,text=True,capture_output=True,timeout=180)
     assert result.returncode==0,result.stdout+result.stderr
-    assert '10 passed' in result.stdout,result.stdout
+    assert '12 passed' in result.stdout,result.stdout
     print(result.stdout)

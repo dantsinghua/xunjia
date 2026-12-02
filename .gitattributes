@@ -1,0 +1,4 @@
+# Unified diffs preserve the target file's context and newline convention.
+deploy/collector-qtrade-v22/collector-current.patch -whitespace
+# This existing Windows-facing source retains its original CRLF lines.
+relay/institution_directory.py whitespace=trailing-space,cr-at-eol

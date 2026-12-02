@@ -1,4 +1,5 @@
 """2026-11-30 review fixes: cache snapshots, detail locking, poll recovery, exact best-price sums."""
+from tests.market_source_support import qt_book
 import asyncio
 import datetime as dt
 from decimal import Decimal
@@ -241,7 +242,7 @@ def test_qa_tool_bounds_distinct_quote_history_lookups(tmp_path):
     looked = []
     rows = [{'code': f'{i:06}.IB', 'name': 'x', 'issueTime': i} for i in range(20)]
     market = SimpleNamespace(page=lambda owner, filter_spec, limit: {'data': rows, 'hasMore': False},
-                             detail_provider=lambda code: looked.append(code) or {'quotes': []}, qt_provider=None)
+                             detail_provider=lambda code: looked.append(code) or {'quotes': []}, qt_provider=qt_book(None))
     flow = QAWorkflow(market, config_path=tmp_path / 'config' / 'qa.json')
     groups = flow._market_groups('alice', ['q%d' % i for i in range(5)], 'best', time.time())
     assert len(set(looked)) <= MAX_DETAIL_LOOKUPS == 40

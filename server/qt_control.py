@@ -13,7 +13,7 @@ from collector.qtrade_fix import Session, FixAuthenticationError, FixProtocolErr
 from . import qt_credentials as credentials
 from .collector_supervisor import RetryBackoff
 from .egress_policy import check_host
-from .maintainers import MAINTAINER_HINT, can_manage_request, require_maintainer
+from .maintainers import MAINTAINER_HINT, can_manage_request, require_maintainer, settings_response
 from .qt_quotes import QtQuoteBook, canonical
 from .quote_credentials import QuoteFileLease as _Lease
 
@@ -27,7 +27,7 @@ class QtControl:
         self.session_factory=session_factory;self.clock=clock;self._backoff=RetryBackoff(retry_delays)
         self.require_existing=require_existing
         self._lock=asyncio.Lock();self._task=None;self._lease=None;self._book=None
-        self._seen=set();self._legacy=None;self._cfg=None;self._revision='new'
+        self._seen=set();self._cfg=None;self._revision='new'
         self.state='stopped';self.code='QT_STOPPED';self._connected=False
         self.stats={'quotes_received':0,'quotes_written':0,'duplicate_quotes':0,'rejected_quotes':0,
                     'reconnects':0,'frames_received':0,'heartbeats_sent':0,'resend_requests':0,
@@ -39,6 +39,11 @@ class QtControl:
             self._cfg,self._revision=credentials.load(self.path)
             if self.require_existing and self._revision=='new':
                 self.state='configuration_error';self.code='QT_CONFIGURATION_INVALID'
+            elif self.state=='configuration_error':
+                self.state='stopped';self.code='QT_STOPPED'
+        except credentials.UnsupportedSource as exc:
+            self._cfg,self._revision=exc.draft,exc.revision
+            self.state='configuration_error';self.code='QT_FIX_CONFIGURATION_REQUIRED'
         except (ValueError,OSError):
             self._cfg=None;self._revision='invalid'
             self.state='configuration_error';self.code='QT_CONFIGURATION_INVALID'
@@ -48,14 +53,11 @@ class QtControl:
     def configured(self):
         cfg=self._cfg
         if cfg is None:return False
-        if 'journal_path' in cfg:return bool(cfg.get('enabled'))
         try:credentials.validate(cfg,ready=True)
         except ValueError:return False
         return True
 
     def _new_book(self,cfg):
-        if 'journal_path' in cfg:
-            return QtQuoteBook.from_journal(self.state_dir, cfg, clock=self.clock)
         namespace=hashlib.sha256(canonical([cfg[k] for k in
             ('source_id','host','port','username','sender_comp_id','target_comp_id')]).encode()).hexdigest()[:32]
         return QtQuoteBook(self.state_dir/'qt-fix'/('quotes-'+namespace+'.sqlite'),
@@ -64,15 +66,12 @@ class QtControl:
     def _book_for_config(self):
         if not self.configured:return None
         self._book=self._new_book(self._cfg)
-        self._legacy=self._book if 'journal_path' in self._cfg else None
         return self._book
 
     def status(self, owner):
         cfg=self._cfg or dict(credentials.DEFAULTS,account_owners={})
         public=credentials.public(cfg,owner,self._revision)
         active=self._task is not None and not self._task.done()
-        if self._legacy is not None:
-            active=self._legacy._task is not None and not self._legacy._task.done()
         notes={'stopped':'QT供数已停止；历史报价保留',
                'connecting':'正在连接QT供数服务', 'authenticating':'正在进行FIX登录',
                'streaming':'FIX会话在线；收到与入库计数分别显示，供数不依赖页面',
@@ -80,8 +79,9 @@ class QtControl:
                'retrying':'QT连接中断，正在有上限的退避重连；不影响Innodealing',
                'auth_failed':'QT认证被拒绝，请核对账号和密码后重新开启',
                'protocol_error':'QT接口合同校验失败；已停止，未跳过校验继续接收',
-               'configuration_error':'QT配置不可用；公共行情继续运行',
-               'journal':'正在沿用旧日志供数；停止后可在此显式配置FIX连接'}
+               'configuration_error':'QT配置不可用；公共行情继续运行'}
+        if self.code=='QT_FIX_CONFIGURATION_REQUIRED':
+            notes['configuration_error']='当前配置格式已停用。请维护者保存完整 FIX 连接；已入库的历史报价仍保存在原数据库。'
         return {**public,'configured':self.configured,'collector_active':active,
                 'collector_state':self.state,'state':self.state,'code':self.code,'note':notes.get(self.state,self.code),
                 'fix_session_connected':self._connected,'scope':'own_received_dialogue_quotes',
@@ -105,13 +105,10 @@ class QtControl:
             yield self._annotate(rows,seen)
 
     def _live_selection(self):
-        legacy=self._legacy
-        if legacy and legacy._task and not legacy._task.done() and legacy.state=='journal_readable':return None
         return set(self._seen) if self._connected and self.state=='streaming' else set()
 
     @staticmethod
     def _annotate(rows,seen):
-        if seen is None:return rows
         for row in rows:
             fields=row['qt_fields'];key=(fields.get('OwnQtNO'),fields.get('NegotiationID'),fields.get('Operator'))
             if key not in seen:
@@ -132,19 +129,13 @@ class QtControl:
     def _save_locked(self,owner,body):
         with credentials.config_lock(self.path):
             with _Lease(self._lease_path()):
-                old,rev=credentials.load(self.path)
-                values,legacy=credentials.merge(old,body,owner,rev)
-                candidate=self._new_book(values)  # Validate storage before changing shared configuration.
-                if legacy:
-                    backup=self.path.with_name(self.path.name+'.journal-backup-'+rev[:12])
-                    if not backup.exists():
-                        with backup.open('xb') as stream:stream.write(self.path.read_bytes())
-                        backup.chmod(0o600)
+                try:
+                    old,rev=credentials.load(self.path)
+                except credentials.UnsupportedSource as exc:
+                    old,rev=exc.draft,exc.revision
+                values=credentials.merge(old,body,owner,rev)
+                candidate=self._new_book(values)
                 credentials.write(self.path,values)
-                if not legacy:
-                    # The migration backup is kept only until the next committed FIX save.
-                    for stale in self.path.parent.glob(self.path.name+'.journal-backup-*'):
-                        stale.unlink(missing_ok=True)
                 self._reload()
                 return candidate
 
@@ -152,7 +143,7 @@ class QtControl:
         async with self._lock:
             if self.status(owner)['collector_active']:raise ValueError('QT_STOP_BEFORE_CONFIG_CHANGE')
             candidate=await asyncio.to_thread(self._save_locked,owner,body)
-            self._seen.clear();self._legacy=None;self._book=candidate
+            self._seen.clear();self._book=candidate
             self.state='stopped';self.code='QT_STOPPED';self._connected=False
             return self.status(owner)
 
@@ -177,9 +168,8 @@ class QtControl:
             if self.status(owner)['collector_active']:return self.status(owner)
             await asyncio.to_thread(self._reload)
             if not self.configured:raise ValueError('QT_CONNECTION_AND_ACCOUNT_MAPPING_REQUIRED')
-            if 'journal_path' in self._cfg:raise ValueError('QT_SAVE_FIX_CONNECTION_FIRST')
             lease,candidate=await asyncio.to_thread(self._prepare_start,body,persist,self._revision)
-            self._book=candidate;self._legacy=None;self._seen.clear()
+            self._book=candidate;self._seen.clear()
             self._lease=lease;self.state='connecting';self.code='QT_FIX_CONNECTING'
             self._task=asyncio.create_task(self._supervise(dict(self._cfg)),name='qtrade-fix-collector')
             return self.status(owner)
@@ -200,7 +190,6 @@ class QtControl:
                 self._task.cancel()
                 with suppress(asyncio.CancelledError):await self._task
                 self._task=None
-            if self._legacy:await self._legacy.shutdown()
             if self._lease:self._lease.release();self._lease=None
             self.state='stopped';self.code='QT_STOPPED'
             return self.status(owner)
@@ -211,7 +200,7 @@ class QtControl:
             if self.status(owner)['collector_active']:
                 return {'ok':self._connected,'reused':True,'saved':False,'note':'复用当前QT连接状态，未建立第二个会话'}
             await asyncio.to_thread(self._reload)
-            if not self.configured or 'journal_path' in self._cfg:raise ValueError('QT_SAVE_FIX_CONNECTION_FIRST')
+            if not self.configured:raise ValueError('QT_SAVE_FIX_CONNECTION_FIRST')
             with _Lease(self._lease_path()):
                 try:
                     session=self.session_factory(self._cfg,receive=lambda _:None,update=lambda **_:None)
@@ -224,8 +213,6 @@ class QtControl:
         await asyncio.to_thread(self._reload)
         if not self.configured:return
         try:
-            if 'journal_path' in self._cfg:
-                await asyncio.to_thread(self._book_for_config);await self._legacy.startup();self.state='journal';return
             await asyncio.to_thread(self._book_for_config)
             if self._cfg['enabled']:await self.start('system',persist=False)
         except (ValueError,OSError,sqlite3.Error):
@@ -291,20 +278,20 @@ def qt_router(control):
     maintained=[Depends(require_maintainer)]
     @router.get('')
     async def status(request:Request):
-        return {'ok':True,'data':{**control.status(request.state.user.user_id),'can_manage':can_manage_request(request)}}
+        return settings_response(request,control.status(request.state.user.user_id))
     @router.put('')
     async def save(request:Request,body:dict=Body(default_factory=dict)):
         if not can_manage_request(request) and set(body)-_SELF_REGISTRATION:raise PermissionError(MAINTAINER_HINT)
         if 'host' in body:
             current=(control._cfg or {}).get('host','')
             check_host(body['host'],current,'XUNJIA_QT_ALLOWED_HOSTS','QT_HOST_NOT_PERMITTED')
-        return {'ok':True,'data':await control.save(request.state.user.user_id,body)}
+        return settings_response(request,await control.save(request.state.user.user_id,body))
     @router.post('/start',dependencies=maintained)
     async def start(request:Request,body:dict=Body(default_factory=dict)):
-        return {'ok':True,'data':await control.start(request.state.user.user_id,body)}
+        return settings_response(request,await control.start(request.state.user.user_id,body))
     @router.post('/stop',dependencies=maintained)
     async def stop(request:Request,body:dict=Body(default_factory=dict)):
-        return {'ok':True,'data':await control.stop(request.state.user.user_id,body)}
+        return settings_response(request,await control.stop(request.state.user.user_id,body))
     @router.post('/test',dependencies=maintained)
     async def test(request:Request,body:dict=Body(default_factory=dict)):
         return {'ok':True,'data':await control.test(request.state.user.user_id,body)}

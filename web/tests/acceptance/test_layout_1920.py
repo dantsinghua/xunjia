@@ -62,7 +62,7 @@ def test_empty_mode_labels_still_display_both_channel_names(ui):
                body=json.dumps({'ok': True, 'data': {'active_id': links[0]['id'], 'links': links}})))
     # 本门检验已配置通道的回退名；配置前不发现目录由独立门验证。
     page.route(base + '/api/im/mq-config', lambda route: route.fulfill(content_type='application/json',
-        body=json.dumps({'ok':True,'data':{'editable':True,'configured':True,'applied':True,
+        body=json.dumps({'ok':True,'data':{'can_manage':True,'editable':True,'configured':True,'applied':True,
             'backend':'file_gateway','base_url':'https://layout.synthetic.invalid','credentials_set':True,
             'account_uid':'synthetic-account','workbench_id':'synthetic-wb','revision':'layout-fixture','note':''}})))
     page.goto(base + '/#/link')

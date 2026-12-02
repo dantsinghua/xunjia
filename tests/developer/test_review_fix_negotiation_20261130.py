@@ -31,7 +31,7 @@ from server.negotiation.service import Inquiry, SubmitRejected  # noqa: E402
 from server.negotiation.settings import Settings  # noqa: E402
 from server.negotiation.store import Store  # noqa: E402
 from tests.negotiation.conftest import World  # noqa: E402
-from test_production_flow import OWNER as OWNER_DESK, desk  # noqa: E402,F401
+from tests.cutover.test_production_flow import OWNER as OWNER_DESK, desk  # noqa: E402,F401
 
 OWNER = World.owner
 
@@ -543,7 +543,7 @@ def test_submission_runs_io_outside_the_collector_lock_and_fences_at_commit(tmp_
     app.include_router(router(SimpleNamespace(store=store, commands_core=None, **{'manual_send': Service().manual_send}),
                               None, None, None, collector_selection=collector))
     with TestClient(app) as client:
-        response = client.post('/api/im/send', json={'uin': 'peer-a', 'text': 'hi', 'request_id': 'r1'},
+        response = client.post('/api/monitor/send', json={'cp': 'peer-a', 'text': 'hi', 'request_id': 'r1'},
                                headers={'X-Xunjia-Context': 'ctx-1'})
     assert response.status_code == 200, response.text
     assert seen['locked'] is False and seen['fence'] == {'account_uid': 'acct', 'workbench_id': 'wb', 'version': 1, 'context_id': 'ctx-1'}
@@ -615,7 +615,7 @@ def test_verified_native_send_requires_current_matching_native_message():
 
 
 def test_reply_retry_backs_off_then_fails_review_and_pauses_member(desk):
-    from test_reply_text_repair import reply_case
+    from tests.cutover.test_reply_text_repair import reply_case
     case = reply_case(desk)
     engine = case.app.state.negotiation_engine
     mid = case.peer['member_id']
@@ -642,7 +642,7 @@ def test_reply_retry_backs_off_then_fails_review_and_pauses_member(desk):
 
 
 def test_rejected_reply_job_is_terminal_for_the_same_basis(desk):
-    from test_reply_text_repair import reply_case
+    from tests.cutover.test_reply_text_repair import reply_case
     case = reply_case(desk)
     engine = case.app.state.negotiation_engine
     case.flows.bad_reply = True

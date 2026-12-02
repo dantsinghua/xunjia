@@ -63,15 +63,6 @@ def merge_sid(cookie: str, sid: str) -> str:
     return cookie + (" " if cookie.endswith(";") else "; " if cookie else "") + "sid=" + sid
 
 
-def load_creds() -> tuple[str, str]:
-    from server.quote_credentials import load_for_probe
-    cookie, device, sid = load_for_probe()
-    cookie = merge_sid(cookie, sid)
-    if not cookie or not device:
-        raise ValueError("缺行情 Cookie/SID 或设备标识")
-    return cookie, device
-
-
 def authenticate(cookie: str, device_id: str) -> dict:
     """用 cookie 换 ws token。返回 {'t':token,'ea':过期ms,...}。"""
     params = sign_params({}, device_id, FE_VER)
@@ -94,20 +85,3 @@ def authenticate(cookie: str, device_id: str) -> dict:
     if not data or not (data.get("t") or data.get("token")):
         raise QuoteAuthenticationError("authenticate 未返回 token")
     return data
-
-
-def main() -> None:
-    import argparse
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--auth-only", action="store_true", help="只验证换 token(不连 ws)")
-    ap.parse_args()
-    cookie, dev = load_creds()
-    tok = authenticate(cookie, dev)
-    t = tok.get("t") or tok.get("token")
-    ea = tok.get("ea")
-    print(f"✅ 换到 token(长度 {len(str(t))}),过期 ea={ea}")
-    print("→ sign/cookie/device_id 全部正确,自建连接可行")
-
-
-if __name__ == "__main__":
-    main()

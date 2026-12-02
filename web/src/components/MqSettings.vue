@@ -12,8 +12,7 @@ const dirty = computed(() => !!state.value && (['base_url', ...tlsFields] as con
 const loading = ref(false), busy = ref(false), error = ref(''), notice = ref('')
 const tested = ref<MqConnectionTest | null>(null)
 let disposed = false
-// 旧后端不返回 can_manage 时按可维护处理。
-const canManage = computed(() => state.value?.can_manage !== false)
+const canManage = computed(() => state.value?.can_manage === true)
 
 function applyStatus(value: MqConfig) {
   state.value = value

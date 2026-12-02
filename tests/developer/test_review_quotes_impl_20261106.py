@@ -154,7 +154,7 @@ def test_unsafe_quote_path_only_disables_quote_component(tmp_path, monkeypatch):
     link.symlink_to(actual, target_is_directory=True)
     monkeypatch.setenv('QB_CONFIG_DIR', str(link))
     app = create_app(database_url='sqlite:///' + str(tmp_path / 'business.db'),
-                     enable_background=False, auth_config=AuthConfig(sso_secret='synthetic', session_secret='s' * 40))
+                     enable_background=False, auth_config=AuthConfig(sso_secret='synthetic', session_secret='s' * 40, state_dir=str(tmp_path / "state")))
     with TestClient(app) as client:
         assert client.get('/api/health/ready').status_code == 200
         status = app.state.quote_control.status('user')

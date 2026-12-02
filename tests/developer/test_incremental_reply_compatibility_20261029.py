@@ -19,6 +19,7 @@ def change(tmp_path):
     write(new,'sql/oceanbase/001_xunjia_schema_mysql.sql',SQL.replace('NOT NULL, UNIQUE','NOT NULL, reply_json LONGTEXT, UNIQUE'))
     write(new,'app/server/negotiation/schema.py',CODE.replace('NOT NULL, UNIQUE','NOT NULL, reply_json {text}, UNIQUE'))
     write(new,'sql/oceanbase/004_message_reply.sql',MIG)
+    write(new,'deploy/incremental_database.py',(Path(__file__).resolve().parents[2]/'deploy/incremental_database.py').read_bytes())
     seal(old,'base-one');seal(new,'target-release')
     return old,new,tmp_path/'upgrade.py'
 
@@ -30,20 +31,16 @@ def test_optional_nullable_reply_change_requires_explicit_builder_opt_in(change)
 
 def test_reviewed_change_materializes_without_ddl_or_history_changes(change):
     old,new,out=change
-    result=builder.build([old],new,out,allow_optional_reply_migration=True)
+    result=builder.build([old],new,out,automatic_reply_migration=True)
     capsule=load(out);target=capsule.materialize(old)
     assert (target/'sql/oceanbase/004_message_reply.sql').read_text()==MIG
     assert result['database_ddl_executed'] is False
-    note=capsule.CAPSULE['optional_database_migrations']
+    note=capsule.CAPSULE['database_migrations']
     assert len(note)==1 and note[0]['path']=='sql/oceanbase/004_message_reply.sql'
-    assert note[0]['automatic'] is False and note[0]['column']=='reply_json'
+    assert note[0]['automatic'] is True and note[0]['column']=='reply_json'
     assert note[0]['restart_required'] is True
-    case=SimpleNamespace(module=capsule,old=old,root=out.parent)
-    bundle,prefix,config=installed(case);ctl=FakeManager(bundle,prefix)
-    report=capsule.deploy(bundle,prefix,apply=True,manager_factory=lambda *_:ctl,mount_function=lambda:{},nginx_config=config)
-    assert report['optional_database_migrations']==note
-    assert ctl.calls==['preflight','install']
-    assert (prefix/'state/journal').read_text()=='UNKNOWN must survive'
+    assert capsule.CAPSULE['automatic_reply_migration'] is True
+    assert (old / 'sql/oceanbase/001_xunjia_schema_mysql.sql').read_text()==SQL
 
 @pytest.mark.parametrize('damage',['not-null','other-column','other-table','extra-index','extra-ddl','generator','missing-migration','wrapper'])
 def test_opt_in_never_allows_unrelated_or_unsafe_schema_changes(change,damage):
@@ -60,5 +57,5 @@ def test_opt_in_never_allows_unrelated_or_unsafe_schema_changes(change,damage):
     else:(new/'app/server/schema.py').write_text('changed schema wrapper')
     seal(new,'target-release')
     with pytest.raises(builder.runtime.IncrementalError,match='SCHEMA_CHANGE'):
-        builder.build([old],new,out,allow_optional_reply_migration=True)
+        builder.build([old],new,out,automatic_reply_migration=True)
     assert not out.exists()

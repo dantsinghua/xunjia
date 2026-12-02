@@ -2,7 +2,7 @@
 from copy import deepcopy
 
 from server.negotiation.reply_render import render_reply_plan
-from test_v22_analysis_coverage import desk, OWNER
+from tests.developer.test_v22_analysis_coverage import desk, OWNER
 
 
 def prepared(tmp_path):
@@ -41,7 +41,6 @@ def test_legacy_model_history_request_uses_one_call_and_no_upward_query(tmp_path
     app,mid,ingest,_analyze,_quote,anchor=prepared(tmp_path)
     ingest(24,'SYN-A 按那条历史价格出500万')
     store=app.state.repository;engine=app.state.negotiation_engine
-    assert engine.context_policy_revision=='latest_quote_confirmation_v1'
     calls=[]
     def model(snapshot):
         calls.append(deepcopy(snapshot))
@@ -51,8 +50,9 @@ def test_legacy_model_history_request_uses_one_call_and_no_upward_query(tmp_path
     with store.db.transaction(write=False) as tx:
         thread=store._member(tx,OWNER,mid)['thread_id']
     result=engine.analyze_thread(OWNER,thread,force=True)
-    assert len(calls)==1 and result['facts_committed']
-    assert result['rejected'][0]['reason']=='REFERENCE_CONFIRMATION_REQUIRED'
+    assert len(calls) == 1 and result['facts_committed'] is False
+    assert result['error'] == 'InvalidFact' and 'Private model history requests are not supported' in result['repair']['stage_error']
+    assert not result['repair']['attempted'] and 'history_results' not in calls[0]
 
 
 def test_explicit_window_gap_takes_priority_but_keeps_the_model_error_in_audit(tmp_path):

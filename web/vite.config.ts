@@ -35,6 +35,8 @@ export default defineConfig(({ command }) => ({
     // Vite 6 拦未知 Host(403 Blocked request),经 frp 挂公网必须显式放行该域名
     allowedHosts: ['xunjia.greydan.xin'],
     proxy: {
+      '/api/system/upgrade': 'http://127.0.0.1:18771',
+      '^/api/auth/sso(?:\\?|$)': 'http://127.0.0.1:18771',
       // 正式开发后端监听 IPv4；使用明确的回环地址。
       '/api': 'http://127.0.0.1:8120',
       '/ws': { target: 'ws://127.0.0.1:8120', ws: true },

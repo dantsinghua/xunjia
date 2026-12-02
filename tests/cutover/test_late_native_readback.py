@@ -1,4 +1,5 @@
 """A timed-out call may later have an exact trace-bound native delivery; never resend."""
+from tests.tls_material import ready_collector
 from copy import deepcopy
 import pytest
 from tests.acceptance.test_qtrade_native_port_20261014 import binding,loop,Store,Bus,port,command
@@ -42,7 +43,7 @@ def test_expired_cancel_recovers_late_native_sent_instead_of_endless_unknown(tmp
     assert ledger.execute(cmd,ambiguous)["status"]=="unknown"
     clock[0]+=2
     def reconcile(v):return {"status":"sent","native_id":"qd:late","evidence":"trace-bound-native-record"}
-    bridge=CollectorBridge(ledger=ledger,adapters={"oss":c},native_send=lambda _:pytest.fail("cancel cannot send"),native_reconcile=reconcile)
+    bridge=ready_collector(CollectorBridge(ledger=ledger,adapters={"oss":c},native_send=lambda _:pytest.fail("cancel cannot send"),native_reconcile=reconcile))
     s.cancel(cmd);result=bridge.run_once();assert result["errors"]==[],result
     receipts=[row["envelope"]["payload"] for row in s.poll() if row["envelope"]["kind"]=="receipt"]
     assert len(receipts)==1 and receipts[0]["status"]=="sent",receipts

@@ -1,4 +1,5 @@
 """Trusted oversized manual native message: isolated end-to-end control gate."""
+from tests.tls_material import ready_collector
 from copy import deepcopy
 import json
 from types import SimpleNamespace
@@ -23,19 +24,20 @@ def test_trusted_oversize_manual_pauses_before_content_rejection_and_replay_cann
     gateway = Gateway()
     backend = FileGatewayTransport(binding, gateway.client('up'), gateway.client('down'),
         tmp_path / 'backend.db', role='service', clock=clock)
-    collector = FileGatewayTransport(binding, gateway.client('down'), gateway.client('up'),
-        tmp_path / 'collector.db', role='collector', clock=clock)
+    collector = ready_collector(FileGatewayTransport(binding, gateway.client('down'), gateway.client('up'),
+        tmp_path / 'collector.db', role='collector', clock=clock))
     ledger = ReceiverLedger(tmp_path / 'receiver.db', binding, clock=clock)
     native_sends = []
     def native_send(value):
         native_sends.append(value['command_id'])
         pytest.fail('A trusted human takeover must prevent the queued native send')
-    bridge = CollectorBridge(ledger=ledger, adapters={'oss': collector},
-        native_send=native_send, native_reconcile=lambda value: None)
+    bridge = ready_collector(CollectorBridge(ledger=ledger, adapters={'oss': collector},
+        native_send=native_send, native_reconcile=lambda value: None))
     native_store = SimpleNamespace(list_accounts=lambda **kwargs: [
         {'id': 'synthetic-slot', 'self_uid': 'account', 'channel': 'qidian'}])
+    native_store.native_identity=lambda account:{"epoch":0,"outbox_seq":0}
     port = QTradeNativePort(binding=binding, store=native_store, bus=object(), loop=None,
-                           legacy_inbox_disabled=lambda: True)
+                           legacy_inbox_disabled=lambda: True, identity_epoch=0)
     body = json.loads(command['body_json'])
     wire = dict(command_id=cid, owner_user_id='owner', account_uid='account', workbench_id='workbench',
         peer_id='peer', kind='send_text', op='send_text', text=body['text'],

@@ -114,7 +114,7 @@ def _make_publication_calendar():
 def _history_message_text(case, member, message, index, code, opening):
     text=message['text']
     if message['direction']=='out':
-        text=(code+' 继续等您报价' if case.get('required_history') and index>0 else
+        text=(code+' 继续等您报价' if case.get('outside_window_reference') and index>0 else
               code+' '+opening+'%'+('收' if case['our_side']=='BUY' else '出')+'，请报可做价量，数量按万沟通')
     if index==len(member['context'])-1:text=code+' '+member['quotes']['ofr']['price']['value']+'出500万'
     return text
@@ -141,7 +141,7 @@ def _seed_member_history(store, case, owner, clock, encoded, LimitPolicy, openin
                              occurred_at=clock()-100+seq,direction=message['direction'],native_id='synthetic-native-'+str(seq) if message['direction']=='out' else None)
             scopes[ref]=[mid];history_ids[suffix]=ref
             if index==0:anchor_ids[suffix]=ref
-            if message['direction']=='out' and (not case.get('required_history') or index==0):
+            if message['direction']=='out' and (not case.get('outside_window_reference') or index==0):
                 with store.write(owner) as tx:
                     tx.execute('UPDATE xj2_peer SET our_quote_json=? WHERE member_id=?',
                         (encoded({'price':Price('YIELD',opening).dump(),'native_id':'synthetic-native-'+str(seq),'message_id':ref}),mid))
@@ -164,21 +164,6 @@ def _verify_pending_confirmation(record, saved, before_facts, after_facts):
     record['reference_confirmation_verified']=True
 
 
-def _verify_required_history(case, record, ids, anchor_ids):
-    first=next(member for member in record['analysis_inputs'][0]['members'] if member['member_id']==ids['a'])
-    last=next(member for member in record['analysis_input']['members'] if member['member_id']==ids['a'])
-    first_ids={message['message_id'] for message in first['context']}
-    last_ids={message['message_id'] for message in last['context']}
-    anchor=anchor_ids['a']
-    retrieved=any(row['member_id']==ids['a'] and anchor in row['message_ids']
-                  for row in record['analysis_input'].get('history_results',[]))
-    referenced=any(anchor in observation.get('evidence',{}).get('price',[])
-                   for observation in record['analysis']['observations'])
-    if len(first_ids)!=20 or anchor in first_ids or not first_ids<=last_ids or anchor not in last_ids or not retrieved or not referenced:
-        raise ValueError('Explicit older anchor must be retrieved, used and preserve the original twenty messages')
-    record['history_verified']=True
-
-
 def _read_committed_quotes(store, owner, ids):
     committed=[]
     with store.db.transaction(write=False) as tx:
@@ -192,8 +177,8 @@ def _read_committed_quotes(store, owner, ids):
 def _execute_analysis(engine, store, flows, case, record, owner, thread, ids, scopes, history_ids, anchor_ids, seed, Quote, replace, pending, seq, clock):
     job=store.claim_analysis(owner,thread,force=True)
     _commit_seed_quotes(store, owner, seed, ids, history_ids, scopes, job, Quote, replace)
-    message_text=case['text'].format(history_anchor_id=anchor_ids['a']) if case.get('required_history') else case['text']
-    record['fixture_history_anchor_id']=anchor_ids.get('a') if case.get('required_history') else None
+    message_text=case['text'].format(history_anchor_id=anchor_ids['a']) if case.get('outside_window_reference') else case['text']
+    record['fixture_history_anchor_id']=anchor_ids.get('a') if case.get('outside_window_reference') else None
     store.ingest(owner,thread,event_id='current',source_seq=seq+1,text=message_text,trade_day='2026-10-17',occurred_at=clock())
     record['failed_stage']='analysis'
     before_facts={mid:{side:store.quote(owner,mid,side).dump() for side in ('bid','ofr')} for mid in ids.values()}
@@ -214,8 +199,6 @@ def _execute_analysis(engine, store, flows, case, record, owner, thread, ids, sc
         _verify_pending_confirmation(record, saved, before_facts, after_facts)
     else:
         check_expected(case,committed)
-    if case.get('required_history') and not pending:
-        _verify_required_history(case, record, ids, anchor_ids)
 
 
 def _verify_required_tool(case, evidence, record):
@@ -272,11 +255,10 @@ def run_case(case,config,timeout,*,stage_budget_seconds=150):
     from dataclasses import replace
     start=time.monotonic();evidence=[]
     record={'case_id':case['id'],'path':case['path'],'success':False,'semantic_ok':False,'timeout':False,'evidence':evidence}
-    # The original corpus is explicitly reproducible under its original
-    # policy. CLI runs below version its copy to the current production policy.
-    policy=case.get('policy_revision','explicit_anchors_v0')
-    pending=case.get('expected_reference_confirmation',False)
-    record.update(policy_revision=policy,previous_expected=case.get('previous_expected'),
+    case=dict(case)
+    pending=bool(case.get('expected_reference_confirmation'))
+    if pending:case.update(expected_reference_confirmation=True,reply_kind='CLARIFY')
+    record.update(policy_revision='latest_quote_confirmation_v1',
                   expected_reference_confirmation=pending)
     try:
         clients=_build_stage_clients(config, timeout)
@@ -288,8 +270,7 @@ def run_case(case,config,timeout,*,stage_budget_seconds=150):
             record['fixture_clock']={'kind':'synthetic trading-day origin plus actual monotonic elapsed seconds','anchor':clock.anchor}
             service=Inquiry(store,reference_provider=references,calendar=_make_publication_calendar())
             record['fixture_publication_day']='2026-10-17'
-            engine=Engine(service,flows,_make_recorded_tools(references, evidence),stage_budget_seconds=stage_budget_seconds,
-                          context_policy_revision=policy)
+            engine=Engine(service,flows,_make_recorded_tools(references, evidence),stage_budget_seconds=stage_budget_seconds)
             record.update(stage_budget_seconds=engine.stage_budget_seconds,lease_seconds=engine.lease_seconds)
             owner='synthetic-measurement-owner';ids={};scopes={};history_ids={};anchor_ids={}
             opening='3.20' if case['our_side']=='BUY' else '3.00'
@@ -314,7 +295,6 @@ def _parse_measure_args(argv=None):
     parser.add_argument('--workers',type=int,default=1,choices=range(1,5))
     parser.add_argument('--timeout',type=int,default=90,choices=range(1,301))
     parser.add_argument('--stage-budget-seconds',type=int,default=150,choices=range(1,541))
-    parser.add_argument('--policy-revision',choices=['latest_quote_confirmation_v1','explicit_anchors_v0'],default='latest_quote_confirmation_v1')
     parser.add_argument('--frozen-manifest',type=Path,help=argparse.SUPPRESS)
     parser.add_argument("--review-regressions",action="store_true",help="Include six independent BP/negative-yield review scenarios")
     return parser.parse_args(argv), parser
@@ -328,7 +308,6 @@ def _reexec_frozen(args):
              '--credentials',str(args.credentials.resolve()),'--output',str(args.output.resolve()),
              '--workers',str(args.workers),'--timeout',str(args.timeout),
              '--stage-budget-seconds',str(args.stage_budget_seconds),
-             '--policy-revision',args.policy_revision,
              '--frozen-manifest',str((args.output/'source-manifest.json').resolve())]
     if args.review_regressions:command.append("--review-regressions")
     if args.cases:command+=['--cases',*args.cases]
@@ -339,10 +318,6 @@ def _prepare_selected_cases(args, parser):
     corpus=cases()+(review_cases() if args.review_regressions else [])
     selected=[c for c in corpus if not args.cases or c['id'] in args.cases]
     if not selected:parser.error('No matching cases')
-    for case in selected:
-        case['policy_revision']=args.policy_revision
-        if case.get('required_history') and args.policy_revision=='latest_quote_confirmation_v1':
-            case.update(previous_expected=deepcopy(case['expected']),expected_reference_confirmation=True,reply_kind='CLARIFY')
     return selected
 
 
@@ -355,7 +330,7 @@ def _build_source_meta(config, args, manifest):
             'contract_sha256':hashlib.sha256(b''.join(path.read_bytes() for path in contract_files)).hexdigest(),
             'reference_data':'explicit synthetic public master data, valuation and publication calendar; no customer source connected','external_im_sending':False}
     source['source_manifest_sha256']=manifest['manifest_sha256']
-    source['policy_revision']=args.policy_revision
+    source['policy_revision']='latest_quote_confirmation_v1'
     source['frozen_root']=manifest['frozen_root']
     return source
 

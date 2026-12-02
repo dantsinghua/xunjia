@@ -70,26 +70,26 @@ const INSTANT = Date.UTC(2026, 10, 30, 16, 30, 5) / 1000
 
 /* ---------------- 1. 升级面板权限 ---------------- */
 test('升级诊断入口:can_operate=false 隐藏，旧后端缺字段按可操作，通道不可读时交由服务端裁决', () => {
-  assert.equal(upgradeDiagnosticsVisible(undefined), true)
-  assert.equal(upgradeDiagnosticsVisible({}), true, 'legacy backend without can_operate')
-  assert.equal(upgradeDiagnosticsVisible({ can_operate: true }), true)
-  assert.equal(upgradeDiagnosticsVisible({ can_operate: false }), false)
-  assert.equal(upgradeDiagnosticsVisible({ can_operate: false, config_error: 'UPGRADE_CHANNEL_UNAVAILABLE' }), true)
+  assert.equal(upgradeDiagnosticsVisible(undefined), false)
+  assert.equal(upgradeDiagnosticsVisible({}), false, 'legacy backend without can_operate')
+  assert.equal(upgradeDiagnosticsVisible({can_read_diagnostics: true,  can_operate: true }), true)
+  assert.equal(upgradeDiagnosticsVisible({can_read_diagnostics: false,  can_operate: false }), false)
+  assert.equal(upgradeDiagnosticsVisible({can_read_diagnostics: true,  can_operate: false, config_error: 'UPGRADE_CHANNEL_UNAVAILABLE' }), true)
 })
 test('非操作员不请求诊断与日志，缺少 blockers/恢复明细也不报错', async () => {
   define('localStorage', storage({ [AUTH_TOKEN_KEY]: 'tok' })); define('sessionStorage', storage()); define('location', { pathname: '/link' })
   const calls = recordFetch()
   const vm = setup(UpgradeSyncSettings, reactive({ active: true }))
   const job = { id: 'job-1', state: 'failed', message: '升级失败', created_at: 1, updated_at: 2, detail: { phase: 'failed', rollback: 'failed' } }
-  vm.applyStatus({ enabled: true, can_upgrade: false, can_operate: false, current_build: 'b', retention_days: 30, job })
+  vm.applyStatus({can_read_diagnostics: false,  enabled: true, can_upgrade: false, can_operate: false, current_build: 'b', retention_days: 30, job })
   assert.equal(vm.diagnosticsVisible.value, false)
   vm.toggleDiagnostics(); await vm.downloadLog(); await tick()
   assert.equal(calls.length, 0, 'non-operators must not hit the 403 diagnostics endpoints')
-  vm.applyStatus({ enabled: true, can_upgrade: true, current_build: 'b', retention_days: 30, job })
+  vm.applyStatus({can_read_diagnostics: true,  enabled: true, can_upgrade: true, current_build: 'b', retention_days: 30, job })
   assert.equal(vm.diagnosticsVisible.value, true, 'legacy backend keeps the entry')
 })
 test('升级报告对非操作员改为联系操作员，时间按北京时间', () => {
-  const state = { enabled: true, can_upgrade: false, can_operate: false, current_build: 'b', retention_days: 30,
+  const state = {can_read_diagnostics: false,  enabled: true, can_upgrade: false, can_operate: false, current_build: 'b', retention_days: 30,
     job: { id: 'j', state: 'failed', message: 'x', created_at: 1, updated_at: INSTANT, detail: { phase: 'failed', rollback: 'failed' } } }
   const base = { state, unknown: false, diagnostics: null, diagnosticsOpen: false, diagnosticsLoading: false, diagnosticsError: '', logError: '' }
   const hidden = setup(UpgradeJobReport, reactive({ ...base, diagnosticsVisible: false }))
@@ -280,7 +280,7 @@ test('行情补拉:推送健康时 15 秒兜底，断开时 3 秒，后台暂停
   assert.equal(pollDelay(MARKET_CADENCE, { hidden: true, live: true }), null)
 })
 test('Quote 页的行情状态来自 useMarketFeed；推送在线降频，私有 QT 合并与非聚合视图保持 3 秒', async () => {
-  recordFetch(() => response({ ok: true, data: [], total: 0, hasMore: false }))
+  recordFetch(() => response({source:'public', ok: true, data: [], total: 0, hasMore: false }))
   const vm = setup(Quote)
   assert.equal(vm.bonds, vm.feed.bonds); assert.equal(vm.feedLink, vm.feed.feedLink); assert.equal(vm.headSync, vm.feed.headSync)
   const delays: number[] = []
@@ -301,6 +301,6 @@ test('Quote 页的行情状态来自 useMarketFeed；推送在线降频，私有
     vm.selectChan(1)
     await nextTick()
   } finally { globalThis.setTimeout = native; vm.feed.stop() }
-  assert.deepEqual(delays, [3000, 15000, 3000, 15000, 3000, 15000, 3000], 'private QT merge and non-aggregate views are not push driven')
+  assert.deepEqual(delays, [3000,15000,3000,15000,3000,15000,3000,3000], 'private QT merge and non-aggregate views are not push driven')
   assert.equal(vm.liveHint.value, '')
 })

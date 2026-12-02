@@ -1,4 +1,5 @@
 """BIZ01: actual cache/QBMarket/QT adapters, isolated SQLite and synthetic quotes."""
+from tests.market_source_support import public_book, qt_book
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +24,7 @@ def market(tmp_path):
     book = QtQuoteBook(tmp_path / 'qt.db', source_id='synthetic',
                        account_owners={'qt-alice': 'alice'}, clock=lambda: NOW)
     service = MarketService(SimpleNamespace(market_overlays=lambda owner: ({}, {})),
-                            rows_provider=public.rows, qt_provider=book)
+                            public_source=public_book(public), qt_provider=qt_book(book))
     return service, book
 
 

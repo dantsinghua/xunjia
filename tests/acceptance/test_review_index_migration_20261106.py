@@ -62,7 +62,9 @@ def test_builder_allows_only_actual_thread_index_not_text_marker_elsewhere(tmp_p
 
 
 @pytest.mark.parametrize('failure', [False, True])
-def test_index_capsule_migrates_after_real_stop_boundary_before_switch(tmp_path, failure):
+def test_index_capsule_migrates_after_real_stop_boundary_before_switch(tmp_path, failure,monkeypatch):
+    from tests.release.test_incremental_capsule import set_fixture_control
+    set_fixture_control(monkeypatch)
     old, new, output = index_bundles(tmp_path)
     builder.build([old], new, output)
     capsule = load(output)

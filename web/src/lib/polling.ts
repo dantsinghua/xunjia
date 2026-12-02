@@ -15,7 +15,8 @@ export function backoffDelay(attempt: number, options: BackoffOptions = {}): num
 export class DeterministicError extends Error {}
 export function isDeterministicFailure(error: unknown): boolean {
   if (error instanceof DeterministicError) return true
-  return error instanceof HttpError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429
+  if (error && typeof error === 'object' && 'ok' in error && error.ok === false && 'retryable' in error && error.retryable === false) return true
+  return error instanceof HttpError && [400, 401, 403, 404, 405, 410, 413, 414, 415, 422].includes(error.status)
 }
 
 export function pageHidden(): boolean {
@@ -48,7 +49,7 @@ export function useVisiblePoll(task: () => unknown, delay: () => number | null) 
     timer = setTimeout(() => { timer = null; void run() }, interval)
   }
   async function run() {
-    if (stopped || running) return
+    if (stopped || running || delay() == null) return
     running = true
     try { failures = (await task()) === false ? Math.min(failures + 1, 6) : 0 }
     catch { failures = Math.min(failures + 1, 6) }

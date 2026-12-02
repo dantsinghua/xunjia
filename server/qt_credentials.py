@@ -24,13 +24,18 @@ EDITABLE = frozenset(DEFAULTS) - {'enabled','mode','account_owners','source_id'}
 MAX_CONFIG = 65536
 
 
-def journal_shape(values):
-    """旧日志模式在读取、保存和独立启动时使用相同的五个字段。"""
-    return set(values) == {'enabled', 'source_id', 'account_owners', 'timezone', 'journal_path'} and type(values['enabled']) is bool
-
-
 class QtConfigurationError(ValueError):
     pass
+
+
+class UnsupportedSource(QtConfigurationError):
+    """A maintainer may replace a retired configuration using its exact revision."""
+
+    def __init__(self, account_owners, revision):
+        super().__init__('QT_FIX_CONFIGURATION_REQUIRED')
+        self.draft=dict(DEFAULTS,account_owners=account_owners)
+        validate(self.draft,ready=False)
+        self.revision=revision
 
 
 def safe_path(path):
@@ -50,12 +55,11 @@ def load(path):
         data=json.loads(raw,object_pairs_hook=unique_object)
     except (ValueError,UnicodeError):raise QtConfigurationError('QT_CONFIG_INVALID') from None
     if not isinstance(data,dict):raise QtConfigurationError('QT_CONFIG_INVALID')
-    if 'mode' not in data and 'journal_path' in data:
-        # Read-only compatibility: migration occurs only on a complete explicit save.
-        if not journal_shape(data) or not isinstance(data['account_owners'],dict):
-            raise QtConfigurationError('QT_CONFIG_INVALID')
-        return data, hashlib.sha256(raw).hexdigest()
-    if set(data)-set(DEFAULTS) or data.get('mode')!='fix':raise QtConfigurationError('QT_CONFIG_INVALID')
+    if data.get('mode')!='fix' or 'journal_path' in data:
+        # Retain existing account ownership when the maintainer enters a new FIX connection.
+        # The retired source's input file is never opened.
+        raise UnsupportedSource(data.get('account_owners',{}),hashlib.sha256(raw).hexdigest())
+    if set(data)-set(DEFAULTS):raise QtConfigurationError('QT_CONFIG_INVALID')
     values={**DEFAULTS,**data}
     validate(values,ready=False)
     return values,hashlib.sha256(raw).hexdigest()
@@ -103,8 +107,7 @@ def merge(saved, body, owner, revision):
     if not isinstance(body,dict) or set(body)-EDITABLE-{'expected_revision','qt_account_ids'}:
         raise QtConfigurationError('QT_CONFIG_FIELDS_INVALID')
     if body.get('expected_revision')!=revision:raise QtConfigurationError('QT_CONFIG_CHANGED_RELOAD')
-    legacy='journal_path' in saved
-    result={**DEFAULTS,**{k:v for k,v in saved.items() if k in DEFAULTS},'enabled':False,'mode':'fix'}
+    result={**saved,'enabled':False}
     result['account_owners']=dict(result['account_owners'])
     for key in EDITABLE & body.keys():
         if key=='password' and body[key]=='':continue
@@ -118,25 +121,22 @@ def merge(saved, body, owner, revision):
         if result['account_owners'].get(account,owner)!=owner:raise QtConfigurationError('QT_ACCOUNT_ALREADY_BOUND')
         result['account_owners'][account]=owner
     validate(result,ready=True)
-    return result,legacy
+    return result
 
 
 def public(values, owner, revision):
-    legacy='journal_path' in values
     out={key:values.get(key,DEFAULTS.get(key)) for key in EDITABLE if key!='password'}
     owners = values.get('account_owners', {})
     accounts = sorted(account for account, trader in owners.items() if trader == owner)
-    out.update(revision=revision,mode='journal' if legacy else 'fix',shared=True,
+    out.update(revision=revision,mode='fix',shared=True,
                password_set=bool(values.get('password')),enabled=values.get('enabled',False),
                qt_account_ids=accounts, mapped=bool(accounts), mapped_account_count=len(owners))
     return out
 
 
 def write(path, values):
-    if 'journal_path' in values:
-        if not journal_shape(values):
-            raise QtConfigurationError('QT_CONFIG_INVALID')
-    else:validate(values,ready=False)
+    if set(values)-set(DEFAULTS) or values.get('mode')!='fix':raise QtConfigurationError('QT_CONFIG_INVALID')
+    validate(values,ready=False)
     path=safe_path(path);path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
     raw=(json.dumps(values,ensure_ascii=False,sort_keys=True,indent=2)+'\n').encode()
     if len(raw)>MAX_CONFIG:raise QtConfigurationError('QT_CONFIG_TOO_LARGE')

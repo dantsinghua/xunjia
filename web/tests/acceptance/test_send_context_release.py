@@ -1,4 +1,5 @@
 """Production bundle + real context-gated HTTP; synthetic DB/identity/files only."""
+from tests.market_source_support import public_book
 import json
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -17,10 +18,10 @@ def release_desk(selection, browser, production_builds):
     app, client = s['app'], s['api']
     # Do not inherit fixture context into HTTP: only the actual browser header counts.
     expected_context = client.headers.pop('X-Xunjia-Context')
-    app.state.market.rows_provider = lambda channel, broker: [
+    app.state.market.public_source = public_book(lambda channel, broker: [
         {'code': 'SYN-A.IB', 'name': 'Release synthetic bond', 'bondUniCode': 1,
          'flowId': 1, 'val_yield': '2.30', 'net_price': '100.00', 'tags': [],
-         'ob': '2.10', 'obv': 1000, 'obs': 'Synthetic broker', 'clearing': '+1'}]
+         'ob': '2.10', 'obv': 1000, 'obs': 'Synthetic broker', 'clearing': '+1'}])
     root = production_builds[0]['root']
     class Static(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):

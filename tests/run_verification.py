@@ -48,7 +48,7 @@ def manifest():
         if not relative or not path.is_file():
             continue
         runtime_prompt = path.suffix == ".md" and Path(relative).parts[0] == "dify"
-        if path.suffix not in {".py", ".ts", ".vue", ".js", ".mjs", ".json", ".ini", ".toml", ".txt", ".yml", ".yaml", ".sql", ".sh", ".ps1", ".psm1", ".cmd", ".bat", ".lock", ".html", ".conf", ".example", ".service", ".timer", ".socket", ".css"} and not runtime_prompt:
+        if path.suffix not in {".py", ".ts", ".vue", ".js", ".mjs", ".json", ".ini", ".toml", ".txt", ".yml", ".yaml", ".sql", ".sh", ".ps1", ".psm1", ".cmd", ".bat", ".lock", ".html", ".conf", ".example", ".service", ".timer", ".socket", ".css", ".patch"} and not runtime_prompt:
             continue
         if any(part in {"data", "state", "node_modules", "dist", ".venv", "test-logs", "runs"} for part in path.relative_to(ROOT).parts):
             continue

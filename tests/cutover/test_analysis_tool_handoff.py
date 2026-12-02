@@ -15,10 +15,10 @@ from server.negotiation.engine import Engine
 from server.negotiation.reply_render import render_reply_plan, public_information
 from server.negotiation.prices import InvalidFact, LimitPolicy
 from server.negotiation.service import Inquiry
-from test_production_flow import OWNER, desk, raw
-from test_acceptance_contract import current, observation, parser, setup_groups
-from test_persistent_retry_http import latest_row
-from test_analysis_evidence_repair import repair_case, first_result, repaired
+from tests.cutover.test_production_flow import OWNER, desk, raw
+from tests.cutover.test_acceptance_contract import current, observation, parser, setup_groups
+from tests.cutover.test_persistent_retry_http import latest_row
+from tests.cutover.test_analysis_evidence_repair import repair_case, first_result, repaired
 
 
 QUERY = {'name': 'issuer_info', 'arguments': {'schema_version': '1', 'mode': 'get', 'issuer_id': 'SYN-ISSUER'}}
@@ -305,8 +305,8 @@ def calculations(count):
     return requests
 
 
-@pytest.mark.parametrize('overflow', [False, True])
-def test_inherited_a_results_do_not_consume_or_expand_the_b_tool_history_budget(desk, overflow):
+@pytest.mark.parametrize('scenario', ['six_public', 'seven_public', 'private_history'])
+def test_inherited_analysis_results_preserve_reply_tool_limit_and_private_history_rejection(desk, scenario):
     case = prepare(desk)
     assert analyze(case, calculations(6))['facts_committed']
     source, payload = persisted(case)
@@ -321,17 +321,17 @@ def test_inherited_a_results_do_not_consume_or_expand_the_b_tool_history_budget(
             assert context['tool_results'] == []
             return {'schema_version': '2.2', 'tool_requests': calculations(5)}
         if len(calls) == 2:
-            assert len(context['tool_results']) == 5
-            return {'schema_version': '2.2', 'history_requests': [
-                {'member_id': case.peer['member_id'], 'message_ids': [anchor['message_id']]}]}
-        assert len(calls) == 3 and len(context['history_results']) == 1
-        return ({'schema_version': '2.2', 'tool_requests': calculations(1)} if overflow else
-                {'schema_version': '2.2', 'action': 'WAIT', 'proposal': None})
+            assert len(context['tool_results']) == 5 and 'history_results' not in context
+            if scenario == 'private_history':
+                return {'schema_version':'2.2', 'history_requests':[{'member_id':case.peer['member_id'], 'message_ids':[anchor['message_id']]}]}
+            return {'schema_version':'2.2', 'tool_requests':calculations(2 if scenario == 'seven_public' else 1)}
+        assert len(calls) == 3 and len(context['tool_results']) == 6 and 'history_results' not in context
+        return {'schema_version':'2.2', 'action':'WAIT', 'proposal':None}
     engine, b_tools = reopen(case, generated_model('reply', model))
     # The six-request regression includes an explicitly versioned old fetch.
-    engine.context_policy_revision = 'explicit_anchors_v0'
     result = engine.decide_member(OWNER, case.peer['member_id'])
-    assert result['state'] == ('RETRY' if overflow else 'WAIT')
-    assert len(calls) == 3 and len(b_tools.records) == 5
+    assert result['state'] == ('WAIT' if scenario == 'six_public' else 'RETRY')
+    assert len(calls) == (3 if scenario == 'six_public' else 2)
+    assert len(b_tools.records) == (6 if scenario == 'six_public' else 5)
     assert len(case.tools.records) == 6 and len(case.a_inputs) == 2
     assert current(case.app, case.peer).revision == 1

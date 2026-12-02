@@ -8,6 +8,7 @@ import re
 from fastapi import APIRouter, Body, HTTPException, Request
 from deploy.dify_config import can_manage
 from .qa_workflow import QAWorkflow, WorkflowError, TOOL_PATH
+from .qa_conditions import bond_keyword, parse_conditions
 
 
 HELP = '暂不支持此问题。可使用：查券 简称或代码、报价 完整代码、我的在谈概要。成交趋势、自由统计及操作指令尚未接入。'
@@ -31,9 +32,9 @@ def qa_router(service, market, tools, workflow=None):
     router = APIRouter(prefix='/api')
     workflow = workflow or QAWorkflow(market)
     from .qa_history import QAHistory, OceanBaseHistory
-    database=getattr(getattr(service,'store',None),'db',None)
+    database=service.store.db
     state=workflow.path.parent.parent/'state' if getattr(workflow,'path',None) is not None else None
-    if database is not None and database.mysql:
+    if database.mysql:
         history=OceanBaseHistory(database,receipt_source=state/'qa-workflow.sqlite3' if state else None)
     else:
         history=QAHistory(state/'qa-history.db') if state else None
@@ -73,7 +74,7 @@ def qa_router(service, market, tools, workflow=None):
         if not authorization.startswith('Bearer '):raise HTTPException(403, '只读查询凭证缺失')
         try:return workflow.read_market(authorization[7:], body)
         except WorkflowError as exc:
-            if str(exc) in ('QA_MARKET_UNAVAILABLE', 'QA_QUOTE_CAPACITY_EXCEEDED'):
+            if str(exc) in ('QA_MARKET_UNAVAILABLE', 'QA_QUOTE_CAPACITY_EXCEEDED', 'QA_MARKET_BUSY'):
                 raise HTTPException(503, '当日行情明细不可用或超过查询容量；未生成报价') from None
             raise HTTPException(403, '只读查询凭证无效、已过期或查询额度已用完') from None
         except ValueError as exc:raise HTTPException(400, str(exc)) from None
@@ -134,7 +135,17 @@ def qa_router(service, market, tools, workflow=None):
                 return workflow.answer(owner, question)
             except WorkflowError as exc:
                 raise HTTPException(502, '智能问答工作流未完成：' + str(exc) + '。未生成报价或发送询价。') from None
-        data = summary_answer(owner) if summary else market_answer(owner, question)
+        conditions = parse_conditions(question) if not summary else None
+        if conditions and conditions.active:
+            action = 'latest' if '最新' in question else 'best'
+            local = QAWorkflow(market)
+            try:
+                facts = local.market_facts(owner, [bond_keyword(question)], action, question)
+            except WorkflowError as exc:
+                raise HTTPException(503, '当日行情查询未完成：' + str(exc)) from None
+            data = local.render(facts)
+        else:
+            data = summary_answer(owner) if summary else market_answer(owner, question)
         data.update(workflow_enabled=state['enabled'], notice='本人会话摘要由应用账本直接提供。' if state['enabled'] else state['hint'])
         return data
 

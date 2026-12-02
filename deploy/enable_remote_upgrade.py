@@ -51,8 +51,6 @@ def enable(prefix, channel_file):
             atomic_json(target, {**config, 'base_bundle': str(base)})
         load_channel(prefix)
         store.set('base_bundle', str(base))
-        from server.upgrade_automation import migrate_schedule_defaults
-        migrate_schedule_defaults(store)
     print(json.dumps({'status': 'UPGRADE_CHANNEL_ENABLED', 'build_id': current,
                       'queue': config['queue'], 'all_signed_in_users': '*' in config['operators'],
                       'retention_days': 30}))

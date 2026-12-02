@@ -1,11 +1,13 @@
 """Provision the dedicated, unprivileged business service on managed Linux installations."""
 import argparse
+import fcntl
 import grp
 import json
 import os
 from pathlib import Path
 from contextlib import contextmanager
 import pwd
+import re
 import shutil
 import stat
 import subprocess
@@ -56,11 +58,14 @@ def _secure_fd(path):
         os.close(directory)
 
 
-def protected_dir(path, gid, mode):
+def protected_dir(path, gid, mode, *, keep_group_read=False):
     path.mkdir(mode=0o700, exist_ok=True)
     with _secure_fd(path) as (fd,info):
         if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0:
             raise ValueError('BUSINESS_SERVICE_PATH_UNSAFE')
+        # The still-running release and its rollback may require this existing prefix grant.
+        if keep_group_read and info.st_gid==gid and stat.S_IMODE(info.st_mode)==(mode | 0o040):
+            mode |= 0o040
         os.fchown(fd,-1,gid)
         os.fchmod(fd,mode)
 
@@ -209,66 +214,9 @@ def migrate_state(prefix, values, uid, gid):
                 _transfer(file,uid,gid)
 
 
-def authorize_existing(prefix, bundle, service_name):
-    from common import atomic_json, load_json, safe_prefix, safe_service, sha256
-    from fresh_install import verify_service
-    from manager import Manager, SystemService, run
-    prefix=safe_prefix(prefix)
-    if os.geteuid()!=0:
-        raise ValueError('BUSINESS_MIGRATION_ROOT_REQUIRED')
-    manager=Manager(bundle,prefix,SystemService(safe_service(service_name),prefix))
-    manager.preflight(check_business=False)
-    with manager.lock():
-        manager.ensure_idle()
-        verify_service(manager)
-        unit=Path('/etc/systemd/system')/manager.service.name
-        fragment=run(['systemctl','show',manager.service.name,'--property=FragmentPath','--value'],timeout=10)
-        if (fragment!=str(unit) or unit.resolve()!=unit or unit.stat().st_uid!=0 or unit.stat().st_mode & 0o022
-                or run(['systemctl','show',manager.service.name,'--property=User','--value'],timeout=10) not in ('','root')):
-            raise ValueError('BUSINESS_SOURCE_UNIT_UNPROVEN')
-        current=manager.current()
-        if current is None:raise ValueError('BUSINESS_MANAGED_RELEASE_REQUIRED')
-        old=manager.validate_release(current)
-        uid,gid=account(create=True)
-        from common import effective_env,read_env
-        paths=effective_env(read_env(prefix/'config/xunjia.env'),prefix,current/'app')
-        list(institution_files(prefix,paths))
-        protected_dir(prefix/'.business',gid,0o710)
-        proof={'base':old['build_id'],'target':load_json(manager.bundle/'VERSION.json')['build_id'],
-               'service':manager.service.name,'unit_sha256':sha256(unit)}
-        atomic_json(prefix/'.business/migrate-service.json',proof)
-        return proof
-
-
-def transition_required(manager, version):
-    from common import DeployError, load_json, sha256
-    from manager import run
-    if not shutil.which('systemctl') or not manager.service.exists() or not manager.current():
-        return False
-    user=run(['systemctl','show',manager.service.name,'--property=User','--value'],timeout=10)
-    if user==ACCOUNT:
-        return False
-    root=manager.prefix/'.business'
-    path=root/'migrate-service.json'
-    if (user not in ('','root') or not path.is_file() or path.resolve()!=path or path.stat().st_uid!=0
-            or path.stat().st_mode & 0o077 or root.stat().st_uid!=0 or root.stat().st_mode & 0o022):
-        raise DeployError('BUSINESS_SERVICE_PRIVILEGE_MIGRATION_REQUIRED')
-    unit=Path('/etc/systemd/system')/manager.service.name
-    expected={'base':load_json(manager.current()/'RELEASE.json')['build_id'],'target':version['build_id'],
-              'service':manager.service.name,'unit_sha256':sha256(unit)}
-    if load_json(path)!=expected:
-        raise DeployError('BUSINESS_MIGRATION_AUTHORIZATION_CHANGED')
-    from fresh_install import verify_service
-    from common import effective_env,read_env
-    verify_service(manager)
-    values=effective_env(read_env(manager.prefix/'config/xunjia.env'),manager.prefix,manager.prefix/'app')
-    list(institution_files(manager.prefix,values))
-    return True
-
-
 def prepare(prefix, release, *, fresh):
     uid, gid = account()
-    protected_dir(prefix, gid, 0o710)
+    protected_dir(prefix, gid, 0o710, keep_group_read=True)
     protected_dir(prefix/'.business',gid,0o710)
     protected_dir(prefix/'releases',gid,0o710)
     grant_code(release, gid)
@@ -295,13 +243,91 @@ def prepare(prefix, release, *, fresh):
         protected_dir(prefix/'config',gid,0o1770)
 
 
-def verify_launch_access(prefix, release):
+def recover_business_quote(prefix, release, folder, state):
+    """The supervisor retains the deployment lock; its child may access only business-owned state."""
+    from common import DeployError
+    uid, gid = account()
+    if release.resolve() != release or release.parent != prefix/'releases':
+        raise DeployError('QUOTE_RECOVERY_RELEASE_UNAVAILABLE')
+    runner = Path(__file__).with_name('quote_recovery_runner.py')
+    command = ['/usr/sbin/runuser', '-u', ACCOUNT, '--', str(release/'venv/bin/python'),
+               '-I', '-S', '-B', '-', str(release/'app'), str(uid), str(gid), str(folder), str(state)]
+    env = {'PATH': '/usr/bin:/bin', 'XUNJIA_PREFIX': str(prefix)}
+    with runner.open('rb') as program:
+        result = subprocess.run(command, stdin=program, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=60, env=env)
+    try:
+        value = json.loads(result.stdout) if len(result.stdout) <= 1024 else {}
+    except (ValueError, UnicodeError):
+        value = {}
+    if not isinstance(value, dict):
+        value = {}
+    if (result.returncode == 0 and set(value) == {'recovered', 'phase', 'revision'}
+            and type(value['recovered']) is bool and value['phase'] in ('none', 'PREPARED', 'COMMITTED')
+            and isinstance(value['revision'], str) and re.fullmatch('[0-9a-f]{32}', value['revision'])):
+        return value
+    cause = value.get('cause')
+    if isinstance(cause, str) and re.fullmatch('QUOTE_[A-Z0-9_]{1,80}', cause):
+        raise DeployError(cause)
+    raise DeployError('QUOTE_RECOVERY_CHILD_FAILED')
+
+
+def previous_auth_files(prefix):
+    """Read the offline-migration inputs under the exact lock used by both serving versions."""
+    source=Path(prefix)/'state/auth'
+    names=('session-ledger.lock','session-ledger.json','session-ledger.mirror','session-ledger.head')
+    with _secure_fd(source) as (directory,owner):
+        if not stat.S_ISDIR(owner.st_mode) or stat.S_IMODE(owner.st_mode)!=0o700:
+            raise ValueError('AUTH_LEDGER_MIGRATION_REQUIRED')
+        with _secure_fd(source/names[0]) as (lock,_):
+            try:fcntl.flock(lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            except BlockingIOError:raise ValueError('AUTH_LEDGER_MIGRATION_BUSY') from None
+            files={}
+            for name in names:
+                try:fd=os.open(name,os.O_NOFOLLOW|os.O_RDONLY|os.O_NONBLOCK,dir_fd=directory)
+                except FileNotFoundError:
+                    if name in names[:2]:raise ValueError('AUTH_LEDGER_MIGRATION_REQUIRED') from None
+                    continue
+                with os.fdopen(fd,'rb') as f:
+                    st=os.fstat(fd)
+                    if (not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_uid!=owner.st_uid
+                            or stat.S_IMODE(st.st_mode)!=0o600):
+                        raise ValueError('AUTH_LEDGER_MIGRATION_REQUIRED')
+                    if name==names[0] and not os.path.samestat(os.fstat(lock),st):
+                        raise ValueError('AUTH_LEDGER_MIGRATION_REQUIRED')
+                    files[name]=f.read()
+            # A mirror alone cannot account for a 5959 writer's last acknowledged login/logout.
+            try:entries=json.loads(files['session-ledger.json'])
+            except (ValueError,UnicodeError,RecursionError):raise ValueError('AUTH_LEDGER_MIGRATION_REQUIRED') from None
+            if not isinstance(entries,dict) or any(type(v) not in (int,float) for v in entries.values()):
+                raise ValueError('AUTH_LEDGER_MIGRATION_REQUIRED')
+            return files
+
+
+def carry_fresh_auth(previous, prefix):
+    files=previous_auth_files(previous)
+    with _secure_fd(Path(prefix)/'state/auth') as (directory,owner):
+        if not stat.S_ISDIR(owner.st_mode) or stat.S_IMODE(owner.st_mode)!=0o700 or os.listdir(directory):
+            raise ValueError('AUTH_LEDGER_MIGRATION_DESTINATION_INVALID')
+        for name,raw in files.items():
+            fd=os.open(name,os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_WRONLY,0o600,dir_fd=directory)
+            with os.fdopen(fd,'wb') as f:
+                if os.geteuid()==0:os.fchown(fd,owner.st_uid,owner.st_gid)
+                f.write(raw);f.flush();os.fsync(fd)
+        os.fsync(directory)
+
+
+def verify_launch_access(prefix, release, *, new_site=False):
     # Verify actual kernel permissions before fresh-install authorizes any SQL mutation.
     service_env(prefix)
     env = {'PATH':'/usr/bin:/bin','XUNJIA_BUSINESS_SERVICE':'1','PYTHONDONTWRITEBYTECODE':'1'}
-    check = ("import runpy,sys; from pathlib import Path; "
-             "r=runpy.run_path(sys.argv[1]); app,_,_,_=r['prepare_launch'](); "
-             "sys.path.insert(0,str(app)); import server.app")
+    check = ("import os,runpy,sys; "
+             "r=runpy.run_path(sys.argv[1]); app,_,_,env=r['prepare_launch'](); "
+             "os.environ.update(env); sys.path.insert(0,str(app)); "
+             "from server.auth import AuthConfig,AuthService,initialize_new_state; cfg=AuthConfig.from_env(); "
+             + ("initialize_new_state(cfg.state_dir); " if new_site else "") +
+             "AuthService(cfg,managed=True); "
+             "import server.app")
     subprocess.run(['/usr/sbin/runuser','-u',ACCOUNT,'--',str(release/'venv/bin/python'),
                     '-I','-B','-c',check,str(release/'app/deploy/runtime.py')],
                    env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,check=True,timeout=60)
@@ -337,12 +363,5 @@ def service_env(prefix):
 if __name__ == '__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('prefix',type=Path)
-    parser.add_argument('--authorize-existing',type=Path,metavar='VERIFIED_NEW_BUNDLE')
-    parser.add_argument('--service',default='xunjia-agent.service')
     args=parser.parse_args()
-    if args.authorize_existing:
-        import sys
-        sys.path.insert(0,str(Path(__file__).resolve().parent))
-        print(json.dumps(authorize_existing(args.prefix,args.authorize_existing,args.service)))
-    else:
-        service_env(args.prefix)
+    service_env(args.prefix)

@@ -1,6 +1,7 @@
 """Independent minimal ARM bundle gates; synthetic fixtures, no external services."""
 from __future__ import annotations
 
+from tests.release.collector_bundle_support import collector_fixture, stage_collector_patch
 import hashlib
 import json
 from pathlib import Path
@@ -42,8 +43,12 @@ def wheel(directory, name, version, *, tag="py3-none-any", build=""):
 @pytest.fixture
 def bundle_inputs(tmp_path, monkeypatch):
     root = tmp_path / "source"
+    stage_collector_patch(root)
+    write(root/"tests/cutover/fixtures/media_218/manifest.json", "{}")
+    write(root/"tests/cutover/fixtures/media_218/ledger.sql", "-- fixture media ledger")
+    write(root/"tests/cutover/fixtures/media_218/generate.py", "# fixture media generator")
     for name in ("server/__init__.py", "relay/__init__.py", "collector/__init__.py",
-                 "collector/managed_session.py", "collector/qb_gateway.py",
+                 "collector/managed_session.py", "collector/qb_login.py","collector/qb_gateway.py",
                  "collector/qb_sign.py", "collector/qb_ws.py", "collector/qb_apollo.py",
                  "collector/pb_raw.py", "collector/store.py", "deploy/manager.py",
                  "deploy/runtime_check.py", "deploy/package_tests.py",
@@ -78,13 +83,7 @@ def bundle_inputs(tmp_path, monkeypatch):
     for name, version in (("pip", "25.2"), ("setuptools", "80.9.0"), ("wheel", "0.45.1")):
         wheel(wheels / "common", name, version)
     runtime = write(tmp_path / "python-runtime-aarch64.tar.gz", "synthetic runtime, never executed\n")
-    collector = wheel(tmp_path / "collector", "xunjia_collector_runtime", "2.2.11")
-    with zipfile.ZipFile(collector, "a") as archive:
-        archive.writestr("server/__init__.py", (root / "server/__init__.py").read_bytes())
-    write(collector.parent / "collector-runtime-manifest.json", json.dumps({
-        "sha256": hashlib.sha256(collector.read_bytes()).hexdigest(),
-        "source_hashes": {"server/__init__.py": hashlib.sha256((root / "server/__init__.py").read_bytes()).hexdigest()},
-    }))
+    collector=collector_fixture(root,tmp_path/'runtime-fixture')
     monkeypatch.setattr(builder, "ROOT", root)
     # render_package prepends ROOT to sys.path; spawned children of later tests inherit it.
     monkeypatch.setattr(sys, "path", list(sys.path))
@@ -131,7 +130,7 @@ def test_minimal_bundle_contains_only_exact_arm_production_dependencies(bundle_i
     assert {"frontend/dist/index.html", "runtime/python-runtime-aarch64.tar.gz",
             "config/xunjia.env", "config/xunjia.env.example", "requirements.lock",
             "sql/oceanbase/001_xunjia_schema_mysql.sql", "deploy/06-check-runtime.sh",
-            "deploy/runtime_check.py", "collector-runtime/xunjia_collector_runtime-2.2.11-py3-none-any.whl"} <= payload.keys()
+            "deploy/runtime_check.py", "collector-runtime/xunjia_collector_runtime-2.2.32-py3-none-any.whl"} <= payload.keys()
     version = json.loads(payload["VERSION.json"])
     assert version["package_profile"] == "minimal-aarch64"
     assert version["architectures"] == ["aarch64"]
@@ -295,3 +294,85 @@ def test_zero_python_entry_rejects_untrusted_runtime_before_extraction(tmp_path,
     assert not prefix.exists()
     assert not marker.exists()
     assert list(scratch.iterdir()) == []
+
+
+def test_qb_login_is_required_before_creating_an_arm_or_standard_release(bundle_inputs):
+    from deploy.build_offline import render_package
+    from deploy.build_offline import DeployError
+
+    import pytest
+    root = bundle_inputs.root
+    (root / 'collector/qb_login.py').unlink()
+    for minimal in (False, True):
+        archive = root.parent / f'missing-qb-{minimal}.tar.gz'
+        with pytest.raises(DeployError, match='QUOTE_RUNTIME_MISSING.*qb_login'):
+            render_package(archive, bundle_inputs.wheels, bundle_inputs.runtime,
+                           bundle_inputs.collector, minimal_aarch64=minimal)
+        assert not archive.exists()
+
+
+def test_current_patch_and_its_declaration_are_always_packaged_together(bundle_inputs):
+    from deploy.build_offline import input_files
+    from deploy.build_offline import DeployError
+
+    root = bundle_inputs.root
+    directory = root / "deploy/collector-qtrade-v22"
+    expected = {"README.md", "ORGANIZATION-INTEGRATION.md", "manifest.json", "collector-current.patch"}
+    packaged = input_files(root)
+    assert {name.removeprefix("deploy/collector-qtrade-v22/") for name in packaged
+            if name.startswith("deploy/collector-qtrade-v22/")} == expected
+    declaration = directory / "manifest.json"
+    original = declaration.read_bytes()
+    declaration.unlink()
+    with pytest.raises(DeployError, match="COLLECTOR_MERGE_MANIFEST_MISSING"):
+        input_files(root)
+    declaration.write_bytes(original)
+    patch = directory / "collector-current.patch"
+    patch.write_bytes(patch.read_bytes() + b"tamper")
+    with pytest.raises(DeployError, match="COLLECTOR_MERGE_PATCH_MISMATCH"):
+        input_files(root)
+
+
+@pytest.mark.parametrize("name", ["README.md", "ORGANIZATION-INTEGRATION.md"])
+@pytest.mark.parametrize("entry", ["missing", "symlink"])
+def test_release_requires_regular_collector_documents(bundle_inputs, name, entry):
+    from deploy.build_offline import DeployError, input_files
+
+    root = bundle_inputs.root
+    document = root / "deploy/collector-qtrade-v22" / name
+    content = document.read_bytes()
+    document.unlink()
+    if entry == "symlink":
+        operator_document = root.parent / "operator-draft.md"
+        operator_document.write_bytes(content)
+        document.symlink_to(operator_document)
+    with pytest.raises(DeployError, match="COLLECTOR_MERGE_MATERIAL_MISSING"):
+        input_files(root)
+
+
+def test_release_allowlist_excludes_retired_windows_sources_and_unreviewed_top_level_files(bundle_inputs):
+    from deploy.build_offline import input_files
+
+    root = bundle_inputs.root
+    prefix = "deploy/collector-qtrade-v22/"
+    for extra in ("retired-helper.py", "old-notes.md", "source/src/qtrade_agent/obsolete.py"):
+        path = root / prefix / extra
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# isolated fixture", encoding="utf8")
+    assert {name.removeprefix(prefix) for name in input_files(root) if name.startswith(prefix)} == {
+        "collector-current.patch", "manifest.json", "README.md", "ORGANIZATION-INTEGRATION.md"
+    }
+
+
+def test_partial_source_inventory_cannot_be_used_for_an_offline_release(bundle_inputs):
+    from deploy.build_offline import DeployError, input_files, render_package
+
+    case = bundle_inputs
+    directory = case.root / "deploy/collector-qtrade-v22"
+    directory.rename(case.root.parent / "excluded-upstream")
+    assert not any(name.startswith("deploy/collector-qtrade-v22/") for name in input_files(case.root))
+    for minimal in (False, True):
+        archive = case.root.parent / f"missing-collector-{minimal}.tar.gz"
+        with pytest.raises(DeployError, match="COLLECTOR_MERGE_MANIFEST_MISSING"):
+            render_package(archive, case.wheels, case.runtime, case.collector, minimal_aarch64=minimal)
+        assert not archive.exists()

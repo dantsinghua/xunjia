@@ -18,12 +18,12 @@ from server.upgrade_control import UpgradeControl
 
 
 @pytest.fixture
-def recovery_action(installation,monkeypatch):
+def recovery_action(installation,monkeypatch, tmp_path):
     identity=job(installation,'unknown',code='UPGRADE_ROLLBACK_FAILED')
     installation.store.set('recovery:'+identity,{'attempts':3,'state':'pending','original_code':'HEALTH_UNAVAILABLE'})
     stage=installation.store.root/'jobs'/identity
     private_file(stage/'baseline.json',json.dumps(installation.baseline))
-    auth=AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-session-secret-at-least-32')
+    auth=AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-session-secret-at-least-32', state_dir=str(tmp_path / "state"))
     env=installation.prefix/'config/xunjia.env'
     private_file(env,env.read_text()+'XUNJIA_SSO_SECRET=synthetic-sso\nXUNJIA_AUTH_SECRET=synthetic-session-secret-at-least-32\n')
     token=AuthService(auth).issue_token(AuthUser('operator','Synthetic operator'))

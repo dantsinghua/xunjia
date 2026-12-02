@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import pytest
 
-from test_verified_literal_fact_binding import canonical_analysis_view
+from tests.cutover.test_verified_literal_fact_binding import canonical_analysis_view
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -46,7 +46,23 @@ def test_current_dsl_uses_exact_client_input_and_independent_stage_output(versio
     namespace={};exec(nodes['contract']['code'],namespace)
     sample=analysis() if stage=='analysis' else {'schema_version':'2.2','action':'WAIT','proposal':None,'tool_requests':[]}
     ctx=context() if stage=='analysis' else {'schema_version':'2.2','stage':'reply','member_id':'p1'}
-    assert json.loads(namespace['main'](json.dumps(sample),json.dumps(ctx))['result'])==sample
+    from tests.model_wire_support import current_slots
+    wire = current_slots(ctx, sample) if stage == 'analysis' else sample
+    result = json.loads(namespace['main'](json.dumps(wire), json.dumps(ctx))['result'])
+    from decimal import Decimal
+    if stage == 'analysis':
+        assert result['scopes'] == sample['scopes'] and len(result['observations']) == 1
+        row, expected = result['observations'][0], sample['observations'][0]
+        assert row['member_id'] == expected['member_id'] and row['side'] == expected['side']
+        assert row['changes']['price']['kind'] == expected['changes']['price']['kind']
+        assert Decimal(row['changes']['price']['value']) == Decimal(expected['changes']['price']['value'])
+        assert Decimal(row['changes']['volume_wan'].removesuffix('万')) == Decimal(expected['changes']['volume_wan'])
+        for field in ('price','volume_wan'):
+            assert row['evidence'][field] == expected['evidence'][field]
+        assert row['changes']['validity'] == 'ACTIVE' and row['changes']['assertion'] == 'QUOTE'
+        assert row['changes']['finality'] == expected['changes'].get('finality','UNKNOWN')
+    else:
+        assert result == sample
 
 
 def test_valid_financial_analysis_is_preserved_including_independent_sides():
@@ -319,8 +335,14 @@ def test_model_projection_keeps_all_semantic_evidence_and_control_inputs(stage):
         assert compact[key]==common[key]
     actual=compact['members'][0]['context'] if stage=='analysis' else compact['context']
     assert len(actual)==20
-    for before,after in zip(messages,actual):
-        for key in ('message_id','text','direction','trade_day','native_id','ingest_revision','historical'):assert after[key]==before[key]
+    for before, after in zip(messages, actual):
+        public = ('text', 'direction', 'trade_day', 'ingest_revision', 'historical')
+        assert all(after[key] == before[key] for key in public)
+        for key in ('message_id', 'native_id'):
+            if stage == 'analysis':
+                assert after[key] == before[key]
+            else:
+                assert key not in after
         assert 'content_hash' not in after and 'thread_id' not in after
     if stage=='analysis':
         assert compact['members'][0]['quotes']==common['members'][0]['quotes']
@@ -329,10 +351,12 @@ def test_model_projection_keeps_all_semantic_evidence_and_control_inputs(stage):
 
 
 @pytest.mark.parametrize('stage',['analysis','reply'])
-def test_private_history_is_a_bounded_intermediate_stage_without_final_fields(stage):
+def test_private_history_request_is_rejected_in_both_stages(stage):
     ctx=context() if stage=='analysis' else {'schema_version':'2.2','stage':'reply','member_id':'p1','context':[]}
     result={'schema_version':'2.2','history_requests':[{'member_id':'p1','message_ids':['explicit-older-anchor']}]}
-    assert module('node_code').validate_result(result,ctx,stage)==result
+    with pytest.raises(ValueError, match='Private model history requests are not supported'):
+        module('node_code').validate_result(result, ctx, stage)
+    assert 'history_results' not in ctx
 
 
 @pytest.mark.parametrize('history_request',[
@@ -362,27 +386,29 @@ def test_history_cannot_mix_with_public_tool_or_repeat_a_completed_request():
     with pytest.raises(ValueError):validate({'schema_version':'2.2','history_requests':[request]*7},context(),'analysis')
 
 
-def test_history_projection_keeps_original_twenty_plus_extra_anchor_and_final_evidence():
+def test_history_projection_rejects_extra_anchor_and_preserves_twenty_visible_rows():
     code=module('node_code');ctx=context();original=[{'message_id':str(i),'text':'actual '+str(i),'direction':'out'} for i in range(20)]
     anchor={'message_id':'older','text':'SYN-A 3.20%收','direction':'out','native_id':'native-old','ingest_revision':1}
     ctx['members'][0]['context']=original+[anchor]
     ctx['history_results']=[{'member_id':'p1','message_ids':['older'],'messages':[anchor]}]
-    projected=canonical_analysis_view(ctx,code.compact_context(ctx))
-    assert len(projected['members'][0]['context'])==21
-    assert projected['members'][0]['context'][:20]==original
-    assert projected['history_results']==ctx['history_results']
-    result=analysis();result['observations'][0]['evidence']['price'].append('older')
-    assert code.validate_result(result,ctx,'analysis')['observations'][0]['evidence']['price']==['m1','older']
+    with pytest.raises(ValueError, match='Unsupported context policy'):
+        code.compact_context(ctx)
+    del ctx['history_results']
+    ctx['members'][0]['context'] = original
+    projected = canonical_analysis_view(ctx, code.compact_context(ctx))
+    assert projected['members'][0]['context'] == original
+    assert anchor['message_id'] not in projected['evidence_index'][0]['loaded_message_ids']
 
 
-def test_formal_cases_keep_original_fortytwo_and_add_history_and_each_public_tool():
+def test_formal_cases_cover_window_confirmation_and_each_public_tool():
     fixture=module('cases');rows=fixture.cases()
     assert len(rows)==47 and len({row['id'] for row in rows})==47
     assert sum(row['id'].startswith('ordinary-') for row in rows)==18
     assert sum(row['id'].startswith('fast-initial-') for row in rows)==6
     assert {row['required_tool'] for row in rows if row.get('required_tool')}=={'bond_info','similar_bonds','issuer_info','bond_calc'}
-    history=next(row for row in rows if row.get('required_history'))
-    assert history['history_count']>20
+    outside = next(row for row in rows if row.get('outside_window_reference'))
+    assert outside['history_count'] > 20 and outside['expected_reference_confirmation']
+    assert outside['reply_kind'] == 'CLARIFY'
 
 
 def test_declared_synthetic_tool_snapshot_resolves_identities_and_similar_bonds():
@@ -415,7 +441,7 @@ def test_prompt_similar_example_runs_against_real_public_tool_schema():
     assert [row['bond_id'] for row in response['data']['candidates']]==['SYN-B']
 
 
-def test_measurement_executes_real_private_history_and_explicit_stage_budget(monkeypatch):
+def test_measurement_requires_current_confirmation_within_stage_budget(monkeypatch):
     import re
     import itertools
     from scripts import measure_dify_v22 as measurement
@@ -425,35 +451,36 @@ def test_measurement_executes_real_private_history_and_explicit_stage_budget(mon
     monkeypatch.setattr(store_module,'new_id',lambda:'abcdef12345678901234567890'+format(next(sequence),'08x'))
     seen=[]
     class HistoryFixtureClient:
-        def __init__(self,*args,stage,**kwargs):self.stage=stage;self.last_evidence={'stage':stage,'elapsed_ms':0}
-        def call(self,ctx):
-            seen.append((self.stage,len(ctx.get('history_results',[])),ctx['_stage_budget_seconds']))
-            if self.stage=='reply':return {'schema_version':'2.2','action':'WAIT','proposal':None}
-            member=ctx['members'][0];msg=ctx['messages'][-1]
-            anchor_id=re.search(r'消息 ([a-z0-9]+) ',msg['text']).group(1)
-            if not ctx.get('history_results'):
-                assert len(member['context'])==20
-                assert anchor_id not in {row['message_id'] for row in member['context']}
-                return {'schema_version':'2.2','history_requests':[{'member_id':member['member_id'],'message_ids':[anchor_id]}]}
-            anchor=next(row for row in member['context'] if row['message_id']==anchor_id)
-            assert len(member['context'])==21 and anchor['native_id']
-            changes={'price':{'kind':'YIELD','value':'3.20'},'volume_wan':'500万','finality':'FINAL','confirmed_day':'2026-10-17'}
-            evidence={key:[msg['message_id']] for key in changes};evidence['price'].append(anchor_id)
-            return {'schema_version':'2.2','history_requests':[],'scopes':{msg['message_id']:[member['member_id']]},'unresolved':{},'observations':[
-                {'member_id':member['member_id'],'side':'ofr','changes':changes,'evidence':evidence,
-                 'segments':[{'message_id':msg['message_id'],'text':msg['text']},{'message_id':anchor_id,'text':anchor['text']}],
-                 'interpretation':{'quote_owner':'COUNTERPARTY','intent':'QUOTE','negotiation_space':'FINAL','reason':'对手明确引用真实已发价格出量并无进一步改善'}}]}
+        def __init__(self, *args, stage, **kwargs):
+            self.stage = stage
+            self.last_evidence = {'stage':stage,'elapsed_ms':0}
+        def call(self, ctx):
+            from dify.negotiation_v22.node_code import decode_model_output
+            seen.append((self.stage,ctx['_stage_budget_seconds']))
+            assert 'history_results' not in ctx
+            if self.stage == 'reply':
+                assert ctx['reference_confirmation_required']
+                wire = {'schema_version':'2.2','reply_plan':{'kind':'CLARIFY','question':'ASK_CURRENT_QUOTE',
+                        'text':'麻烦您重新确认一下当前报价和整量。'}}
+            else:
+                member = ctx['members'][0]
+                assert len(member['context']) == 20
+                msg = ctx['messages'][-1]['message_id']
+                wire = {'schema_version':'2.2','scopes':{msg:[member['member_id']]},'observations':[],
+                    'confirmation_requests':[{'member_id':member['member_id'],'side':'ofr','source_ids':[msg]}]}
+            return decode_model_output(wire, {**ctx,'stage':self.stage,'schema_version':'2.2'}, self.stage)
     monkeypatch.setattr(measurement,'ChatflowClient',HistoryFixtureClient)
     config={'source':{'base_url':'https://synthetic.invalid'},'apps':{s:{'key':'synthetic-only'} for s in ('analysis','reply')}}
-    case=next(case for case in measurement.cases() if case.get('required_history'))
+    case = next(case for case in measurement.cases() if case.get('outside_window_reference'))
     result=measurement.run_case(case,config,175,stage_budget_seconds=360)
-    assert result['success'],result.get('error_code')
-    assert result['history_verified'] is True
-    assert len(result['analysis_inputs'][0]['members'][0]['context'])==20
-    assert len(result['analysis_inputs'][-1]['members'][0]['context'])==21
-    assert [count for stage,count,_ in seen if stage=='analysis']==[0,1]
-    assert all(350<budget<=360 for _,_,budget in seen)
-    assert result['stage_budget_seconds']==360 and result['lease_seconds']==390
+    assert result['success'], result.get('error_code')
+    assert result['reference_confirmation_verified'] is True
+    assert result['fact_commit']['accepted'] == []
+    assert result['decision_commit']['state'] == 'QUEUED'
+    assert len(result['analysis_inputs']) == 1 and len(result['analysis_inputs'][0]['members'][0]['context']) == 20
+    assert [stage for stage,_ in seen] == ['analysis','reply']
+    assert all(350 < budget <= 360 for _,budget in seen)
+    assert result['stage_budget_seconds'] == 360 and result['lease_seconds'] == 390
 
 
 def test_projection_exposes_loaded_and_missing_reference_ids_without_inventing_text():
@@ -493,8 +520,8 @@ def test_reply_projection_frontloads_only_existing_current_member_comparison():
     assert ctx==before
     assert projected['current_member_lots']==[lot]
     assert projected['group_summary']==ctx['group_summary']
-    assert projected['evidence_index']==[{'member_id':'p1','loaded_message_ids':['m1'],'unloaded_reference_ids':['old'],
-                                          'our_quote_message_id':'old','our_quote_loaded':False}]
+    assert 'evidence_index' not in projected and 'member_id' not in projected
+    assert 'message_id' not in projected['our_quote']
     assert list(projected).index('current_member_lots')<list(projected).index('group_summary')
 
 
@@ -553,7 +580,7 @@ def test_generated_reply_projection_preserves_inherited_and_current_tool_results
     ctx={'schema_version':'2.2','stage':'reply','member_id':'p1','our_side':'BUY','context':[],
          'analysis_tool_results':[inherited],
          'analysis_tool_source':{'analysis_id':'current-analysis','through_revision':21},
-         'tool_results':[current],'history_results':[]}
+         'tool_results':[current]}
     before=deepcopy(ctx)
     doc=module('build').build('reply',version=version,provider='synthetic',model='synthetic')
     namespace={}
@@ -561,13 +588,13 @@ def test_generated_reply_projection_preserves_inherited_and_current_tool_results
     projected=json.loads(namespace['main'](json.dumps(ctx))['context'])
     assert ctx==before
     assert projected['analysis_tool_results']==[inherited]
-    assert projected['analysis_tool_source']==ctx['analysis_tool_source']
+    assert 'analysis_tool_source' not in projected
     assert projected['tool_results']==[current]
-    assert projected['history_results']==[]
+    assert 'history_results' not in projected
 
 
 @pytest.mark.parametrize('stage',['analysis','reply'])
-def test_projection_frontloads_actual_tool_and_history_results_without_rewriting(stage):
+def test_projection_rejects_private_history_and_preserves_actual_tool_results(stage):
     from copy import deepcopy
     ctx=context() if stage=='analysis' else {'schema_version':'2.2','stage':'reply','member_id':'p1','context':[]}
     ctx['tool_results']=[{'request':{'name':'bond_info','arguments':{'mode':'get','bond_id':'SYN-A'}},
@@ -578,13 +605,18 @@ def test_projection_frontloads_actual_tool_and_history_results_without_rewriting
         ctx['analysis_tool_results']=[{'request':{'name':'issuer_info','arguments':{'mode':'search'}},
                                       'result':{'status':'unavailable','missing_fields':['rating']}}]
         ctx['analysis_tool_source']={'analysis_id':'actual-analysis','through_revision':21}
-    before=deepcopy(ctx);result=module('node_code').compact_context(ctx)
+    with pytest.raises(ValueError, match='Unsupported context policy'):
+        module('node_code').compact_context(ctx)
+    del ctx['history_results']
+    before = deepcopy(ctx)
+    result = module('node_code').compact_context(ctx)
     assert ctx==before
     if stage=='analysis':result=canonical_analysis_view(ctx,result)
-    for key in ('tool_results','history_results','analysis_tool_results','analysis_tool_source'):
+    for key in ('tool_results', 'analysis_tool_results'):
         if key in ctx:
-            assert result[key]==ctx[key]
-            assert list(result).index(key)<list(result).index('schema_version')
+            assert result[key] == ctx[key]
+            assert list(result).index(key) < list(result).index('schema_version')
+    assert 'analysis_tool_source' not in result and 'history_results' not in result
 
 
 @pytest.mark.parametrize('latest_direction,latest_historical,expected',[
@@ -600,9 +632,12 @@ def test_reply_current_message_uses_engine_recent_order_without_falling_back_to_
          'unresolved_messages':[latest]}
     before=deepcopy(ctx);result=module('node_code').compact_context(ctx)
     assert ctx==before
-    assert result['current_inbound_message']==(latest if expected else None)
-    assert result['context']==ctx['context'] and len(result['context'])==20
-    assert result['unresolved_messages']==ctx['unresolved_messages']
+    private = {'message_id', 'native_id', 'target_id', 'source_seq'}
+    def public(row):
+        return {key:value for key,value in row.items() if key not in private}
+    assert result['current_inbound_message'] == (public(latest) if expected else None)
+    assert result['context'] == [public(row) for row in ctx['context']] and len(result['context']) == 20
+    assert result['unresolved_messages'] == [public(latest)]
     assert list(result).index('current_inbound_message')<list(result).index('context')
 
 

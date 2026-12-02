@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from test_verified_literal_fact_binding import canonical_analysis_view
+from tests.cutover.test_verified_literal_fact_binding import canonical_analysis_view
 
 from dify.negotiation_v22 import node_code, prompts
 from dify.negotiation_v22.build import build

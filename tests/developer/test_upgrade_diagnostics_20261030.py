@@ -82,7 +82,7 @@ def test_diagnostics_and_logs_require_real_application_login(store,monkeypatch,t
     monkeypatch.setattr(control,'configured',lambda:{'operators':['*']})
     monkeypatch.setattr(upgrade_control,'UpgradeControl',lambda:control)
     app=create_app(database_url='sqlite:///'+str(tmp_path/'business.db'),enable_background=False,
-        auth_config=AuthConfig(sso_secret='synthetic',session_secret='synthetic-session-secret-at-least-32'))
+        auth_config=AuthConfig(sso_secret='synthetic',session_secret='synthetic-session-secret-at-least-32', state_dir=str(tmp_path / "state")))
     token=app.state.auth.issue_token(AuthUser('reader','Reader'))
     from deploy import upgrade_daemon
     # Authenticate the same locally-issued business session at the service handling this route.

@@ -21,7 +21,8 @@ from tests.mq_fixtures import MQWire
 ROOT = Path(__file__).resolve().parents[2]
 B = Binding('owner-a', 'account-a', 'wb-a', b's' * 32, b'h' * 32)
 NOW = 1_800_000_000.0
-AUTH = AuthConfig(sso_secret='synthetic-sso', session_secret='synthetic-session-secret-32-characters')
+def fixture_auth_config(tmp_path):
+    return AuthConfig(sso_secret='synthetic-sso', session_secret='synthetic-session-secret-32-characters', state_dir=str(tmp_path / "state"))
 
 
 @pytest.fixture
@@ -60,7 +61,7 @@ def test_pool_environment_defaults_and_bounds():
         'max_connections': 128, 'max_idle_seconds': 1}
 
 
-def test_mysql_store_uses_configured_pool(clean_env, monkeypatch):
+def test_mysql_store_uses_configured_pool(clean_env, monkeypatch, tmp_path):
     import server.negotiation.store as store_module
     calls = []
     real = store_module.Database
@@ -76,7 +77,7 @@ def test_mysql_store_uses_configured_pool(clean_env, monkeypatch):
     monkeypatch.setenv('XUNJIA_DB_POOL_IDLE_SECONDS', '60')
     url = 'mysql://user:secret@db.invalid/xunjia_business'
     with pytest.raises(Stop):
-        app_module.create_app(database_url=url, auth_config=AUTH, enable_background=False)
+        app_module.create_app(database_url=url, auth_config=fixture_auth_config(tmp_path), enable_background=False)
     assert calls == [(url, {'max_connections': 4, 'max_idle_seconds': 60})]
     pool = captured['store'].db._pool
     assert pool is not None and pool.max_idle_seconds == 60
@@ -85,13 +86,13 @@ def test_mysql_store_uses_configured_pool(clean_env, monkeypatch):
 def test_invalid_pool_environment_fails_before_store_creation(clean_env, monkeypatch, tmp_path):
     monkeypatch.setenv('XUNJIA_DB_POOL_SIZE', '0')
     with pytest.raises(ValueError, match='XUNJIA_DB_POOL_SIZE'):
-        app_module.create_app(database_url='sqlite:///' + str(tmp_path / 'b.sqlite'), auth_config=AUTH,
+        app_module.create_app(database_url='sqlite:///' + str(tmp_path / 'b.sqlite'), auth_config=fixture_auth_config(tmp_path),
                               enable_background=False)
 
 
 def test_shutdown_closes_engine_and_database_pool(clean_env, tmp_path):
     from server.quote_control import QuoteControl
-    app = app_module.create_app(database_url='sqlite:///' + str(tmp_path / 'b.sqlite'), auth_config=AUTH,
+    app = app_module.create_app(database_url='sqlite:///' + str(tmp_path / 'b.sqlite'), auth_config=fixture_auth_config(tmp_path),
                                 enable_background=False, quote_control=QuoteControl(directory=tmp_path / 'quotes'))
     closed = []
     engine = app.state.negotiation_engine
@@ -110,7 +111,7 @@ def test_shutdown_closes_engine_and_database_pool(clean_env, tmp_path):
 # Item 3: clock-ahead envelopes, expired downlink commands and poison staged rows.
 
 def cmd(command_id='cmd-1', expires_at=NOW + 600):
-    return dict(command_id=command_id, owner_user_id=B.owner_user_id, account_uid=B.account_uid,
+    return dict(account_epoch=0, source_watermark=0, business_version='2.2', kind='send_text', op='send_text', command_id=command_id, owner_user_id=B.owner_user_id, account_uid=B.account_uid,
                 workbench_id=B.workbench_id, peer_id='peer-a', content_hash='a' * 64, control_version=1,
                 expires_at=expires_at, text='合成询价', transport='oss')
 

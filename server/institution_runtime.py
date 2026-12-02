@@ -1,6 +1,5 @@
 """One institutional directory consumer; one selected account per signed-in workspace."""
 from __future__ import annotations
-from contextlib import closing
 from contextvars import ContextVar
 import hashlib
 import json
@@ -8,7 +7,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import sqlite3
 import stat
 import threading
 import time
@@ -21,6 +19,8 @@ from .retained_archive import InstitutionArchive
 from .retained_directory import InstitutionDirectory
 from relay.protocol import token
 from .institution_transport import InstitutionTransport
+from .institution_claim_channel import ClaimChannel, managed
+from . import account_claims
 from .receiver_ledger import account_lock
 from .institution_settings import atomic_write
 from . import manual_fence_sync
@@ -39,6 +39,7 @@ class InstitutionRuntime:
     def __init__(self, repository, transport, config_path, state_path, *, clock=time.time, client_factory=None):
         self.repository,self.transport=repository,transport;self.path=Path(config_path)
         self.root=Path(state_path)/"institution-path-v1";self.clock=clock
+        self.claims=ClaimChannel(self)
         self._lock=threading.RLock();self._tick_lock=threading.Lock()
         self._stop=threading.Event();self._thread=None;self._lease=None
         self.background_enabled=True;self.changing=False
@@ -126,11 +127,11 @@ class InstitutionRuntime:
         if not self.configured:raise ValueError("请先配置机构文件中转服务")
         return self._factory(path) if self._factory else connection_client(self.config,self.auth,path=path)
 
-    def availability(self, wb, uid):
+    def availability(self, wb, uid, *, owner=None):
         """A missing heartbeat cannot establish that the native app logged out."""
         if self.changing or not self._configuration_current():
             return {"ready":False,"code":"INSTITUTION_CONFIG_STALE","hint":"文件中转配置已变化，请重新读取并应用配置"}
-        row=self.directory.account(wb,uid) if self.directory else None
+        row=(self.claims.account(owner,wb,uid) if owner else self.directory.account(wb,uid)) if self.directory else None
         if row is not None and row.get('channel')!='qidian':
             return {"ready":False,"code":"COLLECTOR_CHANNEL_UNSUPPORTED","hint":"询价工作台只允许选择企点账号"}
         if row is None:
@@ -144,34 +145,48 @@ class InstitutionRuntime:
             return {"ready":False,"code":"COLLECTOR_NOT_READY","hint":"采集端报告收发未就绪，请检查采集端通道状态"}
         return {"ready":True,"code":"READY","hint":"采集通道心跳正常"}
 
-    def online(self, wb, uid):
-        return self.availability(wb,uid)["ready"]
+    def online(self, wb, uid, *, owner=None):
+        return self.availability(wb,uid,owner=owner)["ready"]
 
     def adapter(self, owner, wb, uid, *, preferences=None):
         with self._lock:
-            account=self.directory.account(wb,uid)
+            account=self.claims.account(owner,wb,uid)
             if account is not None and account.get('channel')!='qidian':raise ValueError('询价工作台只允许选择企点账号')
             preferences=self.repository.preferences(owner) if preferences is None else preferences
             context=preferences.get("context_id")
             key=(owner,uid,"oss");old=self.transport.adapters.get(key)
-            if isinstance(old,InstitutionTransport) and getattr(old.binding,'channel','qidian')=='qidian' and old.binding.workbench_id==wb and old.context_id==context:return old
+            claim=preferences.get(account_claims.KEY,{})
+            is_managed=managed(account) or bool(claim)
+            if (isinstance(old,InstitutionTransport) and old.binding.channel=='qidian' and old.binding.workbench_id==wb
+                    and old.context_id==context and old.context_version==preferences.get("context_version",0)
+                    and old.wire_epoch==preferences.get('relay_wire_epoch') and old.claim_record==claim
+                    and old.managed_claim==is_managed and old.releasing==bool(preferences.get('claim_release'))
+                    and old.switching==(preferences.get('claim_switch',{}).get('state')=='pending')
+                    and old.transport_renewal_pending==bool(preferences.get('relay_key_confirmation_pending'))):return old
             binding=self.keys.binding(wb,uid,owner);paths=account_paths(wb,uid)
             ledger=[owner,wb,uid,context]
             if preferences.get('relay_wire_epoch'):
                 ledger.append(preferences['relay_wire_epoch'])
             ident=hashlib.sha256(json.dumps(ledger).encode()).hexdigest()
             adapter=InstitutionTransport(binding,self.client(paths["uplink_path"]),self.client(paths["downlink_path"]),self.state/"accounts"/(ident+".db"),role="service",institution_owner=self.keys.owner_id,clock=self.clock)
-            adapter.online_guard=lambda:self.online(wb,uid)
+            adapter.online_guard=lambda:self.online(wb,uid,owner=owner)
             adapter.context_id=context;adapter.context_version=preferences.get("context_version",0)
             adapter.wire_epoch=preferences.get('relay_wire_epoch')
             adapter.transport_renewal_pending=bool(preferences.get('relay_key_confirmation_pending'))
-            adapter.context_ready=bool(preferences.get("context_ready",False)) and not adapter.transport_renewal_pending
-            adapter.publication_guard=lambda:_RETIRING_ADAPTER.get() is adapter or (not self.changing and self.current_adapter(owner) is adapter)
+            adapter.managed_claim=is_managed
+            adapter.claim_record=claim
+            adapter.releasing=bool(preferences.get('claim_release'))
+            adapter.switching=preferences.get('claim_switch',{}).get('state')=='pending'
+            adapter.context_ready=(bool(preferences.get("context_ready")) and not adapter.transport_renewal_pending
+                                   and not adapter.releasing and not adapter.switching and self.claims.allowed(owner,wb,uid,preferences,account))
+            adapter.readiness_guard=lambda:self.claims.permits_adapter(adapter)
+            adapter.publication_guard=lambda:(_RETIRING_ADAPTER.get() is adapter and not adapter.managed_claim
+                or (not self.changing and self.current_adapter(owner) is adapter and adapter.readiness_guard()))
             adapter.fence_sync=preferences.get("manual_fence_sync")
             adapter.active_guard=lambda command:self.current_adapter(owner) is adapter and command.get("context_id")==adapter.context_id and adapter.context_ready
             adapter.manifest_handler=lambda data:self.accept_manifest(owner,adapter,data)
-            adapter.catalog_provider=lambda:{"account_uid":uid,"workbench_id":wb,"capabilities":self.directory.account(wb,uid).get("capabilities",[]) if self.online(wb,uid) else []}
-            adapter.contacts_provider=lambda:self.directory.contacts(wb,uid,owner)
+            adapter.catalog_provider=lambda:{"account_uid":uid,"workbench_id":wb,"capabilities":self.claims.account(owner,wb,uid).get("capabilities",[]) if self.online(wb,uid,owner=owner) else []}
+            adapter.contacts_provider=lambda:self.claims.contacts(owner,wb,uid)
             return adapter
 
     def current_adapter(self, owner):
@@ -183,6 +198,11 @@ class InstitutionRuntime:
         adapter=self.transport.adapters.get((owner,binding["account_uid"],"oss"))
         if not isinstance(adapter,InstitutionTransport) or getattr(adapter.binding,'channel','qidian')!='qidian' or adapter.binding.workbench_id!=binding["workbench_id"]:return None
         if adapter.context_id!=prefs.get("context_id"):return None
+        if (prefs.get(account_claims.KEY) or getattr(adapter,'managed_claim',False)) and (
+                getattr(adapter,'claim_record',{})!=prefs.get(account_claims.KEY,{})
+                or adapter.context_version!=prefs.get('context_version')
+                or adapter.wire_epoch!=prefs.get('relay_wire_epoch')):
+            adapter=self.install(owner,binding["workbench_id"],binding["account_uid"])
         return adapter
 
     def recover_manual_fence(self,owner,context,command_id):
@@ -201,6 +221,9 @@ class InstitutionRuntime:
                 before=prefs['context_version']
                 state=manual_fence_sync.begin(self.repository,tx,owner,binding,prefs,command_id)
                 if prefs['context_version']!=before:
+                    if prefs.get(account_claims.KEY,{}).get('state')=='held':
+                        prefs['claim_fence_version']={'request_id':prefs[account_claims.KEY]['request']['request_id'],
+                                                      'version':prefs['context_version']}
                     tx.execute('UPDATE xj2_binding SET config_json=? WHERE owner_id=?',(json.dumps(prefs,ensure_ascii=False),owner))
             adapter.context_version=prefs['context_version']
             adapter.fence_sync=prefs.get('manual_fence_sync')
@@ -210,13 +233,16 @@ class InstitutionRuntime:
     def request_context(self, adapter):
         sync=getattr(adapter,"fence_sync",None)
         if not adapter.context_id or (adapter.context_ready and not sync):return
+        if getattr(adapter,'managed_claim',False) and not self.claims.permits_adapter(adapter):return
         if sync and self.clock()-sync["requested_at"]>60:return
         if self.clock()-getattr(adapter,"_context_last",0)<2:return
         adapter._context_last=self.clock()
         try:
             payload={"contract":CONTRACT,"op":"activate_context","context_id":adapter.context_id,
                      "context_version":adapter.context_version}
-            if getattr(adapter,'transport_renewal_pending',False):
+            if getattr(adapter,'managed_claim',False):
+                payload['renewal_challenge']=adapter.claim_record['request']['renewal_challenge']
+            elif getattr(adapter,'transport_renewal_pending',False):
                 payload['renewal_challenge']=adapter.wire_epoch
             adapter.publish_manifest(payload)
             self._recovered("context:"+adapter.binding.account_uid)
@@ -226,7 +252,7 @@ class InstitutionRuntime:
         adapter.context_ready=False
         retiring=_RETIRING_ADAPTER.set(adapter)
         try:
-            if notify:
+            if notify and not getattr(adapter,'managed_claim',False):
                 adapter.publish_manifest({"contract":CONTRACT,"op":"activate_context","context_id":uuid.uuid4().hex,
                     "context_version":max(int(self.clock()*1000000),adapter.context_version+1)})
                 self._recovered("retired_context")
@@ -250,7 +276,16 @@ class InstitutionRuntime:
             prefs=json.loads(binding['config_json'])
             if prefs.get('context_id')!=adapter.context_id or prefs.get('context_version')!=adapter.context_version:return
             if binding['workbench_id']!=adapter.binding.workbench_id or binding['account_uid']!=adapter.binding.account_uid:return
-            if prefs.get('relay_key_confirmation_pending'):
+            if getattr(adapter,'managed_claim',False) or account_claims.KEY in prefs:
+                row=self.claims.account(owner,binding['workbench_id'],binding['account_uid'])
+                if (not self.claims.allowed(owner,binding['workbench_id'],binding['account_uid'],prefs,row)
+                        or prefs.get('claim_release')
+                        or payload.get('renewal_challenge')!=prefs[account_claims.KEY]['request']['renewal_challenge']):
+                    return
+                if prefs.get('context_ready') and not prefs.get('relay_key_confirmation_pending') and not prefs.get('manual_fence_sync'):
+                    return
+                prefs.pop('relay_key_confirmation_pending',None)
+            elif prefs.get('relay_key_confirmation_pending'):
                 expected=prefs.get('relay_wire_epoch')
                 if not expected or getattr(adapter,'wire_epoch',None)!=expected or payload.get('renewal_challenge')!=expected:
                     return
@@ -271,6 +306,9 @@ class InstitutionRuntime:
 
     def install(self, owner, wb, uid):
         adapter=self.adapter(owner,wb,uid)
+        return self.attach(owner,uid,adapter)
+
+    def attach(self,owner,uid,adapter):
         self.transport.adapters={k:v for k,v in self.transport.adapters.items() if k[0]!=owner or k[2]!="oss"} | {(owner,uid,"oss"):adapter}
         return adapter
 
@@ -282,36 +320,8 @@ class InstitutionRuntime:
         for row in rows:
             prefs=json.loads(row['config_json'])
             if prefs.get('relay_contract')==CONTRACT and (prefs.get('relay_institution_id')!=self.keys.institution_id
-                    or any(k in prefs and prefs[k]!=v for k,v in tags.items())):
+                    or any(prefs.get(k)!=v for k,v in tags.items())):
                 return True
-        return False
-
-    def _legacy_wire_proven(self, row, prefs):
-        """Older bindings may keep their ready state only with local route and signed packet evidence."""
-        from relay.institution_codec import InstitutionCodec
-        from relay.protocol import ProtocolError,digest
-        owner,wb,uid=row['owner_id'],row['workbench_id'],row['account_uid']
-        context=prefs.get('context_id')
-        identity=hashlib.sha256(json.dumps([owner,wb,uid,context]).encode()).hexdigest()
-        path=self.state/'accounts'/(identity+'.db')
-        if not context or not path.is_file() or path.is_symlink():return False
-        expected=self._origin(self.config['base_url'])
-        codec=InstitutionCodec(self.keys.binding(wb,uid,owner),self.keys.owner_id,clock=self.clock)
-        scope='xunjia:'+digest([owner,wb,uid])
-        try:
-            with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
-                route=db.execute('SELECT identity FROM fg_identity WHERE scope=?',(scope,)).fetchone()
-                if not route:return False
-                role,up,down=json.loads(route[0])
-                if role!='service' or any(tuple(side[:4])!=expected for side in (up,down)):return False
-                paths=account_paths(wb,uid)
-                key_id=hashlib.sha256(self.auth.key.encode()).hexdigest()
-                if list(up[4:])!=[paths["uplink_path"],key_id] or list(down[4:])!=[paths["downlink_path"],key_id]:return False
-                for packet, in db.execute('SELECT blob FROM tx_packet WHERE scope=? AND length(blob)>0 LIMIT 8',(scope,)):
-                    data=codec._authenticated(bytes(packet))
-                    if data.get('payload',{}).get('context_id')==context:return True
-        except (sqlite3.Error,ProtocolError,OSError,TypeError,ValueError):
-            pass
         return False
 
     def restore(self):
@@ -324,16 +334,11 @@ class InstitutionRuntime:
                 if prefs.get("relay_institution_id")!=self.keys.institution_id:raise ValueError("已选账号不属于当前机构连接，请保存配置清空旧业务后重新选择账号")
                 tags=self._credential_tags(self.config,self.keys)
                 if any(k not in prefs for k in tags):
-                    proven=self._legacy_wire_proven(row,prefs)
                     with self.repository.db.transaction() as tx:
                         current=tx.execute('SELECT owner_id,workbench_id,account_uid,config_json FROM xj2_binding WHERE owner_id=?'
                                            + (' FOR UPDATE' if tx.mysql else ''),(row['owner_id'],)).fetchone()
                         if current is None or current['config_json']!=row['config_json']:continue
-                        if proven:
-                            tx.execute('UPDATE xj2_binding SET config_json=? WHERE owner_id=?',
-                                       (json.dumps({**tags,**prefs}),row['owner_id']))
-                        else:
-                            self._rotate_wire_epoch(tx,uuid.uuid4().hex,tags,bindings=[current])
+                        self._rotate_wire_epoch(tx,uuid.uuid4().hex,tags,bindings=[current])
                 self.install(row["owner_id"],row["workbench_id"],row["account_uid"])
 
     def _reset_changed_native_accounts(self):
@@ -419,6 +424,17 @@ class InstitutionRuntime:
                 adapters=[adapter for adapter in self.transport.adapters.values()
                           if isinstance(adapter,InstitutionTransport) and getattr(adapter.binding,'channel','qidian')=='qidian']
             for adapter in adapters:
+                b=adapter.binding
+                if adapter.managed_claim or adapter.switching or managed(self.claims.account(b.owner_user_id,b.workbench_id,b.account_uid)):
+                    try:
+                        self.claims.sync_directory(b.owner_user_id)
+                        self.claims.progress(b.owner_user_id,b.workbench_id,b.account_uid)
+                        adapter=self.current_adapter(b.owner_user_id)
+                        if adapter is None or not self.claims.permits_adapter(adapter):continue
+                        self._recovered("claim:"+b.account_uid)
+                    except Exception as exc:
+                        self._failed("claim:"+b.account_uid,exc)
+                        continue
                 self.request_context(adapter)
                 self._consume_friends(directory,client,adapter)
 
@@ -602,8 +618,6 @@ class InstitutionRuntime:
         # A concurrent writer may have already committed both the routing change and
         # the business transaction. Classify each surviving binding before restoring it.
         with self._lock:
-            previous_id=self.keys.institution_id if self.keys else None
-            previous=self._credential_tags(self.config,self.keys) if self.keys else {}
             self.changing=True
         try:
             self.close()
@@ -627,12 +641,11 @@ class InstitutionRuntime:
                             prefs=json.loads(row['config_json'])
                             tenant=prefs.get('relay_institution_id')
                             if prefs.get('relay_contract')!=CONTRACT:continue
-                            fallback=previous if tenant==previous_id else {}
-                            origin=prefs.get('relay_origin',fallback.get('relay_origin'))
-                            key_tag=prefs.get('relay_wire_tag',fallback.get('relay_wire_tag'))
+                            origin=prefs.get('relay_origin')
+                            key_tag=prefs.get('relay_wire_tag')
                             if tenant!=self.keys.institution_id or (origin is not None and origin!=tags['relay_origin']):
                                 retired.append(row['owner_id'])
-                            elif key_tag is not None and key_tag!=tags['relay_wire_tag']:
+                            elif origin is None or key_tag!=tags['relay_wire_tag']:
                                 rotated.append(row)
                         if retired:self._retire_all_workspaces(tx,owners=retired)
                         if rotated:self._rotate_wire_epoch(tx,uuid.uuid4().hex,tags,bindings=rotated)

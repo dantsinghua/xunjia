@@ -1,4 +1,5 @@
 """Independent synthetic 8-hour session and owner/public data contract."""
+from tests.market_source_support import public_book
 import base64
 import hashlib
 import hmac
@@ -13,21 +14,21 @@ SSO = 'independent-synthetic-sso-only'
 SECRET = 'independent-synthetic-session-key-over-thirty-two'
 
 
-def config(clock):
-    return AuthConfig(sso_secret=SSO,session_secret=SECRET,clock=lambda:clock[0])
+def config(clock, tmp_path):
+    return AuthConfig(sso_secret=SSO,session_secret=SECRET,clock=lambda:clock[0], state_dir=str(tmp_path / "state"))
 
 
 @pytest.mark.parametrize('age',[7*3600,8*3600-1])
-def test_default_session_remains_valid_through_full_business_day_and_recreation(age):
-    clock=[NOW];auth=AuthService(config(clock));user=AuthUser('alice','Synthetic Alice')
+def test_default_session_remains_valid_through_full_business_day_and_recreation(age, tmp_path):
+    clock=[NOW];auth=AuthService(config(clock, tmp_path=tmp_path));user=AuthUser('alice','Synthetic Alice')
     token=auth.issue_token(user)
     clock[0]+=age
     assert auth.verify_token(token)==user
-    assert AuthService(config(clock)).verify_token(token)==user
+    assert AuthService(config(clock, tmp_path=tmp_path)).verify_token(token)==user
 
 
-def test_exact_24_hour_deadline_and_later_are_rejected():
-    clock=[NOW];auth=AuthService(config(clock));token=auth.issue_token(AuthUser('alice','Synthetic Alice'))
+def test_exact_24_hour_deadline_and_later_are_rejected(tmp_path):
+    clock=[NOW];auth=AuthService(config(clock, tmp_path=tmp_path));token=auth.issue_token(AuthUser('alice','Synthetic Alice'))
     assert auth.config.token_ttl_seconds==86400
     for age in (86400,86401):
         clock[0]=NOW+age
@@ -35,8 +36,8 @@ def test_exact_24_hour_deadline_and_later_are_rejected():
 
 
 @pytest.mark.parametrize('mutation',['signature','identity','audience','other-secret'])
-def test_long_session_keeps_forgery_audience_and_secret_guards(mutation):
-    clock=[NOW];auth=AuthService(config(clock));token=auth.issue_token(AuthUser('alice','Synthetic Alice'))
+def test_long_session_keeps_forgery_audience_and_secret_guards(mutation, tmp_path):
+    clock=[NOW];auth=AuthService(config(clock, tmp_path=tmp_path));token=auth.issue_token(AuthUser('alice','Synthetic Alice'))
     payload,signature=token.split('.')
     if mutation=='signature': token=payload+'.'+('0' if signature[0]!='0' else '1')+signature[1:]
     elif mutation in ('identity','audience'):
@@ -45,13 +46,13 @@ def test_long_session_keeps_forgery_audience_and_secret_guards(mutation):
         encoded=base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip('=')
         token=encoded+'.'+(hmac.new(SECRET.encode(),encoded.encode(),hashlib.sha256).hexdigest() if mutation=='audience' else signature)
     else:
-        auth=AuthService(AuthConfig(sso_secret=SSO,session_secret='another-synthetic-session-secret-over-thirty-two',clock=lambda:clock[0]))
+        auth=AuthService(AuthConfig(sso_secret=SSO,session_secret='another-synthetic-session-secret-over-thirty-two',clock=lambda:clock[0], state_dir=str(tmp_path / "state")))
     assert auth.verify_token(token) is None
 
 
 @pytest.mark.parametrize('age,valid',[(60,True),(-60,True),(61,False),(-61,False)])
-def test_sso_proof_window_stays_sixty_seconds(age,valid):
-    clock=[NOW];auth=AuthService(config(clock));ts=str(NOW+age)
+def test_sso_proof_window_stays_sixty_seconds(age,valid, tmp_path):
+    clock=[NOW];auth=AuthService(config(clock, tmp_path=tmp_path));ts=str(NOW+age)
     proof={'userName':'alice','nickName':'Synthetic Alice','ts':ts,'sign':hashlib.md5(f'alice|Synthetic Alice|{ts}|{SSO}'.encode()).hexdigest()}
     if valid:assert auth.verify_sso(proof).user_id=='alice'
     else:
@@ -71,7 +72,7 @@ def private_desk(tmp_path,monkeypatch):
     monkeypatch.setenv('XUNJIA_QB_AUTOSTART','0')
     clock=[NOW]
     quote=QuoteControl(directory=tmp_path/'quotes')
-    app=create_app(database_url='sqlite:///'+str(tmp_path/'business.sqlite'),auth_config=config(clock),
+    app=create_app(database_url='sqlite:///'+str(tmp_path/'business.sqlite'),auth_config=config(clock, tmp_path=tmp_path),
                    enable_background=False,submission_guard=lambda owner:None,quote_control=quote)
     # Admission is deliberately synthetic. No dispatcher, collector or model is
     # run; only real HTTP authorization, local ownership and queued records.
@@ -89,7 +90,7 @@ def private_desk(tmp_path,monkeypatch):
                            'group':group,'peer':peer,'code':code,'price':price}
     public=[{'code':'900001.IB','name':'shared-public-bond','bondUniCode':'900001','flowId':1,
              'ob':'2.10','oo':'2.20','tags':[],'clearing':'+1'}]
-    app.state.market.rows_provider=lambda channel,broker:public
+    app.state.market.public_source=public_book(lambda channel,broker:public)
     with TestClient(app) as client:
         yield {'app':app,'client':client,'users':identities,'clock':clock,'public':public,'quote':quote}
 

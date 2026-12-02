@@ -1,0 +1,14 @@
+{
+  "at": "2026-10-22T02:52:30.344582+08:00",
+  "task": "its-relay offline joint acceptance",
+  "result": "/home/anlin/.local/state/its-relay-implementation-20261021/mock-chain-20261022-0214/RESULT.json",
+  "desktop": "/mnt/c/Users/anlin/Desktop/ITS-Relay-Mock-20261022",
+  "source_changes_manifest": "/home/anlin/.local/state/its-relay-implementation-20261021/mock-chain-20261022-0214/CHANGE-MANIFEST.json",
+  "production_activated": false,
+  "qa_entry": "/home/anlin/work/xunjia-agent/qa/its_relay_joint/run.py",
+  "remaining": [
+    "Real native read has 13 text rows, zero media rows; real attachment samples still unverified.",
+    "Old full-suite 12 collector contract failures and 2 SouthBank compatibility failures are not retired by this turn.",
+    "No live runtime or gateway configuration switched. UAC/cold-start and final installation remain unverified."
+  ]
+}

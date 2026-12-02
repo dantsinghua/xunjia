@@ -8,13 +8,13 @@ from dify.negotiation_v22 import node_code
 from dify.negotiation_v22.build import build
 from server.negotiation.chatflow import ChatflowClient
 from server.negotiation.reply_render import render_reply_plan
-from test_rendered_reply_plan_revision import context as sourced_reply_context
-from test_production_flow import OWNER, desk
-from test_acceptance_contract import current
-from test_analysis_evidence_repair import (
+from tests.cutover.test_rendered_reply_plan_revision import context as sourced_reply_context
+from tests.cutover.test_production_flow import OWNER, desk
+from tests.cutover.test_acceptance_contract import current
+from tests.cutover.test_analysis_evidence_repair import (
     repair_case, first_result, repaired, run as run_analysis, assert_baseline,
 )
-from test_reply_text_repair import (
+from tests.cutover.test_reply_text_repair import (
     reply_case, response, FIXED_TEXT, run as run_reply, replies, unchanged_facts,
 )
 
@@ -44,7 +44,7 @@ def sample():
             'interpretation': {'quote_owner': 'COUNTERPARTY', 'intent': 'QUOTE',
                               'negotiation_space': 'UNKNOWN', 'reason': 'Synthetic literal quotation'}})
     value = {'schema_version': '2.2', 'scopes': {'in': ['a', 'b']}, 'unresolved': {},
-             'observations': observations, 'corrections': [], 'tool_requests': [], 'history_requests': []}
+             'observations': observations, 'corrections': [], 'tool_requests': []}
     return context, value
 
 
@@ -101,19 +101,21 @@ class SyntheticDify:
                              'conversation_id': 'synthetic', 'metadata': {}})
 
 
-def test_paired_fields_are_exactly_lossless_and_do_not_mutate_the_supplied_objects():
+def test_paired_and_raw_fact_inputs_are_rejected_without_mutating_the_supplied_objects():
     decode = decoder()
     ctx, canonical = sample()
     wire = paired(canonical)
     before = deepcopy((ctx, wire))
-    assert decode(wire, ctx, 'analysis') == canonical
-    assert (ctx, wire) == before
-    assert decode(deepcopy(canonical), ctx, 'analysis') == canonical
+    for untrusted in (wire,canonical):
+        decoded=decode(deepcopy(untrusted),ctx,'analysis')
+        assert len(decoded['observations'])==len(untrusted['observations'])
+        assert all(row.get('validation_error') and 'changes' not in row for row in decoded['observations'])
+    assert (ctx,wire)==before
 
 
 @pytest.mark.parametrize('failure', ['missing_evidence', 'missing_value', 'duplicate', 'unknown',
                                     'extra_key', 'mixed_canonical', 'not_a_list'])
-def test_invalid_pair_slots_remain_rejected_without_erasing_the_good_sibling(failure):
+def test_each_invalid_pair_is_rejected_and_original_sibling_index_is_preserved(failure):
     decode = decoder()
     ctx, canonical = sample()
     wire = paired(canonical)
@@ -126,9 +128,10 @@ def test_invalid_pair_slots_remain_rejected_without_erasing_the_good_sibling(fai
     elif failure == 'mixed_canonical': slot['changes'] = deepcopy(canonical['observations'][0]['changes'])
     else: slot['fields'] = {'price': slot['fields'][0]}
     result = decode(wire, ctx, 'analysis')
-    assert len(result['observations']) == 2
-    assert result['observations'][0].get('validation_error')
-    assert result['observations'][1] == canonical['observations'][1]
+    result=decode(wire,ctx,'analysis')
+    assert len(result['observations'])==len(canonical['observations'])==2
+    assert all(row.get('validation_error') and 'changes' not in row for row in result['observations'])
+    assert wire['observations'][1]==paired(canonical)['observations'][1]
 
 
 def test_old_canonical_missing_evidence_still_fails_the_original_gate():
@@ -143,7 +146,8 @@ def test_decoder_does_not_rescue_an_invalid_legacy_canonical_observation():
     decode = decoder()
     ctx, value = sample()
     value['observations'][0]['evidence'].pop('price')
-    assert decode(value, ctx, 'analysis') == node_code.validate_result(value, ctx, 'analysis')
+    result=decode(value,ctx,'analysis')
+    assert all(row.get('validation_error') and 'changes' not in row for row in result['observations'])
 
 
 @pytest.mark.parametrize('bad_sibling', [False, True])
@@ -193,7 +197,7 @@ def test_a_segment_only_patch_is_bounded_and_never_fills_evidence_by_itself():
 
 
 @pytest.mark.parametrize('version', ['0.15.3', '1.17.1'])
-def test_generated_code_and_client_feed_pair_facts_to_real_engine_then_one_evidence_patch(desk, version):
+def test_retired_input_generated_code_and_client_feed_pair_facts_to_real_engine_then_one_evidence_patch(desk, version):
     decoder()
     case = repair_case(desk, siblings=True)
     originals = []
@@ -207,20 +211,18 @@ def test_generated_code_and_client_feed_pair_facts_to_real_engine_then_one_evide
             'add_segments': [{'message_id': case.anchor['message_id'], 'text': case.anchor['fragment']}]}]}
     endpoint = SyntheticDify('analysis', model, version)
     case.flows.analyze = endpoint.client.call
-    result = run_analysis(case)
-    assert result['facts_committed'] and not result['rejected'], result
-    assert len(endpoint.calls) == 2 and result['repair']['succeeded']
-    assert endpoint.outputs[0] == originals[0]
-    assert endpoint.outputs[1] == repaired(case, originals[0])
-    assert current(case.app, case.peer).price.value == '3.20'
-    assert current(case.app, case.peer).volume_wan == '500'
-    assert current(case.app, case.sibling).price.value == '3.10'
+    old_quotes=(current(case.app,case.peer).dump(),current(case.app,case.sibling).dump())
+    before_sent=len(desk[3].sent)
+    result=run_analysis(case)
+    assert result['rejected'] and not result['accepted']
+    assert all(row.get('validation_error') for row in endpoint.outputs[0]['observations'])
+    assert (current(case.app,case.peer).dump(),current(case.app,case.sibling).dump())==old_quotes
+    assert len(desk[3].sent)==before_sent
     assert run_analysis(case) is None
-    assert len(desk[3].sent) == 1
 
 
 @pytest.mark.parametrize('invalid_source', ['known_nonnumeric', 'other_bond', 'retracted'])
-def test_decoded_patch_still_fails_real_evidence_semantics(desk, invalid_source):
+def test_retired_input_decoded_patch_still_fails_real_evidence_semantics(desk, invalid_source):
     decoder()
     case = repair_case(desk, siblings=True, retracted=invalid_source == 'retracted')
     def model(ctx):
@@ -234,13 +236,18 @@ def test_decoded_patch_still_fails_real_evidence_semantics(desk, invalid_source)
             'add_segments': [{'message_id': anchor_id, 'text': fragment}]}]}
     endpoint = SyntheticDify('analysis', model)
     case.flows.analyze = endpoint.client.call
-    result = run_analysis(case)
-    assert len(endpoint.calls) == 2
-    assert_baseline(case, result)
+    old_quotes=(current(case.app,case.peer).dump(),current(case.app,case.sibling).dump())
+    before_sent=len(desk[3].sent)
+    result=run_analysis(case)
+    assert result['rejected'] and not result['accepted']
+    assert all(row.get('validation_error') for row in endpoint.outputs[0]['observations'])
+    assert (current(case.app,case.peer).dump(),current(case.app,case.sibling).dump())==old_quotes
+    assert len(desk[3].sent)==before_sent
+    assert run_analysis(case) is None
 
 
 @pytest.mark.parametrize('change', ['interpretation', 'price'])
-def test_legacy_full_a_repair_is_not_projected_to_hide_unauthorized_changes(desk, change):
+def test_retired_input_legacy_full_a_repair_is_not_projected_to_hide_unauthorized_changes(desk, change):
     decoder()
     case = repair_case(desk, siblings=True)
     def model(ctx):
@@ -252,9 +259,14 @@ def test_legacy_full_a_repair_is_not_projected_to_hide_unauthorized_changes(desk
         return value
     endpoint = SyntheticDify('analysis', model)
     case.flows.analyze = endpoint.client.call
-    result = run_analysis(case)
-    assert len(endpoint.calls) == 2
-    assert_baseline(case, result)
+    old_quotes=(current(case.app,case.peer).dump(),current(case.app,case.sibling).dump())
+    before_sent=len(desk[3].sent)
+    result=run_analysis(case)
+    assert result['rejected'] and not result['accepted']
+    assert all(row.get('validation_error') for row in endpoint.outputs[0]['observations'])
+    assert (current(case.app,case.peer).dump(),current(case.app,case.sibling).dump())==old_quotes
+    assert len(desk[3].sent)==before_sent
+    assert run_analysis(case) is None
 
 
 @pytest.mark.parametrize('failure', ['extra_price', 'self_original', 'no_feedback', 'wrong_stage', 'mixed_full'])

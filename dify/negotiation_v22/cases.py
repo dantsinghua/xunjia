@@ -66,7 +66,7 @@ def cases():
     for index, ordinary in enumerate(result[:6]):
         result.append({**ordinary,'id':f'fast-initial-{index+1:02}','path':'fast_common','history_count':2})
     result.append({'id':'explicit-history-over-twenty','path':'history','our_side':'BUY','history_count':22,
-                   'required_history':True,'text':'SYN-A 按消息 {history_anchor_id} 里你报的那个价，我出500万，不能再改善了。',
+                   'outside_window_reference':True,'expected_reference_confirmation':True,'reply_kind':'CLARIFY','text':'SYN-A 按消息 {history_anchor_id} 里你报的那个价，我出500万，不能再改善了。',
                    'expected':[{'member':'a','side':'ofr','price':'3.20','volume':'500','finality':'FINAL'}]})
     for key,text,tool in [
         ('tool-bond-info','SYN-A 3.10出500万。另外请查询公开bond_id=SYN-A的债券资料，确认发行主体后回复。','bond_info'),

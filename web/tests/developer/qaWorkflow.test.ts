@@ -105,7 +105,7 @@ test('configuration preserves an existing key by sending blank and clears entere
   }
   const {scope, vm} = setup(Settings)
   try {
-    vm.fill({available: true, enabled: true, configured: true, app_key_set: true, base_url: 'https://dify.invalid/v1',
+    vm.fill({can_manage: true, available: true, enabled: true, configured: true, app_key_set: true, base_url: 'https://dify.invalid/v1',
       tool_base_url: 'https://app.invalid/xunjia', revision: 'revision-a', tool_path: '/api/agent/tools/qa_market/query', hint: ''})
     assert.equal(vm.form.app_key, '')
     vm.form.app_key = 'synthetic-new-key'

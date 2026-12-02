@@ -27,3 +27,11 @@ def tls_config():
     cp.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
     kp.write_bytes(key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()));kp.chmod(0o600)
     return {"client_cert_file":str(cp),"client_key_file":str(kp),"ca_file":str(cp)}
+
+def ready_collector(instance):
+    """Explicitly admit the synthetic host; production constructors start fenced."""
+    if hasattr(instance,'_require_ready') or getattr(instance,'role',None)=='collector':
+        instance.readiness_guard=lambda:True
+    if getattr(instance,'role',None)=='collector':
+        instance.publication_guard=instance.readiness_guard
+    return instance

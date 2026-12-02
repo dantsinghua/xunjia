@@ -1,4 +1,5 @@
 """Shared synthetic files MQ wire for retained protocol/mail/business tests."""
+from tests.tls_material import ready_collector
 from urllib.parse import urlsplit
 from tests.cutover.file_gateway_fakes import Gateway
 from server.file_gateway_transport import FileGatewayTransport
@@ -22,6 +23,6 @@ class MQWire(Gateway):
 
     def transport(self, binding, path, *, role, **kwargs):
         up, down = self.client('up'), self.client('down')
-        return FileGatewayTransport(binding, up if role == 'service' else down,
+        return ready_collector(FileGatewayTransport(binding, up if role == 'service' else down,
                                     down if role == 'service' else up, path,
-                                    role=role, **kwargs)
+                                    role=role, **kwargs))

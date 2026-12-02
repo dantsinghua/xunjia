@@ -8,7 +8,7 @@ from playwright.sync_api import expect
 @pytest.fixture
 def mq(ui):
     page, base, *_ = ui
-    state = {'editable': True, 'configured': True, 'backend': 'file_gateway',
+    state = {'can_manage':True,'editable': True, 'configured': True, 'backend': 'file_gateway',
              'base_url': 'https://mq.synthetic.invalid', 'credentials_set': True,
              'account_uid': 'synthetic-account', 'workbench_id': 'synthetic-wb',
              'revision': 'synthetic-revision-one', 'applied': True, 'note': 'synthetic applied'}

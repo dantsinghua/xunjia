@@ -10,7 +10,7 @@ from functools import partial
 from fastapi import APIRouter, Body, Depends, Request
 from fastapi.responses import JSONResponse
 import uuid
-from server.maintainers import can_manage_request, require_maintainer
+from server.maintainers import require_maintainer, settings_response
 from server.quote_credentials import QuoteFileLease as _Lease
 from server.quote_credentials import config_dir, public_view, merged, save_quote, revision, session_revision, stop_intent, resolve_device_id, resolve_runtime_directory, recover_for_deployment, QuoteCredentialsBusy
 from server.quote_deployment import deployment_guard, QuoteDeploymentBusy, safe_path
@@ -25,6 +25,10 @@ class QuoteConfigurationError(ValueError):
 def _runtime_unavailable():
     return {'ok':False,'code':'QUOTE_RUNTIME_UNAVAILABLE',
             'note':'行情运行模块缺失或依赖未安装；请修复交付包中的 collector 及其依赖后重启服务'}
+class QuoteRuntimeUnavailable(QuoteConfigurationError):
+    def __init__(self):
+        result=_runtime_unavailable()
+        super().__init__(result['code'],result['note'])
 def database_options():
     if not all(os.environ.get(k,'').strip() for k in _REQUIRED):
         raise ValueError('尚未配置行情数据库；请配置 QB_MYSQL_HOST、USER、PASSWORD、DB')
@@ -91,7 +95,7 @@ class QuoteControl:
         return self._status(data)
     def _status(self,data):
         active=self._task is not None and not self._task.done()
-        return {**data,'configured':bool(data['password_set'] or ((data['cookie_set'] or data['sid_set']) and data['device_id_set'])),
+        return {**data,'configured':bool(data['account'] and data['password_set']),
                 'managed':True,'source':'innodealing',
                 'reader_configured':self.reader is not None,'collector_state':self._state,'collector_active':active,
                 'note':self._note,'code':self._code,'stats':dict(self._stats),
@@ -120,6 +124,8 @@ class QuoteControl:
     def _revision_check(self,body):
         if not isinstance(body,dict) or body.get('expected_revision')!=revision(self.directory,self.runtime_directory):
             raise ValueError('QUOTE_CONFIG_CHANGED_RELOAD：行情配置已变化或缺少版本，请刷新后重试')
+        if set(body)-{'account','password','expected_revision'}:
+            raise ValueError('QUOTE_LOGIN_FIELDS_NOT_SUPPORTED')
         return {k:v for k,v in body.items() if k!='expected_revision'}
     async def _io(self,call,*args):
         # A login/save owns the operation lease until its actual IO ends.
@@ -153,9 +159,12 @@ class QuoteControl:
         self._pending_login=None
         return fresh
     async def _request_login(self,values,*,persist=False):
-        import httpx
-        from collector.qb_login import QuoteLoginError
-        try:return await self._io(self._refresh_login if persist else self._login_values,values)
+        try:
+            import httpx
+            from collector.qb_login import QuoteLoginError
+            return await self._io(self._refresh_login if persist else self._login_values,values)
+        except ImportError as exc:
+            raise QuoteRuntimeUnavailable() from exc
         except QuoteLoginError as exc:
             raise QuoteConfigurationError('QUOTE_AUTH_REJECTED','行情登录被拒绝，请检查账号权限和密码') from exc
         except (httpx.TransportError,TimeoutError,ConnectionError) as exc:
@@ -169,6 +178,7 @@ class QuoteControl:
             async with self._operation(idle=True):
                 payload=await self._io(self._revision_check,body)
                 values=await self._io(merged,payload,self.directory,self.runtime_directory)
+                if not values['account'] or not values['password']:raise ValueError('请先保存有效的用户名和密码')
                 supplied=isinstance(payload.get('password'),str) and bool(payload['password'].strip())
                 if supplied:values=await self._request_login(values)
                 try:await self._io(partial(save_quote,values if supplied else payload,self.directory,expected_revision=body['expected_revision'],runtime_directory=self.runtime_directory))
@@ -181,6 +191,7 @@ class QuoteControl:
             async with self._operation(idle=not active):
                 payload=await self._io(self._revision_check,body)
                 values=await self._io(merged,payload,self.directory,self.runtime_directory)
+                if not values['account'] or not values['password']:raise ValueError('请先保存有效的用户名和密码')
                 self._last_probe=None
                 if active:
                     if any(isinstance(v,str) and v.strip() for k,v in payload.items() if k!='account'):
@@ -189,7 +200,9 @@ class QuoteControl:
                             'code':self._code,'note':'已复用当前采集状态，未再建立第二条行情连接','database':self._database,'saved':False}
                 if (isinstance(payload.get('password'),str) and payload['password'].strip()) or (
                     (not (values['cookie'] or values['sid']) or not values['device_id']) and values['password'] and values['account']):
-                    values=await self._request_login(values)
+                    try:values=await self._request_login(values)
+                    except QuoteRuntimeUnavailable:
+                        return {**_runtime_unavailable(),'wss_open':False,'saved':False}
                 try:
                     await self._dependencies(values)
                 except ValueError as exc:
@@ -214,6 +227,7 @@ class QuoteControl:
                 from collector.bond_dictionary import resolver_from_env
                 from collector.qb_gateway import merge_sid
                 self._dictionary_resolver=await self._io(resolver_from_env,merge_sid(values['cookie'],values['sid']),values['device_id'])
+            except ImportError as exc:raise QuoteRuntimeUnavailable() from exc
             except Exception as exc:raise QuoteConfigurationError('QUOTE_DICTIONARY_INIT_FAILED',failure_note) from exc
     async def _dependencies(self,values):
         if self.reader is None:raise QuoteConfigurationError('QUOTE_READER_NOT_CONFIGURED','行情读取未配置：须启用 XUNJIA_QUOTE_SOURCE=qb、行情数据库和 XUNJIA_QUOTE_CACHE')
@@ -243,7 +257,8 @@ class QuoteControl:
                 try:
                     await self._io(lease.acquire)
                     values=await self._io(merged,{},self.directory,self.runtime_directory)
-                    if (not (values['cookie'] or values['sid']) or not values['device_id']) and values['password'] and values['account']:
+                    if not values['account'] or not values['password']:raise ValueError('请先保存有效的用户名和密码')
+                    if not (values['cookie'] or values['sid']) or not values['device_id']:
                         values=await self._request_login(values,persist=True)
                     if not (values['cookie'] or values['sid']) or not values['device_id']:raise ValueError('请先保存有效的用户名和密码')
                     await self._dependencies(values)
@@ -323,6 +338,9 @@ class QuoteControl:
                     self._code=exc.code;self._note=str(exc)
                 await asyncio.sleep(1)
             except asyncio.CancelledError:raise
+            except QuoteRuntimeUnavailable as exc:
+                self._state='error';self._code=exc.code;self._note=str(exc)
+                return
             except Exception:
                 if self._code=='QUOTE_STOP_PENDING':
                     self._note='当前采集已停止，停止意图已记录；配置补写失败，请修复后重试'
@@ -357,10 +375,7 @@ class QuoteControl:
                     if run.refresh and not await self._relogin(run):return
                     await self._collect_once(run)
                     raise ConnectionError('PUBLIC_FEED_ENDED')
-                except asyncio.CancelledError:raise
-                except ImportError:
-                    result=_runtime_unavailable()
-                    self._state='error';self._code=result['code'];self._note=result['note'];return
+                except (asyncio.CancelledError,ImportError):raise
                 except (QuoteDeploymentBusy,QuoteCredentialsBusy) as exc:
                     run.health.interrupted()
                     self._state='waiting_upgrade' if isinstance(exc,QuoteDeploymentBusy) else 'retrying'
@@ -370,6 +385,10 @@ class QuoteControl:
                     self._state='error';self._code=exc.code;self._note=str(exc);return
                 except Exception as exc:
                     if not await self._recover(run,exc):return
+        except ImportError:
+            # A partially installed collector can also be missing its error classifier.
+            result=_runtime_unavailable()
+            self._state='error';self._code=result['code'];self._note=result['note']
         finally:
             if self._lease:self._lease.release();self._lease=None
     def _auth_failed(self,note):
@@ -498,25 +517,27 @@ class UnavailableQuoteControl:
 
 def quote_router(control):
     r=APIRouter(prefix='/api/im/quote')
-    async def invoke(call):
-        try:return {'ok':True,'data':await call}
+    async def invoke(call, request=None):
+        try:
+            state=await call
+            return settings_response(request,state) if request is not None else {'ok':True,'data':state}
         except (QuoteConfigurationError,QuoteDeploymentBusy,QuoteCredentialsBusy) as exc:
             return JSONResponse({'ok':False,'code':exc.code,'hint':str(exc)},status_code=400)
     @r.get('')
     def status(request:Request):
-        try:return {'ok':True,'data':{**control.status(request.state.user.user_id),'can_manage':can_manage_request(request)}}
+        try:return settings_response(request,control.status(request.state.user.user_id))
         except QuoteCredentialsBusy as exc:
             return JSONResponse({'ok':False,'code':exc.code,'hint':str(exc)},status_code=409)
     maintained=[Depends(require_maintainer)]
     @r.put('',dependencies=maintained)
     async def save(request:Request,body:dict=Body(default_factory=dict)):
-        return await invoke(control.save(request.state.user.user_id,body))
+        return await invoke(control.save(request.state.user.user_id,body),request)
     @r.post('/test',dependencies=maintained)
     async def test(request:Request,body:dict=Body(default_factory=dict)):
         return await invoke(control.test(request.state.user.user_id,body))
     @r.post('/start',dependencies=maintained)
     async def start(request:Request,body:dict=Body(default_factory=dict)):
-        return await invoke(control.start(request.state.user.user_id,body))
+        return await invoke(control.start(request.state.user.user_id,body),request)
     @r.post('/stop',dependencies=maintained)
-    async def stop(request:Request):return await invoke(control.stop(request.state.user.user_id))
+    async def stop(request:Request):return await invoke(control.stop(request.state.user.user_id),request)
     return r

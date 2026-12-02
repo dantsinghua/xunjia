@@ -1,8 +1,8 @@
 """Minimal same-field formatting and explicit relative-date regressions."""
 from copy import deepcopy
 
-from test_settlement_question_semantics import context
-from test_verified_literal_fact_binding import assert_same_macro, settlement, validated
+from tests.cutover.test_settlement_question_semantics import context
+from tests.cutover.test_verified_literal_fact_binding import assert_same_macro, settlement, validated
 
 
 def test_identical_adjacent_current_peer_field_equals_the_original_single_source_macro_body():

@@ -109,7 +109,7 @@ def test_resume_continues_from_same_analyzed_context_without_new_round(v22_api,m
     app.state.negotiation_engine.run_once()
     def decide(context):
         calls.append(deepcopy(context));return {'schema_version':'2.2','action':'WAIT','proposal':None}
-    monkeypatch.setattr(app.state.chat_client,'decide',decide)
+    monkeypatch.setattr(app.state.chatflows,'decide',decide)
     assert client.post('/api/bot/toggle',json={'status':'正常'}).status_code==200
     assert client.post('/api/negotiation/members/'+member+'/sending',json={'allowed':False}).status_code==200
     app.state.negotiation_engine.run_once()

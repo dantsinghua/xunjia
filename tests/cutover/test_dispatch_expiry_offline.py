@@ -3,6 +3,7 @@
 Expired QUEUED rows were never submitted and can be terminalized locally even
 while sending is disabled. PENDING/UNKNOWN retain their reconciliation boundary.
 """
+from tests.negotiation_support import bound_watermark_adapters
 import json
 import time
 from fastapi.testclient import TestClient
@@ -22,9 +23,9 @@ NOW = datetime(2026, 10, 20, 10, tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
 
 class RecordedTransport:
     """No sockets/native work; transport acceptance never fabricates a receipt."""
-    supports_v22 = True
 
     def __init__(self):
+        self.adapters=bound_watermark_adapters(OWNER,'synthetic-account','synthetic-workbench')
         self.calls = []
 
     def result(self, op, command):
@@ -48,7 +49,7 @@ def case(tmp_path, request):
     app = create_app(submission_guard=lambda _owner: None, database_url='sqlite:///' + str(tmp_path / 'expiry.sqlite'),
                      enable_background=getattr(request, 'param', False), 
                      auth_config=AuthConfig(sso_secret='isolated-expiry-sso',
-                         session_secret='isolated-expiry-session-at-least-32-characters', clock=lambda: clock[0]))
+                         session_secret='isolated-expiry-session-at-least-32-characters', clock=lambda: clock[0], state_dir=str(tmp_path / "state")))
     service = app.state.inquiry
     store = app.state.repository
     store.bind_account(OWNER, 'synthetic-account', 'synthetic-workbench')

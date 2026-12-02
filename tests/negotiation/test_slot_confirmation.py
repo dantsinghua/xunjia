@@ -26,7 +26,7 @@ def commit_selected(world, member, thread, incoming):
                     SimpleNamespace(), None)
     scopes, observations, unresolved = engine._normalize(context, decoded)
     saved = world.store.commit_analysis(world.owner, job['analysis_id'], job['lease_token'],
-        scopes=scopes, observations=observations, unresolved=unresolved, reconfirm_current_quotes=True)
+        scopes=scopes, observations=observations, unresolved=unresolved, )
     return context, saved
 
 

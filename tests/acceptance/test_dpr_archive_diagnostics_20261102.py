@@ -1,4 +1,5 @@
 """DPR08/09/10: real retained archive, installer subprocess and dead upload claim."""
+from server.upgrade_log_outbox import report_status
 import base64
 import hashlib
 import json
@@ -9,7 +10,7 @@ import select
 
 import pytest
 
-from tests.institution_test_support import build_harness, OWNER
+from tests.institution_test_support import build_harness, OWNER, select_and_wait
 from relay.gateway_paths import CONTRACT
 from server.upgrade_control import UpgradeStore
 from server.upgrade_diagnostics import event, log_text
@@ -61,10 +62,9 @@ def test_dpr08_corrupt_media_is_not_returned_offline(archive_site):
 
 def test_dpr08_switching_current_binding_never_exposes_previous_archive(archive_site):
     site, sha, _ = archive_site
-    changed = site['api'].post('/api/im/binding/select', json={
-        'workbench_id': 'wb-a', 'account_uid': 'account-b', 'expected_version': 1})
+    changed = select_and_wait(site, 'wb-a', 'account-b', 1)
     assert changed.status_code == 200, changed.text
-    site['api'].headers['X-Xunjia-Context'] = changed.json()['data']['binding']['context_id']
+    site['api'].headers['X-Xunjia-Context'] = site['repository'].preferences(OWNER)['context_id']
     site['advance'](61)
     history = site['api'].get('/api/im/history')
     assert history.status_code == 200, history.text
@@ -181,7 +181,7 @@ upload_log(sys.argv[2],sys.argv[3])
     done = subprocess.run([sys.executable, '-I', '-B', '-c', child, str(root), str(prefix), jid],
                           capture_output=True, text=True, timeout=20)
     assert done.returncode == 77, done.stderr
-    first = store.get('log_delivery:' + jid)
+    first = report_status(store,jid)
     assert first['state'] == 'sending'
     monkeypatch.setattr('relay.file_gateway_connection.connection_client',
                         lambda *a, **kw: pytest.fail('Unknown delivery must not be resent'))

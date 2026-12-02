@@ -1,4 +1,5 @@
 """A zero systemctl exit in a chroot is not proof that a loaded unit is active."""
+from deploy.manager import DeployError
 import json
 from pathlib import Path
 import subprocess
@@ -94,8 +95,13 @@ def system_service(monkeypatch, prefix, *, load_state='loaded\n', load_exit=0, a
 @pytest.mark.parametrize('load_state,load_exit', [('', 0), ('not-found\n', 0), ('masked\n', 0), ('loaded\n', 1)])
 def test_nonloaded_or_failed_unit_lookup_is_not_active_despite_zero_is_active(monkeypatch, tmp_path, load_state, load_exit):
     service, boundary = system_service(monkeypatch, tmp_path/'site', load_state=load_state, load_exit=load_exit)
-    assert service.exists() is False
-    assert service.active() is False, 'is-active exit 0 must not override an absent/unloaded unit'
+    if load_exit==0 and load_state.strip()=='not-found':
+        assert service.exists() is False
+        assert service.active() is False, 'is-active exit 0 must not override an absent/unloaded unit'
+    else:
+        for check in (service.exists,service.active):
+            with pytest.raises(DeployError,match='SERVICE_LOAD_STATE_UNPROVEN'):
+                check()
     assert boundary.mutations == []
 
 

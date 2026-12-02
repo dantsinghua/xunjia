@@ -5,8 +5,8 @@ import pytest
 
 from dify.negotiation_v22.node_code import decode_stage_result
 from server.negotiation.slots import collect_candidates
-from test_reference_window_policy import OWNER
-from test_slot_confirmation_race import TODAY, rolled, question, receipt, current_member
+from tests.cutover.test_reference_window_policy import OWNER
+from tests.cutover.test_slot_confirmation_race import TODAY, rolled, question, receipt, current_member
 from tests.negotiation_support import store_group
 
 

@@ -13,7 +13,7 @@ import pytest
 _SANDBOX = Path(tempfile.mkdtemp(prefix="xunjia-pytest-"))
 _OWNED_TEST_ENDPOINTS = set()
 for _name in tuple(os.environ):
-    if _name.startswith(("XUNJIA_", "OSS_", "OSSBOX_", "QTRADE_", "QB_", "OPENAI_", "B_")):
+    if _name.startswith(("XUNJIA_", "OSS_", "OSSBOX_", "QTRADE_", "QB_", "OPENAI_", "B_")) and _name != "XUNJIA_COLLECTOR_TEST_SOURCE":
         os.environ.pop(_name)
 os.environ.update({
     "IMLINK_PATH": str(_SANDBOX / "im_link.json"),

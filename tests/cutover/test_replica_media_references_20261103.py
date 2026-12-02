@@ -16,9 +16,9 @@ from relay.file_gateway import FileGatewayError
 from relay.gateway_paths import CONTRACT
 from relay.protocol import ProtocolError, digest
 from server import transports
-from test_collector_replica_retention_20261102 import local, event, START, DAY, BODY
-from test_collector_replica_retention_boundaries_20261102 import scope, snapshot
-from test_replica_keyless_retention_20261102 import identity
+from tests.cutover.test_collector_replica_retention_20261102 import local, event, START, DAY, BODY
+from tests.cutover.test_collector_replica_retention_boundaries_20261102 import scope, snapshot
+from tests.cutover.test_replica_keyless_retention_20261102 import identity
 
 RAW = b"synthetic-fixed-media-generation"
 SHA = hashlib.sha256(RAW).hexdigest()

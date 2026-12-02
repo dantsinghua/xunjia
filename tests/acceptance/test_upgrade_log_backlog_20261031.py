@@ -2,6 +2,7 @@
 
 No real gateway, systemd, installed directory or credentials are accessed.
 """
+from server.upgrade_log_outbox import report_status
 from collections import Counter
 from datetime import datetime
 import json
@@ -142,6 +143,14 @@ def test_real_upload_preserves_uncertainty_and_live_claims_while_servicing_the_b
         if state=='sending' and live_executor:
             from deploy.process_identity import owner_identity
             record['executor']=owner_identity()
+        # Simulate entries claimed by the current outbox, not a detached historical status row.
+        from server.upgrade_log_outbox import freeze_report
+        generation=freeze_report(backlog.store,identity)
+        assert generation is not None
+        with backlog.store.db() as db:
+            changed=db.execute("UPDATE upgrade_log_outbox SET delivery=? WHERE job_id=? AND generation=?",
+                               (json.dumps({**record,'generation':generation,'attempt':'synthetic-claim'}),identity,generation))
+            assert changed.rowcount==1
         backlog.store.set('log_delivery:' + identity, record)
         preserved[identity] = record
     original = automation.upload_log
@@ -157,7 +166,7 @@ def test_real_upload_preserves_uncertainty_and_live_claims_while_servicing_the_b
     for identity, record in preserved.items():
         expected=record if record['state']!='sending' or live_executor else {
             **record,'state':'unknown','code':'LOG_UPLOAD_EXECUTOR_UNPROVEN'}
-        assert UpgradeStore(backlog.store.root).get('log_delivery:' + identity) == expected
+        assert report_status(UpgradeStore(backlog.store.root),identity) == expected
 
 
 def test_previously_active_older_job_is_revisited_after_it_becomes_terminal(tmp_path, monkeypatch):

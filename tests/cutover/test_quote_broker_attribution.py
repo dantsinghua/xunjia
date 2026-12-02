@@ -135,6 +135,7 @@ def old_checkpoint(tmp_path, monkeypatch):
 
 
 def test_old_checkpoint_repairs_attribution_on_first_poll_without_a_new_quote(old_checkpoint):
+    from server.market import parse_filter
     db, restart, original_flow = old_checkpoint
     market = restart()
     changes = market.poll()
@@ -150,7 +151,7 @@ def test_old_checkpoint_repairs_attribution_on_first_poll_without_a_new_quote(ol
     assert db.execute('SELECT count(*) FROM quote_flow').fetchone()[0] == 2
     latest = dict(db.execute('SELECT * FROM quote_latest').fetchone())
     assert latest['best_bid_side'] == latest['best_ofr_side'] == '合成经纪甲'
-    public = market.rows('best', '')[0]
+    public = market.query(parse_filter({'channel':'best'}), {}, limit=10)[0][0]
     assert public['obs'] == public['oos'] == '合成经纪甲'
     assert public['obv'] is None and public['oov'] is None
     hub = QuoteHub()

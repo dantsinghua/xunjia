@@ -4,20 +4,33 @@ import { requestJson } from "../lib/http"
 import { createSsoProof, type SsoProof } from "../lib/sso"
 
 defineProps<{ busy: boolean; error: string; portalFailure: boolean }>()
-const emit = defineEmits<{ login: [proof: SsoProof, path: string]; retry: []; reset: [] }>()
+const emit = defineEmits<{ login: [proof: SsoProof, path: string]; fixedLogin: [password: string]; retry: []; reset: [] }>()
 const booting = ref(true), devLogin = ref(false), configError = ref(""), formError = ref("")
 const userName = ref(""), nickName = ref(""), secret = ref(""), menu = ref("/quote")
+const fixedDisplayName = ref(""), fixedPassword = ref("")
 const menus = [{ path: "/quote", name: "意向询价" }, { path: "/monitor", name: "机器人监控" }, { path: "/chat", name: "智能问答" }, { path: "/link", name: "系统设置" }]
 async function loadConfig() {
   booting.value = true; devLogin.value = false; configError.value = ""
+  fixedDisplayName.value = ""; fixedPassword.value = ""; secret.value = ""; formError.value = ""
   try {
-    const cfg = await requestJson<{ok: boolean; dev_login: boolean; dev_user_name?: string; dev_nick_name?: string}>("/api/auth/sso-config")
-    if (cfg.ok !== true || typeof cfg.dev_login !== "boolean") throw new Error("登录配置无效，请重试")
+    const cfg = await requestJson<{ok: boolean; fixed_login?: boolean; fixed_display_name?: string; dev_login?: boolean; dev_user_name?: string; dev_nick_name?: string}>("/api/auth/sso-config")
+    if (cfg.ok !== true || (cfg.fixed_login !== undefined && typeof cfg.fixed_login !== "boolean")) throw new Error("登录配置无效，请重试")
+    if (cfg.fixed_login) {
+      if (typeof cfg.fixed_display_name !== "string" || !cfg.fixed_display_name.trim()) throw new Error("固定联调账号缺少显示名，请检查登录配置")
+      fixedDisplayName.value = cfg.fixed_display_name.trim()
+      return
+    }
+    if (typeof cfg.dev_login !== "boolean") throw new Error("登录配置无效，请重试")
     devLogin.value = cfg.dev_login === true
     if (!userName.value) userName.value = cfg.dev_user_name || ""
     if (!nickName.value) nickName.value = cfg.dev_nick_name || ""
   } catch (e) { configError.value = e instanceof Error ? e.message : "登录配置暂不可用" }
   finally { booting.value = false }
+}
+function submitFixed() {
+  const password = fixedPassword.value
+  fixedPassword.value = ""
+  if (password) emit("fixedLogin", password)
 }
 function submit() {
   formError.value = ""
@@ -29,7 +42,7 @@ function submit() {
 }
 function retry() { void loadConfig(); emit("retry") }
 onMounted(loadConfig)
-onBeforeUnmount(() => { secret.value = "" })
+onBeforeUnmount(() => { secret.value = ""; fixedPassword.value = "" })
 </script>
 
 <template>
@@ -41,8 +54,14 @@ onBeforeUnmount(() => { secret.value = "" })
     <p v-if="configError" class="error" role="alert">{{ configError }}</p>
     <template v-if="portalFailure">
       <p>门户登录参数无效或已过期，请从南银门户重新进入。不会自动切换为测试身份。</p>
-      <button v-if="devLogin" type="button" class="btn-primary" :disabled="busy" @click="emit(&quot;reset&quot;)">返回联调登录</button>
+      <button v-if="devLogin || fixedDisplayName" type="button" class="btn-primary" :disabled="busy" @click="emit(&quot;reset&quot;)">返回联调登录</button>
     </template>
+    <form v-else-if="!booting && fixedDisplayName" data-testid="xj-fixed-login" @submit.prevent="submitFixed">
+      <p>联调账号：<strong>{{ fixedDisplayName }}</strong></p>
+      <label for="xj-fixed-password">联调口令</label>
+      <input id="xj-fixed-password" v-model="fixedPassword" name="password" type="password" autocomplete="current-password" :disabled="busy" required />
+      <button class="btn-primary" type="submit" :disabled="busy">{{ busy ? "正在登录…" : "登录并进入" }}</button>
+    </form>
     <form v-else-if="!booting && devLogin" data-testid="xj-dev-login" @submit.prevent="submit">
       <p>联调测试：与南银存款项目一致，填写账号、显示名和约定密钥后进入。正式环境由门户带签跳转。</p>
       <label for="xj-dev-user">userName（账号 / 用户ID）</label>

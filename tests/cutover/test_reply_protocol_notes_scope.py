@@ -5,9 +5,9 @@ import json
 import pytest
 
 from server.negotiation.engine import Engine
-from test_prompt_modes import generated as modes, ordinary, repairing
-from test_reply_output_repair_projection import context_with_feedback
-from test_verified_literal_fact_binding import cash_context, settlement, quantity_context
+from tests.cutover.test_prompt_modes import generated as modes, ordinary, repairing
+from tests.cutover.test_reply_output_repair_projection import context_with_feedback
+from tests.cutover.test_verified_literal_fact_binding import cash_context, settlement, quantity_context
 
 
 @pytest.mark.parametrize('role', ['ordinary', 'nonquote', 'OUTPUT'])
@@ -47,7 +47,7 @@ def test_actual_b_roles_require_nested_fields_permitted_slots_and_real_tool_comp
 
 @pytest.mark.parametrize('boundary', [False, True])
 def test_output_private_summary_pins_the_actual_candidate_except_boundary_repricing(boundary):
-    from test_dify_output_contract_recovery import failed_candidate, REASONS
+    from tests.cutover.test_dify_output_contract_recovery import failed_candidate, REASONS
     context = context_with_feedback()
     if boundary:
         context['validation_feedback'].update(reason_code='DIFY_MODEL_CONTRACT_BOUNDARY',

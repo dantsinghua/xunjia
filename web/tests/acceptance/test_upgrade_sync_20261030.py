@@ -233,3 +233,16 @@ def test_production_upgrade_requests_remain_under_selected_application_prefix(br
             assert not any(path == "/api/system/upgrade" for _, path in site["requests"])
     finally:
         context.close()
+
+
+@pytest.mark.parametrize('server_time', [None, '19:00', '16:35'])
+def test_upgrade_label_follows_server_schedule(upgrade, server_time):
+    state = upgrade[2]
+    if server_time is None:
+        state.pop('schedule', None)
+    else:
+        state['schedule'] = {'enabled': True, 'time': server_time, 'timezone': 'Asia/Shanghai'}
+    _, panel = open_upgrade(upgrade)
+    label = panel.get_by_test_id('upgrade-auto-settings').locator('label').first
+    expected = '每天' + ('北京时间' + server_time if server_time else '') + '自动检查并升级'
+    expect(label).to_have_text(expected)

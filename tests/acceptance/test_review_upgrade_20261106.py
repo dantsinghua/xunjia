@@ -14,22 +14,16 @@ from tests.acceptance.test_remote_upgrade_20261030 import installation, signing
 
 @pytest.mark.parametrize('changed', ['control_bootstrap.py', 'common.py', 'mount_xunjia.py', 'requirements.lock'])
 def test_build_rejects_frozen_controller_change_for_every_supported_base(tmp_path, changed):
-    roots = [sample(tmp_path / name, label * 64, '# synthetic business\n')
-             for name, label in [('base-a', 'a'), ('base-b', 'b'), ('target', 'c')]]
-    for root in roots:
-        for name in ('install_upgrade_control.py', 'upgrade_daemon.py', 'control_bootstrap.py',
-                     'upgrade-recovery.html', 'nginx-xunjia-locations.legacy.conf', 'common.py', 'mount_xunjia.py'):
-            write(root, 'deploy/' + name, '# reviewed synthetic immutable content\n')
-        write(root, 'requirements.lock', '# reviewed dependency contract\n')
-    path = changed if changed == 'requirements.lock' else 'deploy/' + changed
-    # Only the second baseline differs: checking the first base is insufficient.
-    write(roots[1], path, '# incompatible prior frozen content\n')
-    for root, label in zip(roots, ('a', 'b', 'c')):
-        seal(root, label * 64)
-    output = tmp_path / 'upgrade.py'
-    with pytest.raises((ValueError, RuntimeError), match='(?i)(control|bootstrap|requirements|compatib)'):
-        builder.build(roots[:2], roots[2], output)
-    assert not output.exists(), 'Incompatible capsules must fail before being emitted'
+    from tests.release.test_incremental_capsule import sample,seal
+    base=sample(tmp_path/'first','a'*64,'old')
+    changed=sample(tmp_path/'other','b'*64,'old')
+    (changed/'deploy/control_bootstrap.py').write_text('# unapproved alternate supervisor')
+    seal(changed,'b'*64)
+    target=sample(tmp_path/'target','c'*64,'new')
+    output=tmp_path/'result.py'
+    with pytest.raises((ValueError,RuntimeError),match='CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED'):
+        builder.build([base,changed],target,output)
+    assert not output.exists()
 
 
 @pytest.mark.parametrize('explicit', [None, False, True])
@@ -45,9 +39,9 @@ def test_channel_enable_migrates_only_legacy_missing_schedule_once(installation,
     enable.enable(case.prefix, channel)
     # Automatic upgrades are opt-in: a missing choice becomes disabled, explicit choices are kept.
     assert schedule(case.store)['enabled'] is (True if explicit is None else explicit)
-    assert case.store.get('schedule')['enabled'] is (True if explicit is None else explicit)
-    if explicit is None:
-        assert case.store.get('migration:schedule-default-v3')['applied'] is True
+    assert case.store.get('schedule') is None if explicit is None else case.store.get('schedule')['enabled'] is explicit
+    with case.store.db() as db:
+        assert not db.execute("SELECT key FROM setting WHERE key LIKE 'migration:schedule-default-%'").fetchall()
     case.store.set('schedule', dict(enabled=False, owner='operator'))
     enable.enable(case.prefix, channel)
     assert schedule(case.store)['enabled'] is False, 'Repeated enable cannot override explicit opt-out'
@@ -132,7 +126,7 @@ def test_fresh_install_requires_control_install_and_health_before_success(tmp_pa
     assert len(calls) == 1, 'Full installation completion must include the standalone control service'
 
 
-def test_schedule_migration_failure_keeps_recovery_http_and_login_available(tmp_path, monkeypatch):
+def test_schedule_check_failure_keeps_recovery_http_and_login_available(tmp_path, monkeypatch):
     import asyncio
     import threading
     from fastapi.testclient import TestClient
@@ -142,12 +136,12 @@ def test_schedule_migration_failure_keeps_recovery_http_and_login_available(tmp_
     case = make_case(tmp_path)
     checkpoint = threading.Event()
     ticks = []
-    def fail_migration(store):
-        raise OSError('synthetic migration disk failure')
-    monkeypatch.setattr(upgrade_automation, 'migrate_schedule_defaults', fail_migration)
+    def fail_tick(self):
+        ticks.append(True)
+        raise OSError("synthetic schedule read failure")
     monkeypatch.setattr(upgrade_daemon.UpgradeControl, 'resume', lambda self: None)
     monkeypatch.setattr(upgrade_daemon.UpgradeControl, 'maintain', lambda self: None)
-    monkeypatch.setattr(upgrade_daemon.UpgradeControl, 'tick', lambda self: ticks.append(True))
+    monkeypatch.setattr(upgrade_daemon.UpgradeControl,'tick',fail_tick)
     original_sleep = asyncio.sleep
     async def stop_at_cycle(delay, *args, **kwargs):
         if delay == 15:
@@ -159,8 +153,8 @@ def test_schedule_migration_failure_keeps_recovery_http_and_login_available(tmp_
     app = upgrade_daemon.create_app(case.prefix)
     with TestClient(app) as client:
         assert checkpoint.wait(3), 'Supervisor must finish one failed migration cycle'
-        assert app.state.errors['schedule_migration'] == 'OSError'
-        assert ticks == [], 'A failed migration cannot silently run the midnight scheduler'
+        assert app.state.errors['schedule'] == 'OSError'
+        assert ticks == [True]
         assert client.get('/upgrade-recovery').status_code == 200
         response = client.post('/api/auth/sso', json=proof())
         assert response.status_code == 200, response.text

@@ -52,6 +52,6 @@ def test_generated_context_still_selects_the_existing_mode_without_footer_side_e
     result=scope['main'](json.dumps(ctx))
     assert result['system_prompt']==prompts.select_system_prompt(ctx,'reply')
     projected=json.loads(result['context'])
-    assert projected['stage']=='reply' and projected['member_id']=='synthetic-member'
+    assert projected['stage']=='reply' and 'member_id' not in projected
     if mode=='clarify':assert projected['reply_requirements']['allowed_kinds']==['CLARIFY']
     if mode=='text_only':assert projected['validation_feedback']==ctx['validation_feedback']

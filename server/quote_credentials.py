@@ -1,6 +1,6 @@
-"""Legacy five-text credentials with a recoverable private write transaction.
+"""Innodealing account and vendor session files with a recoverable private write transaction.
 
-Only committed legacy texts are authoritative across upgrade and rollback.
+Account/password authenticate the user; SID, cookie and device are the resulting vendor session.
 Runtime locks, revisions and journals are outside the protected config tree.
 """
 from __future__ import annotations
@@ -183,30 +183,10 @@ def _revision_locked(runtime,images):
         _publish_json(runtime/_META,meta,runtime)
     return meta['revision']
 
-def _check_candidate(folder,values):
-    candidate=_json(folder/'credentials.json')
-    if candidate is not None and (set(candidate)!={'revision','values'} or candidate.get('values')!=values or
-        not isinstance(candidate.get('revision'),str) or not candidate['revision']):
-        raise ValueError('QUOTE_CREDENTIAL_RECOVERY_REQUIRED: conflicting candidate JSON preserved')
-    return candidate is not None
-
-def _retire_candidate(folder,runtime):
-    if _check_candidate(folder,_values(_images(folder))):
-        os.replace(folder/'credentials.json',runtime/('retired-credentials-'+uuid.uuid4().hex+'.json'))
-        _sync(folder);_sync(runtime)
-
-def _discard_retired(runtime):
-    """A retired candidate only ever equals committed values; once a transaction settles it is redundant."""
-    removed=False
-    for path in runtime.glob('retired-credentials-*.json'):
-        if path.is_file() and not path.is_symlink():path.unlink();removed=True
-    if removed:_sync(runtime)
-
 def _checked_images(folder,runtime):
     if safe_path(runtime/_JOURNAL).exists():raise ValueError('QUOTE_CREDENTIAL_RECOVERY_REQUIRED')
     images=_images(folder)
     values = _values(images)
-    _check_candidate(folder, values)
     return images, values
 
 def _snapshot_locked(folder, runtime):
@@ -327,10 +307,6 @@ def _recover(folder,runtime):
     record=_json(runtime/_JOURNAL)
     if record is None:return {'recovered':False,'phase':'none'}
     _validate_journal(record,folder)
-    # Our writer retires a matching candidate before PREPARED. A candidate
-    # appearing beside a pending transaction is foreign; preserve both first.
-    if safe_path(folder/'credentials.json').exists():
-        raise ValueError('QUOTE_CREDENTIAL_RECOVERY_REQUIRED: candidate beside pending transaction')
     current=_images(folder)
     if any(current[key] not in (record['old'][key],record['new'][key]) for key in _FILES):
         raise ValueError('QUOTE_CREDENTIAL_RECOVERY_REQUIRED: third value preserved')
@@ -344,7 +320,6 @@ def _recover(folder,runtime):
     _sync(folder)
     _publish_json(runtime/_META,{'revision':record[chosen+'_revision'],'fingerprint':_fingerprint(record[chosen])},runtime)
     (runtime/_JOURNAL).unlink();_sync(runtime)
-    _discard_retired(runtime)
     return {'recovered':True,'phase':record['phase']}
 
 def recover_for_deployment(directory,runtime_directory=None,*,state_directory=None):
@@ -354,10 +329,6 @@ def recover_for_deployment(directory,runtime_directory=None,*,state_directory=No
     with configuration_lock(folder,runtime):
         result=_recover(folder,runtime)
         return {**result,'revision':_revision_locked(runtime,_snapshot_locked(folder,runtime))}
-
-def load_for_probe(directory=None,runtime_directory=None) -> tuple[str,str,str]:
-    values=merged({},directory,runtime_directory)
-    return values['cookie'],values['device_id'],values['sid']
 
 def save_quote(body:Any,directory=None,*,expected_revision=None,runtime_directory=None,session_values=None) -> dict[str,Any]:
     folder=safe_path(directory or config_dir())
@@ -386,7 +357,6 @@ def save_quote(body:Any,directory=None,*,expected_revision=None,runtime_director
                 'old_revision':old_revision,'new_revision':new_revision}
         _validate_journal(record,folder)
         _json_bytes(runtime/_JOURNAL,record)
-        _retire_candidate(folder,runtime)
         _publish_json(runtime/_JOURNAL,record,runtime)
         for key,name in _FILES.items():
             if images[key]!=new[key]:_publish(folder/name,base64.b64decode(new[key]['data']),0o600,runtime)
@@ -397,5 +367,4 @@ def save_quote(body:Any,directory=None,*,expected_revision=None,runtime_director
         _publish_json(runtime/_JOURNAL,record,runtime)
         _publish_json(runtime/_META,{'revision':new_revision,'fingerprint':_fingerprint(new)},runtime)
         (runtime/_JOURNAL).unlink();_sync(runtime)
-        _discard_retired(runtime)
         return _public_values(values, new_revision)

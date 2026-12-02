@@ -3,6 +3,7 @@
 Only tmp_path state is used. No real account, network, systemd or installation
 directory is accessed; no product implementation is replaced by a fake store.
 """
+from server.upgrade_log_outbox import report_status
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
@@ -81,7 +82,7 @@ def qa_client(workflow):
     async def invalid(request, error):
         return JSONResponse({'ok': False, 'hint': str(error)}, status_code=400)
 
-    app.include_router(qa_router(SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), workflow=workflow))
+    app.include_router(qa_router(SimpleNamespace(store=SimpleNamespace(db=SimpleNamespace(mysql=False))), SimpleNamespace(), SimpleNamespace(), workflow=workflow))
     return TestClient(app)
 
 
@@ -208,14 +209,14 @@ def upgrade(tmp_path, monkeypatch):
     control.app = prefix / 'app'
     config = {'operators': ['*'], 'queue': 'xjup_158', 'site_id': 'synthetic'}
     monkeypatch.setattr(control, 'configured', lambda: config)
-    now = [shanghai('2026-10-31T00:00:00')]
+    now = [shanghai('2026-10-31T19:00:00')]
     monkeypatch.setattr(automation.time, 'time', lambda: now[0])
     launches, deliveries = [], []
 
     def systemd(command, **options):
         assert command[0] == '/usr/bin/systemd-run'
         assert command[-4:] == ['--prefix', str(prefix), '--job', command[-1]]
-        assert str(prefix / 'app/deploy/remote_upgrade.py') in command
+        assert str(prefix / 'control/current/deploy/remote_upgrade.py') in command
         launches.append(command)
         return SimpleNamespace(returncode=0)
 
@@ -225,11 +226,11 @@ def upgrade(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('local,expected', [
-    ('2026-10-30T23:59:59', 0), ('2026-10-31T00:00:00', 1), ('2026-10-31T00:09:59', 1),
-    ('2026-10-31T00:10:00', 0), ('2026-10-31T08:59:59', 0), ('2026-10-31T12:00:00', 0),
+    ('2026-10-31T18:59:59', 0), ('2026-10-31T19:00:00', 1), ('2026-10-31T19:09:59', 1),
+    ('2026-10-31T19:10:00', 0), ('2026-10-31T08:59:59', 0), ('2026-10-31T12:00:00', 0),
     ('2026-10-31T15:59:59', 0), ('2026-10-31T23:59:59', 0),
 ])
-def test_shanghai_midnight_window_and_business_hours_never_catch_up(upgrade, local, expected):
+def test_shanghai_evening_window_and_business_hours_never_catch_up(upgrade, local, expected):
     automation.save_schedule(upgrade.control, OWNER, {'enabled': True})
     upgrade.now[0] = shanghai(local)
     automation.tick(upgrade.control, now=upgrade.now[0])
@@ -247,7 +248,7 @@ def test_schedule_is_once_per_day_across_restart_and_concurrent_ticks(upgrade):
     upgrade.now[0] += 60
     automation.tick(upgrade.control, now=upgrade.now[0])
     assert len(upgrade.launches) == 1
-    upgrade.now[0] = shanghai('2026-11-01T00:00:00')
+    upgrade.now[0] = shanghai('2026-11-01T19:00:00')
     automation.tick(upgrade.control, now=upgrade.now[0])
     assert len(upgrade.launches) == 2
     assert store.get('scheduled_day') == '2026-11-01'
@@ -277,7 +278,7 @@ def test_schedule_config_permissions_disable_and_fixed_time_queue(upgrade):
         with pytest.raises(ValueError):
             automation.save_schedule(upgrade.control, OWNER, body)
     saved = automation.save_schedule(upgrade.control, OWNER, {'enabled': False})
-    assert saved['time'] == '00:00' and saved['timezone'] == 'Asia/Shanghai'
+    assert saved['time'] == '19:00' and saved['timezone'] == 'Asia/Shanghai'
     assert saved['log_queue'] == 'xjup_158_logs'
     automation.tick(upgrade.control, now=upgrade.now[0])
     assert upgrade.launches == []
@@ -343,7 +344,7 @@ def test_uploaded_log_is_redacted_and_deduplicated_across_store_reopen(logs):
     assert 'INSTALLER_TIMEOUT' in content and '17' in content
     logs.now[0] += 3600
     assert automation.upload_log(logs.prefix, JOB) == result
-    assert UpgradeStore(logs.store.root).get('log_delivery:' + JOB) == result
+    assert report_status(UpgradeStore(logs.store.root),JOB) == result
     assert len(logs.calls) == 1 and logs.queues == ['xjup_158_logs']
 
 
@@ -380,3 +381,35 @@ def test_concurrent_upload_claim_does_not_send_twice(logs):
         finally:
             logs.behavior['release'].set()
         assert pending.result(timeout=5)['state'] == 'uploaded'
+
+
+def test_failed_automatic_check_at_midnight_blocks_only_that_calendar_day(upgrade):
+    from server.upgrade_automation import schedule_tick
+    control = upgrade.control
+    store = control.store()
+    today, tomorrow = '2026-10-31', '2026-11-01'
+    prior = 'b'*32
+    midnight = shanghai(today + 'T00:01:00')
+    # This job already spent the day's allowance under the previous schedule.
+    with store.db() as db:
+        db.execute('INSERT INTO job(id,state,owner,created_at,updated_at,code) VALUES(?,?,?,?,?,?)',
+                   (prior, 'failed', 'system', midnight, midnight, 'FILE_GATEWAY_UNAVAILABLE'))
+    store.set('scheduled_day', today)
+    store.set('daily:' + today, prior)
+    store.set('automatic:' + prior, {'day': today, 'queue': upgrade.config['queue'], 'site': upgrade.config['site_id']})
+
+    def tick_at(wall):
+        upgrade.now[0] = shanghai(wall)
+        schedule_tick(control, now=upgrade.now[0])
+
+    tick_at(today + 'T19:00:00')
+    tick_at(today + 'T19:09:59')
+    tick_at(tomorrow + 'T00:00:00')
+    assert not upgrade.launches
+    assert store.get('daily:' + today) == prior and store.job(prior)['state'] == 'failed'
+    assert store.get('daily:' + tomorrow) is None
+    tick_at(tomorrow + 'T19:00:00')
+    tick_at(tomorrow + 'T19:05:00')
+    new_job = store.get('daily:' + tomorrow)
+    assert len(upgrade.launches) == 1 and new_job and new_job != prior
+    assert store.get('scheduled_day') == tomorrow and store.get('daily:' + today) == prior

@@ -11,13 +11,13 @@ from server.auth import AuthConfig
 
 def test_negotiating_session_from_production_api_is_displayed_as_inquiring(ui, tmp_path):
     app = create_app(submission_guard=lambda _owner: None, database_url="sqlite:///" + str(tmp_path / "dto.db"), enable_background=False,
-                     auth_config=AuthConfig(sso_secret="sso", session_secret="test-session-secret-longer-than-32", clock=lambda: 1_800_000_000))
+                     auth_config=AuthConfig(sso_secret="sso", session_secret="test-session-secret-longer-than-32", clock=lambda: 1_800_000_000, state_dir=str(tmp_path / "state")))
     app.state.repository.bind_account("dto-trader", "910001", "test-wb")
     service = app.state.inquiry
     assert service.__class__.__module__ == "server.negotiation.service"
     sign = hashlib.md5(b"dto-trader|DTO Trader|1800000000|sso").hexdigest()
     with TestClient(app) as client:
-        token = client.post("/api/auth/sso", json={"userName": "dto-trader", "nickName": "DTO Trader", "ts": "1800000000", "sign": sign}).json()["token"]
+        token = client.post("/api/auth/business-sso", json={"userName": "dto-trader", "nickName": "DTO Trader", "ts": "1800000000", "sign": sign}).json()["token"]
         client.headers["Authorization"] = "Bearer " + token
         preview = client.post("/api/im/rfq/preview", json={"request_id": "draft", "items": [{
             "code": "000100.IB", "name": "生产DTO合成券", "peer_ids": ["dto-peer"],

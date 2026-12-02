@@ -101,7 +101,7 @@ def ui(browser, frontend_url):
             if status != 200:
                 data = {"ok": False, "hint": "合成身份已失效"}
         elif parsed.path == "/api/im/qt-quote":
-            data["data"] = {"revision":"new","mode":"fix","shared":True,"enabled":False,"configured":False,"mapped":False,
+            data["data"] = {'can_manage':True,"revision":"new","mode":"fix","shared":True,"enabled":False,"configured":False,"mapped":False,
                 "host":"","port":0,"username":"","password_set":False,"sender_comp_id":"","target_comp_id":"",
                 "transport":"tls","plaintext_confirmed":False,"server_name":"","ca_file":"","client_cert_file":"","client_key_file":"",
                 "heartbeat_seconds":60,"connect_timeout_seconds":10,"encoding":"utf-8","sending_timezone":"Asia/Shanghai","timezone":"Asia/Shanghai",
@@ -129,7 +129,7 @@ def ui(browser, frontend_url):
             else:
                 data['data'] = {'session': session, 'messages': state['qa_messages'][sid]}
         elif parsed.path == '/api/qa/workflow':
-            data['data'] = {'available': True, 'enabled': True, 'configured': True, 'app_key_set': True,
+            data['data'] = {'can_manage':True,'available': True, 'enabled': True, 'configured': True, 'app_key_set': True,
                             'base_url': 'https://synthetic-dify.invalid/v1', 'tool_base_url': frontend_url,
                             'revision': 'synthetic-qa-r1', 'hint': '合成问答接口', 'tool_path': '/api/agent/tools/qa_market/query'}
         elif parsed.path == "/api/qa":
@@ -182,7 +182,7 @@ def ui(browser, frontend_url):
                 cursor = parse_qs(parsed.query).get("cursor", [""])[0]
                 data["data"] = state["chat_pages"][cursor]
             else:
-                data["data"] = [{"id": "msg-1", "role": "peer", "text": "最后成功消息-独立验收", "bond": "000100.IB", "tag": "收到", "time": "10:00:00"}]
+                data["data"] = {'messages':[{"id": "msg-1", "role": "peer", "text": "最后成功消息-独立验收", "bond": "000100.IB", "tag": "收到", "time": "10:00:00"}], 'bonds':[], 'hasMore':False, 'nextCursor':None}
         elif parsed.path == "/api/im/commands/unknown":
             data["data"] = [] if state["reconciled"] else [{"cmd_id": "cmd-unknown", "peer_id": "qa-peer", "text": "待核对的唯一合成正文",
                 "created_at": 1_800_000_000, "expected_result_hash": "review-hash-original", "conflict": True}]
@@ -211,7 +211,7 @@ def ui(browser, frontend_url):
             data["data"] = {"workbenches": []}
         elif parsed.path == "/api/bonds":
             data["data"] = [bond]
-            data.update(total=1, hasMore=False, nextBefore=0)
+            data.update(total=1, hasMore=False, nextBefore=0,source='public')
         elif parsed.path == "/api/bonds/resolve":
             data["data"] = [bond]
         elif parsed.path in ("/api/im/rfq/status", "/api/im/inquiry/floor"):

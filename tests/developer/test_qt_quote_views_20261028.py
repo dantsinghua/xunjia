@@ -1,6 +1,7 @@
 """QT V1.0.1 business fields, owner isolation, detail identity and best quote provenance.
 Only synthetic records and isolated SQLite; no live FIX, IM or market calls.
 """
+from tests.market_source_support import public_book, qt_book
 from copy import deepcopy
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -40,7 +41,7 @@ def service(book, *, broker=None, floor=None):
         {'code':'000001.IB','name':'合成债A','bondUniCode':'1','flowId':100,'issueTime':int(NOW*1000),
          'ob':'2.05','obv':'999','obs':'国际','oo':'2.15','oov':'888','oos':'国利','clearing':'+1','val_yield':'2.1'}]
     repo=SimpleNamespace(market_overlays=lambda owner: ({},floor or {}))
-    return MarketService(repo,rows_provider=lambda channel,broker: deepcopy(source),qt_provider=book)
+    return MarketService(repo,public_source=public_book(lambda channel,broker: deepcopy(source)),qt_provider=qt_book(book))
 
 
 def test_same_bond_multiple_dialogues_and_fixed_minus10000_quoteid_are_not_collapsed(book):
@@ -95,7 +96,7 @@ def test_owner_rows_and_merged_best_cannot_cross_users_or_mutate_public_rows(boo
     assert len(s.page('alice',filter_spec={'channel':'qt'})['data'])==1
     assert s.page('other',filter_spec={'channel':'qt'})['data']==[]
     assert s.page('alice',filter_spec={'channel':'broker'})['data'][0]['ob']=='2.05'
-    assert s.rows_provider('best','')[0]['ob']=='2.05'
+    assert s.public_source.read('best','')[0]['ob']=='2.05'
 
 
 @pytest.mark.parametrize('price_type',['2','3','4'])
@@ -210,16 +211,20 @@ def test_restart_is_durable_and_duplicate_event_or_sequence_cannot_overwrite(boo
     assert restored.rows('alice')==book.rows('alice')
 
 
-def test_journal_partial_line_retry_and_owner_mapping_do_not_need_a_page(book,tmp_path):
-    path=tmp_path/'input.jsonl';book.journal=path
-    item={'event_id':'e1','sequence':1,'fields':record()};raw=json.dumps(item).encode()
-    path.write_bytes(raw[:-3]);path.chmod(0o600)
-    assert book.poll_once()==0 and book.rows('alice')==[]
-    with path.open('ab') as f:f.write(raw[-3:]+b'\n')
-    assert book.poll_once()==1 and len(book.rows('alice'))==1
-    assert book.poll_once()==0
-    with path.open('ab') as f:f.write(json.dumps({**item,'event_id':'e2','sequence':2,'fields':record('n2')}).encode()+b'\n')
-    assert book.poll_once()==1 and len(book.rows('alice'))==2
+def test_fix_partial_frame_reconnect_keeps_one_private_quote_without_a_page(book, tmp_path):
+    from collector.qtrade_fix import Framer, encode
+    owner_id, owner = next(iter(book.owners.items()))
+    assert not hasattr(book, "poll_once") and not hasattr(type(book), "from_journal")
+    wire=encode([("35","S"),("10176","4"),("537","3"),("18004",owner_id),("18033","seq1"),
+                 ("60","20261201-09:50:00"),("18045","N"),("48","000019"),("55","Synthetic"),
+                 ("100","XCFE"),("18035","1"),("54","1"),("132","2.18"),("18042","1")])
+    parser=Framer()
+    assert parser.feed(wire[:-4]) == [] and not book.rows(owner)
+    msg,=parser.feed(wire[-4:])
+    fields={k:v for k,v in msg.items() if k not in ("8","9","10")}
+    assert book.ingest_fix(fields) and len(book.rows(owner)) == 1
+    assert not book.ingest_fix(fields) and len(book.rows(owner)) == 1
+    assert book.rows("unassigned-reader") == []
 
 
 def test_actual_authenticated_api_and_export_keep_private_qt_scope(book,tmp_path):
@@ -232,7 +237,7 @@ def test_actual_authenticated_api_and_export_keep_private_qt_scope(book,tmp_path
     put(book,record('bob-secret',OwnQtNO='qt-bob'),2)
     market=service(book)
     app=create_app(database_url='sqlite:///'+str(tmp_path/'business.db'),enable_background=False,
-                   market=market,auth_config=AuthConfig(sso_secret='synthetic',session_secret='a'*40))
+                   market=market,auth_config=AuthConfig(sso_secret='synthetic',session_secret='a'*40, state_dir=str(tmp_path / "state")))
     with TestClient(app) as client:
         assert client.get('/api/bonds?channel=qt').status_code==401
         headers={'Authorization':'Bearer '+app.state.auth.issue_token(AuthUser('alice','Alice'))}
@@ -269,7 +274,7 @@ def test_broken_optional_qt_config_does_not_break_public_market(tmp_path,monkeyp
     # No state path is needed to prove the optional feed is isolated.
     market=service(None)
     app=create_app(database_url='sqlite:///'+str(tmp_path/'business.sqlite'),enable_background=False,
-                   market=market,auth_config=AuthConfig(sso_secret='synthetic',session_secret='x'*40))
+                   market=market,auth_config=AuthConfig(sso_secret='synthetic',session_secret='x'*40, state_dir=str(tmp_path / "state")))
     assert app.state.market.page('alice')['data'][0]['obs']=='国际'
     data=app.state.market.page('alice',filter_spec={'channel':'qt'})
     assert data['data']==[] and data['qtStatus']['code']=='QT_CONFIGURATION_INVALID'

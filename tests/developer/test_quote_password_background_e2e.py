@@ -20,7 +20,7 @@ def _app(tmp_path, *, session, login, clock):
     app = create_app(database_url='sqlite:///' + str(tmp_path / 'business.db'),
                      enable_background=False, quote_control=control,
                      auth_config=AuthConfig(sso_secret='synthetic', session_secret='k' * 40,
-                                            clock=clock))
+                                            clock=clock, state_dir=str(tmp_path / "state")))
     return app, control
 
 

@@ -1,3 +1,4 @@
+from tests.market_source_support import public_book
 from types import SimpleNamespace
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
@@ -12,7 +13,7 @@ def client(tmp_path,rows=None):
     repo=ApplicationStore('sqlite:///'+str(tmp_path/'qa.db'), initialize=True)
     repo.bind_account('alice','a1','wb');repo.bind_account('bob','b1','wb')
     service=Inquiry(repo)
-    market=MarketService(repo,rows_provider=(lambda channel,broker:rows) if rows is not None else None)
+    market=MarketService(repo,public_source=public_book((lambda channel,broker:rows) if rows is not None else None))
     app=FastAPI()
     @app.middleware('http')
     async def identity(request:Request,call_next):

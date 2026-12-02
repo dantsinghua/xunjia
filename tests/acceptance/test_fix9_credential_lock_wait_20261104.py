@@ -93,7 +93,7 @@ def test_http_busy_response_precedes_external_lock_release_and_same_request_can_
                          db_check=lambda:{'ok':True})
     revision=control.status('manager')['revision']
     app=create_app(database_url='sqlite:///'+str(tmp_path/'business.db'),enable_background=False,quote_control=control,
-                   auth_config=AuthConfig(sso_secret='synthetic',session_secret='s'*40))
+                   auth_config=AuthConfig(sso_secret='synthetic',session_secret='s'*40, state_dir=str(tmp_path / "state")))
     headers={'Authorization':'Bearer '+app.state.auth.issue_token(AuthUser('manager','Synthetic'))}
     method='GET' if operation=='status' else 'PUT' if operation=='save' else 'POST'
     path='/api/im/quote'+('' if operation in ('status','save') else '/'+operation)

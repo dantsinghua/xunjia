@@ -8,7 +8,7 @@ from dify.negotiation_v22.build import build
 from server.negotiation.engine import Engine
 from server.negotiation.prices import InvalidFact
 from server.negotiation.reply_render import render_reply_plan
-from test_verified_literal_fact_binding import quantity_context, reply
+from tests.cutover.test_verified_literal_fact_binding import quantity_context, reply
 
 
 def generated(version):

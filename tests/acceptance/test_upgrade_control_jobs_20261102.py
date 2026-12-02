@@ -29,7 +29,7 @@ def test_signed_synthetic_three_baselines_materialize_same_control_payload(tmp_p
     # Exact contract build IDs, synthetic contents: not the real delivery artifact.
     bases=[sample(tmp_path/f'base-{i}',build,f'old synthetic source {i}\n') for i,build in enumerate(BASELINES)]
     target=sample(tmp_path/'target','b'*64,'target synthetic source\n')
-    for name in ('install_upgrade_control.py','upgrade_daemon.py','control_bootstrap.py','upgrade-recovery.html','nginx-xunjia-locations.legacy.conf'):
+    for name in ('install_upgrade_control.py','upgrade_daemon.py','control_bootstrap.py','upgrade-recovery.html','mount_bootstrap.py'):
         write(target,'deploy/'+name,(ROOT/'deploy'/name).read_bytes())
     seal(target,'b'*64);script=tmp_path/'synthetic-upgrade.py'
     builder.build(bases,target,script)
@@ -47,10 +47,11 @@ def test_signed_synthetic_three_baselines_materialize_same_control_payload(tmp_p
 def test_control_capsule_without_fixed_bootstrap_is_rejected_before_output(tmp_path):
     base=sample(tmp_path/'base',BASELINES[0],'old synthetic source\n')
     target=sample(tmp_path/'target','b'*64,'new synthetic source\n')
-    for name in ('install_upgrade_control.py','upgrade_daemon.py','upgrade-recovery.html','nginx-xunjia-locations.legacy.conf'):
+    for name in ('install_upgrade_control.py','upgrade_daemon.py','upgrade-recovery.html','mount_bootstrap.py'):
         write(target,'deploy/'+name,(ROOT/'deploy'/name).read_bytes())
+    (target/'deploy/control_bootstrap.py').unlink()
     seal(target,'b'*64);output=tmp_path/'must-not-exist.py'
-    with pytest.raises(builder.runtime.IncrementalError,match='UPGRADE_CONTROL_IMPLEMENTATION_REQUIRED'):
+    with pytest.raises(builder.runtime.IncrementalError,match='CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED'):
         builder.build([base],target,output)
     assert not output.exists()
 
@@ -68,7 +69,7 @@ def test_multiple_pending_packages_are_rejected_before_consumption(installation,
 
 
 @pytest.mark.parametrize('enabled',[None,False,True])
-def test_reconstructed_controller_preserves_explicit_schedule_and_legacy_midnight_default(installation,monkeypatch,enabled):
+def test_reconstructed_controller_preserves_explicit_schedule_and_evening_default(installation,monkeypatch,enabled):
     if enabled is None:
         # The default job has its own identity and still requires channel admission.
         channel = installation.prefix / 'config/upgrade-channel.json'
@@ -76,7 +77,7 @@ def test_reconstructed_controller_preserves_explicit_schedule_and_legacy_midnigh
         settings['operators'] = list(dict.fromkeys([*settings['operators'], 'system']))
         channel.write_text(json.dumps(settings))
     if enabled is not None:installation.store.set('schedule',{'enabled':enabled,'owner':'operator'})
-    now=datetime(2026,11,3,0,1,tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
+    now=datetime(2026,11,3,19,1,tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
     calls=[]
     monkeypatch.setattr('server.upgrade_control.subprocess.run',lambda argv,**kwargs:(calls.append(argv) or SimpleNamespace(returncode=0)))
     restarted=UpgradeControl(installation.prefix)

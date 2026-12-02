@@ -20,7 +20,7 @@ from server.upgrade_control import UpgradeStore
 from server.upgrade_diagnostics import log_text
 from tests.institution_test_support import YAML, BASE
 from tests.tls_material import tls_config
-from tests.release.test_incremental_capsule import case, installed, FakeManager
+from tests.release.test_incremental_capsule import case, installed, FakeManager, set_fixture_control
 
 
 def snapshot(root):
@@ -189,7 +189,8 @@ def _public_log(prefix, raw):
 
 
 @pytest.mark.parametrize('change', ['content', 'mode', 'added', 'removed'])
-def test_real_config_change_reports_safe_path_and_category_before_rollback(case, capsys, change):
+def test_real_config_change_reports_safe_path_and_category_before_rollback(case, capsys, change, monkeypatch):
+    set_fixture_control(monkeypatch)
     bundle, prefix, nginx = installed(case)
     ctl = FakeManager(bundle, prefix)
     path = prefix / 'config/operator.json'
@@ -277,7 +278,8 @@ def test_public_config_diagnostic_strips_unapproved_values_and_hashes(tmp_path):
 
 
 @pytest.mark.parametrize('legacy_lock', [False, True])
-def test_upgrade_with_real_runtime_constructor_preserves_config_and_does_not_rollback(case, legacy_lock):
+def test_upgrade_with_real_runtime_constructor_preserves_config_and_does_not_rollback(case, legacy_lock, monkeypatch):
+    set_fixture_control(monkeypatch)
     bundle, prefix, nginx = installed(case)
     site = runtime_case(prefix)
     if legacy_lock:
@@ -297,7 +299,8 @@ def test_upgrade_with_real_runtime_constructor_preserves_config_and_does_not_rol
     assert config_fingerprint(prefix / 'config') == fingerprint
 
 
-def test_config_difference_is_bounded_with_exact_omitted_count(case, capsys):
+def test_config_difference_is_bounded_with_exact_omitted_count(case, capsys, monkeypatch):
+    set_fixture_control(monkeypatch)
     bundle, prefix, nginx = installed(case)
     ctl = FakeManager(bundle, prefix)
     install = ctl.install
@@ -318,7 +321,8 @@ def test_config_difference_is_bounded_with_exact_omitted_count(case, capsys):
     assert 'private-synthetic-value' not in json.dumps(delta)
 
 
-def test_changed_config_symlink_diagnostic_never_exposes_link_target(case, capsys):
+def test_changed_config_symlink_diagnostic_never_exposes_link_target(case, capsys, monkeypatch):
+    set_fixture_control(monkeypatch)
     bundle, prefix, nginx = installed(case)
     path = prefix / 'config/operator-link'
     old_target, new_target = '/synthetic-private-old/secret.pem', '/synthetic-private-new/secret.pem'

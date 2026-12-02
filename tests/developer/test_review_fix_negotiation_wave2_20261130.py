@@ -37,7 +37,7 @@ from tests.negotiation_support import command_basis, store_group
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests' / 'cutover'))
-from test_production_flow import OWNER as DESK_OWNER, confirm, desk, draft  # noqa: E402,F401
+from tests.cutover.test_production_flow import OWNER as DESK_OWNER, confirm, desk, draft  # noqa: E402,F401
 GOLDEN = ROOT / 'tests/fixtures/negotiation_wave2_golden_20261130.json.xz'
 FUNCTIONS = {'render_reply_plan': render_reply_plan, 'validate_observation': validate_observation,
              'select_system_prompt': select_system_prompt}

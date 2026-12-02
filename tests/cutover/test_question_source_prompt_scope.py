@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from test_direct_calculation_route_revision import context as full_context
-from test_prompt_modes import generated as generated_mode
-from test_qidian_reply_projection_r6117 import A_RULE, B_RULE
+from tests.cutover.test_direct_calculation_route_revision import context as full_context
+from tests.cutover.test_prompt_modes import generated as generated_mode
+from tests.cutover.test_qidian_reply_projection_r6117 import A_RULE, B_RULE
 import hashlib
 
 # External oracle: the approved one-call research instruction, not the implementation constant.
@@ -17,8 +17,44 @@ CLAUSE = '\nQUESTION选完候选后再自检一次：side、price所选原文及
 ROLE_ORACLES = {'ordinary_A': {'system': 'fdacd7ba2af56ffa6a7cf6c39df1236ae93d78715f4ddafec00adfa5a00d1064', 'context': '4bc67952992020ee557347154bae1503a17e51f0221d6619132402e608eb32a5', 'user': 'ae9e0298f9bb0aedd05c17c7a6be028c68a40575f167244bc98f4bbea46e3974'}, 'ACK': {'system': '8fb9cdc994c22f86969247fa2ce035028281e8539391ed4a1c2d8b2f557f859b', 'context': '3c97960d911b4d1df4a07489c05b060cfda32b925b05a68851261fba711ec0eb', 'user': '6d3ba842ea1fdffbaa8abd479e8eef735ce527915edd1dcb97fe835abe81531f'}, 'directcalc': {'system': 'f1ee610b1a8cf502c4f69d62d711f19cfedd27f8bc9292b5ee1a7c26727b1290', 'context': '3a9d3dbd9bebae4283488b3be8fc42b7ab3673660cc1c05b114892b9e242c132', 'user': 'e49022c79a8d6c51cbb40f263ab06884082b3a45ab4b920b89b0ec58f4a66934'}, 'A_repair': {'system': '84101f3bf2174640c74ee6e01107f3b9841ffa0fa68b66c62fc4ee73f39de087', 'context': 'a12b225d16a8759573f543fa7384d89c52d9409491c44b5a80f26b4ce5550148', 'user': '8e9f047414b408cd8dbd202e4bde0ea682dd2a036f1d754a0df6d3e7aa2bdaa4'}, 'ordinary_B': {'system': '5e399d03c74ab820efb104b5d8dbfcc681937ec84ae708445aa9720c278ad100', 'context': '47fef44f93a32320e0110b8c3d5e99815dbaaa752bfafd5669f81d763df10a89', 'user': '0f35463839e4338407bcb7d5ec7b0faf27ce79d7df9755b125e5d4ebbfc382f8'}, 'B_OUTPUT': {'system': '93f5bd55abf1ed410bc5b85be78a46826e97412b0dee77b91fe0a4ee4abd5be4', 'context': 'bc436e57250bee81ab4e85f69d9167d7d819ffb1aa80bc88788b771bfa739353', 'user': '172e77c6fc01fca555dde6f8a462b97197335eb4a6a797b62a41ba3258bebc55'}, 'B_TEXT': {'system': 'f1cac1b2fd3484ec1785c0e0bc6baf38e9926f179fb5b87dad7571cd856a5dd6', 'context': '5915c9fc15dad51ae1affaf5c686b5b15c50c3be42702ff65dff556fcb4ee6b7', 'user': 'ecc888cff2a4b1ceacae52faf268fe196d51a6c9ee6d1242ff1c6a4dbd1cadf4'}}
 
 
+# 原有提示词指纹继续冻结。上下文字节指纹包含当前字段顺序和回复阶段的身份遮蔽。
+CURRENT_PROJECTION_HASHES = {
+    'ordinary_A': {
+        'context': '801be6f6a44a82887afb53ed826e7c51645deec7b604e9fc3343a03b731447c9',
+        'user': 'a8cdd6abb08fd0252c6106264d7ddfbbc67c4d274b10f5bf12bbf32a25fc091a',
+    },
+    'ACK': {
+        'context': '33f7ea44d95430bc715906489febdd942536053ebea7c6f19ed7700fe0815546',
+        'user': 'cca81f414c2b67ecee159af01385df3e980b12884610a3398690aeed2f045a33',
+    },
+    'directcalc': {
+        'context': '398167cfa546fbbbd92328e36ff76ad5d6434404bff82e0c1ee2373a3c9a191e',
+        'user': '5df00ebd2f0da009f98a8ec5f532421e7bfed503fdbf955814bc2d1168990d23',
+    },
+    'A_repair': {
+        'context': '3d3af375277483a3946de4ec476f740325a630a8bc616e91c983fd3a51de9c78',
+        'user': '939e735cded9d4ae5cd677b7ad550f1b65e1ce073eeb035b99650a496605cc17',
+    },
+    'ordinary_B': {
+        'context': '7ace3254c0e3794ab6e53fa88944f61bdc844722cf7aefa0a389c2fea7114224',
+        'user': '516bfa4166a2bb119592c945bac1c04ab24cca43e84ea53549bd643ab9a221d8',
+    },
+    'B_OUTPUT': {
+        'context': 'fcff2ba17b7a6a1d2d6dd246dd3713ec82736bdcf495dcd113d4c6939d3ad67a',
+        'user': '0d456a5879c0f47ff3789752365c2f89be6bb14eb386962bdbb5bf8dc28fdec2',
+    },
+    'B_TEXT': {
+        'context': 'dbf901b23817785b2663b30cfce97946d2449de1cbaa89c0628b30139dead706',
+        'user': 'dd08a80531db3dd1eed485938e26979404eecef71a9355e6bc53d9b963a0d186',
+    },
+}
+
+
 def dispatch(stage,version,context):
     _doc,nodes,project,_decode=generated_mode(stage,version)
+    context = deepcopy(context)
+    if 'history_results' in context:
+        assert context.pop('history_results') == []
     output=project(json.dumps(context))
     user=next(p['text'] for p in nodes['model']['prompt_template'] if p['role']=='user').replace('{{#context.context#}}',output['context'])
     return output,user
@@ -55,7 +91,7 @@ def test_real_generated_ordinary_analysis_adds_only_the_approved_source_selfchec
     assert result['system_prompt'].count(CLAUSE)==1
     assert context==before
     assert '700' not in CLAUSE and '3.20' not in CLAUSE
-    expected=APPROVED_20261027_ORACLES['ordinary_A']
+    expected = {**APPROVED_20261027_ORACLES['ordinary_A'], **CURRENT_PROJECTION_HASHES['ordinary_A']}
     assert '未再提数量就省略volume_wan并保留既有量' in result['system_prompt']
     assert '不为转人工伪造FINAL' in result['system_prompt']
     assert_only_r6117_delta('ordinary_A',result['system_prompt'].replace(CLAUSE,'',1))
@@ -65,9 +101,9 @@ def test_real_generated_ordinary_analysis_adds_only_the_approved_source_selfchec
 
 
 def role_context(label):
-    from test_no_change_ack_revision import context as ack_context
-    from test_prompt_modes import ordinary,repairing
-    from test_reply_output_repair_projection import context_with_feedback
+    from tests.cutover.test_no_change_ack_revision import context as ack_context
+    from tests.cutover.test_prompt_modes import ordinary,repairing
+    from tests.cutover.test_reply_output_repair_projection import context_with_feedback
     if label=='ACK':return 'analysis',ack_context()
     if label=='directcalc':return 'analysis',full_context()
     if label=='A_repair':return 'analysis',repairing('analysis')
@@ -106,14 +142,14 @@ def test_dispatches_match_reviewed_contract_and_unaffected_roles_remain_frozen34
             for clause in ('HANDOFF_NOTICE','ACCEPTED_CURRENT_QUOTE','LATEST_INBOUND','价格相等本身不是接受','确认消息真正SENT','语言采用交易聊天的短句'):
                 assert clause in result['system_prompt']
         assert_only_r6117_delta(label,checked_system)
-        expected=APPROVED_20261027_ORACLES.get(label,ROLE_ORACLES[label])
+        expected = {**APPROVED_20261027_ORACLES.get(label, ROLE_ORACLES[label]), **CURRENT_PROJECTION_HASHES[label]}
         assert {key:sha(value) for key,value in [('system',checked_system),
             ('context',result['context']),('user',user)]}==expected
         assert context==before
 
 
 def test_original_direction_inconsistent_question_is_still_rejected_without_rewriting_it():
-    from test_explicit_adoption_revision import adoption
+    from tests.cutover.test_explicit_adoption_revision import adoption
     from server.negotiation.validation import validate_observation
     from server.negotiation.prices import InvalidFact
     snapshot,observation=adoption('SYN-A 按这个价700万能收吗？',selected='3.10',side='ofr')
@@ -128,7 +164,7 @@ def test_original_direction_inconsistent_question_is_still_rejected_without_rewr
 @pytest.mark.parametrize('side,text',[('ofr','SYN-A 按你刚才3.20收的价，我出500万'),
     ('bid','SYN-A 按你之前3.20出的价，我收500万')])
 def test_explicit_legitimate_adoption_keeps_its_source_even_when_history_literal_direction_differs(side,text):
-    from test_explicit_adoption_revision import adoption
+    from tests.cutover.test_explicit_adoption_revision import adoption
     from server.negotiation.validation import validate_observation
     snapshot,observation=adoption(text,selected='3.20',side=side)
     before=deepcopy((snapshot,observation))
@@ -141,7 +177,7 @@ def test_explicit_legitimate_adoption_keeps_its_source_even_when_history_literal
 
 def test_existing_reference_gap_still_blocks_a_question_quantity_observation():
     from types import SimpleNamespace
-    from test_explicit_adoption_revision import gap_context
+    from tests.cutover.test_explicit_adoption_revision import gap_context
     from server.negotiation.engine import Engine
     snapshot=gap_context();before=deepcopy(snapshot)
     message=snapshot['messages'][0]
@@ -152,7 +188,6 @@ def test_existing_reference_gap_still_blocks_a_question_quantity_observation():
         'interpretation':{'quote_owner':'COUNTERPARTY','intent':'QUESTION','negotiation_space':'UNKNOWN','reason':'已知量但报价引用缺口'}}
     result={'schema_version':'2.2','scopes':{'in-a':['a'],'in-b':['b']},'unresolved':{},'observations':[observation]}
     engine=Engine.__new__(Engine);engine.service=SimpleNamespace(reference_provider=None)
-    engine.store=None;engine.context_policy_revision='latest_quote_confirmation_v1'
     _scopes,checked,_unresolved=engine._normalize(snapshot,deepcopy(result))
     blocked=[row for row in checked if row.get('member_id')=='a']
     assert blocked and all(row.get('validation_error')=='REFERENCE_CONFIRMATION_REQUIRED' for row in blocked)

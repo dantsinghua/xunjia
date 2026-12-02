@@ -33,7 +33,7 @@ RELEASE_CONFIG = frozenset({
     'config/xunjia.env.example', 'config/README.md', 'config/institution-connection.example.json',
     'config/institution-auth.example.yaml', 'config/bond-dictionary.mysql.example.json',
     'config/bond-dictionary.file.example.json', 'config/qt-connection.example.json',
-    'config/qt-journal.example.json', 'config/aggregation-measurement.json',
+    'config/aggregation-measurement.json',
     'config/aggregation-profile.measured.json',
 })
 
@@ -181,6 +181,8 @@ def verify_tree(root, expected_build, expected_manifest):
 def checked_capsule():
     if not isinstance(CAPSULE, dict) or CAPSULE.get('schema') != 1:
         raise IncrementalError('BUILT_CAPSULE_REQUIRED')
+    if CAPSULE.get('independent_upgrade_control') is not True:
+        raise IncrementalError('INDEPENDENT_UPGRADE_CONTROL_REQUIRED')
     verify_release_files(CAPSULE['files'])
     for name, sha in CAPSULE['files'].items():
         relative(name)
@@ -420,15 +422,11 @@ def preflight_install(ctl, meta, bundle, prefix, current_build, migrating, nginx
         ctl.verify_installed(liveness=True)
     config_root = Path('/etc/nginx') if nginx_config is None else Path(nginx_config)
     mount_xunjia.plan(config_root, Path(bundle) / 'deploy', backend=mount_xunjia.backend_url(runtime_values),backup_root=prefix/'state/nginx-mount')
-    if meta.get('independent_upgrade_control'):
-        from control_contract import check_installed
-        try:
-            control_plan = check_installed(bundle, prefix, installing=True,
-                                           authorization=meta.get('control_authorization'))
-        except ValueError as exc:
-            raise IncrementalError(str(exc)) from None
-    else:
-        control_plan = None
+    from control_contract import check_installed
+    try:
+        control_plan=check_installed(bundle,prefix,authorization=meta.get('control_authorization'))
+    except ValueError as exc:
+        raise IncrementalError(str(exc)) from None
     return plan, config_root, control_plan
 
 
@@ -532,12 +530,11 @@ def apply_locked(ctl, meta, bundle, prefix, current_build, before, config_root, 
         raise IncrementalError('INSTALLED_RELEASE_CHANGED_DURING_CHECK')
     result = None
     try:
-        if meta.get('independent_upgrade_control'):
-            from install_upgrade_control import install as install_control
-            report['control'] = install_control(Path(bundle), prefix, config_dir=config_root,
-                                                authorization=meta.get('control_authorization'))
-            if common.config_fingerprint(cfg) != before:
-                raise IncrementalError('CONFIG_CHANGED_BEFORE_MIGRATION')
+        from install_upgrade_control import install as install_control
+        report['control']=install_control(Path(bundle),prefix,config_dir=config_root,
+                                          authorization=meta.get('control_authorization'))
+        if common.config_fingerprint(cfg)!=before:
+            raise IncrementalError('CONFIG_CHANGED_BEFORE_MIGRATION')
         # A standalone reply-column migration may restart the current executable.
         # For an explicitly compatible baseline preserve this shorter, established path.
         early_database = False
@@ -601,9 +598,8 @@ def deploy(bundle, prefix, *, apply=False, manager_factory=None, mount_function=
     before = common.config_fingerprint(cfg)
     report = {'build_id': meta['build_id'], 'preflight': plan, 'database_ddl_executed': False,
               'config_preserved': True, 'dify_publish_required': True, 'external_live_acceptance': 'NOT_PERFORMED',
-              'optional_database_migrations': meta.get('optional_database_migrations', [])}
-    if control_plan is not None:
-        report['control_compatibility'] = control_plan
+              'database_migrations': meta.get('database_migrations', [])}
+    report['control_compatibility'] = control_plan
     migrations = check_migrations(prefix, report, enabled, {
         'database': database_function, 'qa_history': qa_history_function,
         'physical_index': physical_index_function, 'review_schema': review_schema_function,
@@ -638,46 +634,16 @@ def main():
         raise IncrementalError('CONFLICTING_OPTIONS')
     if args.apply and os.geteuid() != 0:
         raise IncrementalError('ROOT_REQUIRED_FOR_APPLY')
+    stage=Path(__file__).absolute().parent
+    if args.apply and stage.parent == Path(args.prefix).absolute()/'state/upgrade/jobs':
+        if not re.fullmatch('[0-9a-f]{32}',stage.name) or os.environ.get('XUNJIA_UPGRADE_JOB_ID')!=stage.name:
+            raise IncrementalError('SUPERVISED_INSTALLER_REQUIRED')
     target = materialize(args.bundle) if args.bundle is not None else prepare_automatic(args.prefix)
     require_trusted_tree(target)
     if args.prepare_only:
         result = {'status': 'PREPARED_NO_SERVICE_CHANGES', 'bundle': str(target), 'build_id': CAPSULE['build_id']}
     else:
-        legacy_stage = None
-        job_id = Path(__file__).absolute().parent.name
-        expected_stage = Path(args.prefix) / 'state/upgrade/jobs' / job_id
-        if (args.apply and re.fullmatch('[0-9a-f]{32}',job_id) and Path(__file__).absolute().parent == expected_stage
-                and (target/'deploy/upgrade_log_return.py').is_file()):
-            sys.path[:0] = [str(target/'app'),str(target/'deploy')]
-            try:
-                from upgrade_log_return import arm as arm_log_return
-                arm_log_return(args.prefix,target,job_id)
-            except Exception as exc:
-                # Diagnostic delivery cannot stop a business upgrade; the control daemon retries it.
-                try:
-                    from server.upgrade_control import UpgradeStore
-                    from server.upgrade_diagnostics import record_exception
-                    record_exception(UpgradeStore(Path(args.prefix)/'state/upgrade'),job_id,'installing',
-                                     'UPGRADE_LOG_RETURN_ARM_FAILED',exc)
-                except Exception:
-                    print(json.dumps({'code':'UPGRADE_LOG_RETURN_ARM_FAILED','error_type':type(exc).__name__}),
-                          file=sys.stderr,flush=True)
-        if (args.apply and not os.environ.get('XUNJIA_UPGRADE_JOB_ID') and re.fullmatch('[0-9a-f]{32}',job_id)
-                and Path(__file__).absolute().parent == expected_stage):
-            sys.path[:0] = [str(target/'app'),str(target/'deploy')]
-            from upgrade_monitor import arm
-            legacy_stage = arm(args.prefix,target,job_id)
-            os.environ['XUNJIA_UPGRADE_JOB_ID'] = job_id
-        try:
-            result = deploy(target, args.prefix, apply=args.apply)
-        except BaseException:
-            if legacy_stage is not None:
-                import common
-                common.atomic_json(legacy_stage/'capsule-result.json',{'success':False})
-            raise
-        if legacy_stage is not None:
-            import common
-            common.atomic_json(legacy_stage/'capsule-result.json',{'success':True,'build_id':CAPSULE['build_id']})
+        result = deploy(target, args.prefix, apply=args.apply)
         result['bundle'] = str(target)
     print(json.dumps(result, ensure_ascii=True))
 

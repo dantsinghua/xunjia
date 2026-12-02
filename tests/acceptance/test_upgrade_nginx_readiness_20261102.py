@@ -26,7 +26,7 @@ def boundary(case,monkeypatch,scenario,*,prefix=None,virtual_time=True):
     previous={'build_id':'a'*64,'prefix':str(case.prefix),'unit':installer.UNIT}
     private_file(root/'installed.json',json.dumps(previous));private_file(case.units/installer.UNIT,installer.unit_text(case.prefix))
     location=case.nginx/'xunjia-locations.conf';mapping=case.nginx/'conf.d/xunjia-map.conf'
-    private_file(location,(ROOT/'deploy/nginx-xunjia-locations.legacy.conf').read_bytes())
+    private_file(location,(ROOT/'deploy/nginx-xunjia-locations.conf').read_bytes())
     private_file(mapping,(ROOT/'deploy/nginx-xunjia-map.conf').read_bytes())
     before={path:path.read_bytes() for path in (location,mapping,case.nginx/'conf.d/njcb.conf')}
     state={'active':True,'reloaded':False,'attempts':0,'health_after':0,'clock':0.0}

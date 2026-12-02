@@ -109,7 +109,9 @@ def run_new_startup_and_refresh(directory):
     asyncio.run(run())
 
 
-def test_new_startup_refresh_does_not_trigger_incremental_config_changed(capsule_case):
+def test_new_startup_refresh_does_not_trigger_incremental_config_changed(capsule_case,monkeypatch):
+    from tests.release.test_incremental_capsule import set_fixture_control
+    set_fixture_control(monkeypatch)
     payload,prefix,nginx=installed(capsule_case)
     directory=prepare_enabled_collector(prefix)
     manager=FakeManager(payload,prefix)

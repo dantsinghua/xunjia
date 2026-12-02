@@ -42,7 +42,7 @@ def test_missing_migration_driver_is_rejected_before_any_deployment_preflight(ca
 
 
 @pytest.mark.parametrize('fault', ['old-python', 'missing-pymysql', 'unsafe-bundle'])
-def test_legacy_job_entry_rejects_bad_runtime_before_arming_monitor_or_log_return(case, monkeypatch, fault):
+def test_unsupervised_job_rejects_unqualified_apply_before_operations(case, monkeypatch, fault):
     bundle, prefix, _ = installed(case)
     module = case.module
     module.CAPSULE['automatic_physical_index_migration'] = fault != 'unsafe-bundle'
@@ -72,7 +72,7 @@ def test_legacy_job_entry_rejects_bad_runtime_before_arming_monitor_or_log_retur
         bundle.chmod(0o777)
     expected = {'old-python': 'UPGRADE_EXECUTION_PYTHON312_REQUIRED',
                 'missing-pymysql': 'UPGRADE_PYMYSQL_REQUIRED',
-                'unsafe-bundle': 'UPGRADE_INPUT'}[fault]
+                'unsafe-bundle': 'SUPERVISED_INSTALLER_REQUIRED'}[fault]
     with pytest.raises(ValueError, match=expected):
         module.main()
     assert calls == [], 'Entry must reject the interpreter/dependency before starting either supervisor'

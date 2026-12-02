@@ -44,8 +44,8 @@
 - 右侧对手卡 `modalCps[]`:在聊该券的对手,点击跳监控页定位。
 
 ### 1.3 底部操作条(勾选后浮现)
-- `开始询价`/`停止询价`(勾选的券)→ `POST /api/rfq/start` `{windcodes, ...}` / `/api/rfq/stop`。
-- 底价统一调整:`估值 ± N BP` `应用到已选` → `POST /api/instruction/floor` `{windcodes, bp}`。
+- 开始询价先选择对手并确认报价，通过询价弹窗发送。停止已选债券使用 `POST /api/rfq/stop`。
+- 统一调整底价先确定债券代码，再调用 `POST /api/im/inquiry/floor`，同时提交绑定账号的当前上下文。
 
 ### 1.4 询价策略弹窗 `GET/POST /api/strategy`
 **按 v1.0 改成:** 起始偏离(BP)、探价边界(BP)、步幅(BP)、严格匹配报量开关;系统级 S1 取整档位、S2 跨日阈值。保存即生效,在谈不受影响。

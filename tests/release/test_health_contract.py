@@ -12,7 +12,7 @@ from server.auth import AuthConfig,AuthUser
 from server.schema import TABLES
 def application(tmp_path):
     return create_app(database_url='sqlite:///'+str(tmp_path/'schema.db'),enable_background=False,
-                      auth_config=AuthConfig(sso_secret='synthetic-portal',session_secret='synthetic-session-secret-at-least-32-bytes'))
+                      auth_config=AuthConfig(sso_secret='synthetic-portal',session_secret='synthetic-session-secret-at-least-32-bytes', state_dir=str(tmp_path / "state")))
 def ops(app):
     # Schema details are returned to signed-in callers only.
     return {'Authorization':'Bearer '+app.state.auth.issue_token(AuthUser('ops','ops'))}
@@ -73,7 +73,7 @@ def test_liveness_never_connects_to_broken_database_or_echoes_secrets(tmp_path,m
         assert 'NEVER-LOG' not in response.text
         assert response.json()['data']['schema']['code']=='DATABASE_UNAVAILABLE'
 def test_unconfigured_login_is_not_business_ready(tmp_path):
-    app=create_app(database_url='sqlite:///'+str(tmp_path/'no-auth.db'),auth_config=AuthConfig(),enable_background=False)
+    app=create_app(database_url='sqlite:///'+str(tmp_path/'no-auth.db'),auth_config=AuthConfig(state_dir=str(tmp_path / "state")),enable_background=False)
     with TestClient(app) as client:
         response=client.get('/api/health/ready')
         assert response.status_code==503 and response.json()['data']['reasons']==['AUTH_NOT_CONFIGURED']

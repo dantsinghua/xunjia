@@ -9,7 +9,7 @@ from dify.negotiation_v22.build import build
 from server.negotiation.commands import Commands
 from server.negotiation.engine import Engine
 from server.negotiation.prices import InvalidFact
-from test_rendered_reply_plan_revision import context, cash_context, plan, renderer, render, accepted
+from tests.cutover.test_rendered_reply_plan_revision import context, cash_context, plan, renderer, render, accepted
 
 
 def body(ctx, selection):

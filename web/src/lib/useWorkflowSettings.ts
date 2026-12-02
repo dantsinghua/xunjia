@@ -28,7 +28,7 @@ export function useWorkflowSettings<T extends WorkflowState>(
   }
 
   async function act(save = false) {
-    if (busy.value || disposed || (save && (!state.value?.available || state.value.can_manage === false))) return
+    if (busy.value || disposed || (save && (!state.value?.available || state.value.can_manage !== true))) return
     busy.value = true; error.value = ''; notice.value = ''
     controller = new AbortController()
     const timer = setTimeout(() => controller?.abort(), 20000)

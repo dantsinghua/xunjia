@@ -1,6 +1,6 @@
 import { formatNumber, formatVolume, formatYield, shanghaiTimeOfDay } from '../lib/format'
 export type Dict = Record<string, unknown>
-export type Resp<T> = { ok: boolean; data: T; hint?: string; revision?:number }
+export type Resp<T> = { ok: boolean; data: T; hint?: string; revision?:number; retryable?: false }
 
 /* ============================ normalize 工具 ============================ */
 export const textOr = (v: unknown, dash = '—'): string => (v == null || v === '' ? dash : String(v))

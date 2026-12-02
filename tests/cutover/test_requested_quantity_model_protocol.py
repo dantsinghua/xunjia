@@ -6,10 +6,10 @@ import re
 import pytest
 
 from server.negotiation.engine import Engine
-from test_reference_window_policy import OWNER
-from test_text_repair_quantity_freeze import source_case
-from test_requested_quantity_offer import offer
-from test_reply_output_repair_projection import generated
+from tests.cutover.test_reference_window_policy import OWNER
+from tests.cutover.test_text_repair_quantity_freeze import source_case
+from tests.cutover.test_requested_quantity_offer import offer
+from tests.cutover.test_reply_output_repair_projection import generated
 
 
 def request700_case(path,text='你能3.10收700万吗'):
@@ -21,7 +21,7 @@ def request700_case(path,text='你能3.10收700万吗'):
         'evidence':{key:[source] for key in changes}}])
     assert saved['accepted'] and not saved['rejected']
     context=case.reply_context();context.update(schema_version='2.2',stage='reply')
-    assert context['context_policy_revision']=='latest_quote_confirmation_v1'
+    assert 'context_policy_revision' not in context
     assert context['quotes']['ofr']['volume_wan']=='500' and context['quotes']['ofr']['assertion']=='QUOTE'
     assert context['quotes']['bid']['volume_wan']=='700' and context['quotes']['bid']['confirmed_day'] is None
     return case,context

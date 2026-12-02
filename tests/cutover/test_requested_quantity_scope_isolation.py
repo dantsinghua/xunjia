@@ -5,10 +5,10 @@ import re
 
 import pytest
 
-from test_verified_literal_fact_binding import quantity_context
-from test_requested_quantity_model_protocol import mode_context
-from test_requested_quantity_offer import offer
-from test_reply_output_repair_projection import generated
+from tests.cutover.test_verified_literal_fact_binding import quantity_context
+from tests.cutover.test_requested_quantity_model_protocol import mode_context
+from tests.cutover.test_requested_quantity_offer import offer
+from tests.cutover.test_reply_output_repair_projection import generated
 from server.negotiation.engine import Engine
 
 
@@ -51,7 +51,7 @@ def test_ineligible_request_does_not_override_production_quantity_role_or_repair
 
 @pytest.mark.parametrize('mode',['ordinary','OUTPUT_CONTRACT'])
 def test_no_source_wrong_actor_and_old_source_keep_existing_code_roles_and_input_immutable(tmp_path,mode):
-    from test_requested_quantity_model_protocol import request700_case
+    from tests.cutover.test_requested_quantity_model_protocol import request700_case
     _case,wrong_actor=request700_case(tmp_path/'wrong-actor.sqlite','我能3.10收700万吗')
     _case,current=request700_case(tmp_path/'old-source.sqlite')
     old=deepcopy(current);old['context'][-1]['trade_day']='2026-10-16'
@@ -80,7 +80,7 @@ def test_no_source_wrong_actor_and_old_source_keep_existing_code_roles_and_input
 @pytest.mark.parametrize('sequence',[(True,False,True),(False,True,False)])
 def test_alternating_request_eligibility_keeps_each_namespace_and_policy_globals_immutable(tmp_path,sequence):
     from dify.negotiation_v22 import prompts
-    from test_requested_quantity_model_protocol import request700_case,declares_binding
+    from tests.cutover.test_requested_quantity_model_protocol import request700_case,declares_binding
     _case,eligible=request700_case(tmp_path/'alternating-source.sqlite')
     ineligible=base_context()
     native_before={'systems':deepcopy(prompts._SYSTEMS),'reply':prompts.REPLY}

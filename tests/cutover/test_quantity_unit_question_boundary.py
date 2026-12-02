@@ -7,7 +7,7 @@ import pytest
 from dify.negotiation_v22.build import build
 from server.negotiation.prices import InvalidFact
 from server.negotiation.engine import Engine
-from test_verified_literal_fact_binding import quantity_context, assert_same_macro, validated
+from tests.cutover.test_verified_literal_fact_binding import quantity_context, assert_same_macro, validated
 
 
 @pytest.mark.parametrize('question', ['是否', '是不是', '能否', '可否'])
@@ -59,7 +59,7 @@ def test_question_boundary_cannot_authorize_ambiguous_units_or_unavailable_peer_
 
 
 def test_verified_whole_lot_before_genitive_settlement_question_keeps_the_original_macro_body():
-    from test_verified_literal_fact_binding import cash_context, settlement
+    from tests.cutover.test_verified_literal_fact_binding import cash_context, settlement
     context = cash_context()
     context.update(schema_version='2.2', stage='reply')
     context['quotes']['ofr']['price']['value'] = '34.19'

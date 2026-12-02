@@ -2,7 +2,7 @@
 import json
 
 from server.negotiation.reply_render import reply_requirements
-from test_reference_window_policy import OWNER
+from tests.cutover.test_reference_window_policy import OWNER
 from test_reconfirmation_wait_after_ack import daily_question, analyzed_message
 
 

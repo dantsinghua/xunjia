@@ -1,4 +1,5 @@
 """Offline institution harness: real runtime/protocol/HTTP, synthetic vendor HTTP only."""
+from tests.tls_material import ready_collector
 from collections import defaultdict
 from contextlib import ExitStack
 import json
@@ -113,7 +114,7 @@ def build_harness(tmp_path, monkeypatch, *, configured=True, selected=True):
         app = create_app(database_url=database, enable_background=False, submission_guard=lambda _owner: None,
                          quote_control=QuoteControl(directory=root / 'quote'),
                          auth_config=AuthConfig(sso_secret='synthetic-institution-sso',
-                                                session_secret='s' * 40, clock=lambda: clock[0]))
+                                                session_secret='s' * 40, clock=lambda: clock[0], state_dir=str(tmp_path / "state")))
         if app.state.institution.configured:
             app.state.institution.restore()
         return app
@@ -142,18 +143,31 @@ def build_harness(tmp_path, monkeypatch, *, configured=True, selected=True):
                                  Codec(binding, clock=lambda: clock[0]).pack(data))
         return data
 
+    from tests.institution_claim_peer import CAPABILITY, FixtureAccountClaims
+    def advance_claim_event():
+        # Distinct native state transitions must not become contradictory equal-time snapshots.
+        clock[0]+=0.0001
+        wire.now=clock[0]
+    claims=FixtureAccountClaims(keys,accounts,upload,lambda:clock[0],advance_claim_event)
+    def advertise(wid, stamp=None):
+        stamp=clock[0] if stamp is None else stamp
+        revisions[('directory',wid)] += 1
+        return upload(wid,'directory','manifest',{'contract':CONTRACT,'op':'directory',
+            'revision':revisions[('directory',wid)],'updated_at':stamp,'workbench_name':'Collector '+wid,
+            'accounts':list(accounts[wid].values())},DIRECTORY_PATH,stamp)
+    s['fixture_claims'],s['advertise']=claims,advertise
+
     def publish(wid, uid, kind, *, extra=None, expired=False, capabilities=True, online=True,
                 updated_at=None, owner=None):
         extra = dict(extra or {})
         stamp = updated_at if updated_at is not None else clock[0] - (61 if expired else 0)
         if kind == 'catalog':
-            revisions[('directory', wid)] += 1
             accounts[wid][uid] = {'account_id': 'native-' + uid, 'account_uid': uid,
                 'channel': 'qidian', 'online': online, 'paths': account_paths(wid, uid),
-                'capabilities': extra.get('capabilities', ['negotiation-v22-watermark', 'negotiation-v22-session-reset'] if capabilities else [])}
-            return upload(wid, 'directory', 'manifest', {'contract': CONTRACT, 'op': 'directory',
-                'revision': revisions[('directory', wid)], 'updated_at': stamp,
-                'workbench_name': 'Collector ' + wid, 'accounts': list(accounts[wid].values())}, DIRECTORY_PATH, stamp)
+                'capabilities': extra.get('capabilities', ['negotiation-v22-watermark', 'negotiation-v22-session-reset', CAPABILITY] if capabilities else [])}
+            if CAPABILITY in accounts[wid][uid]['capabilities']:
+                accounts[wid][uid]['claim']=claims.advert(wid,uid)
+            return advertise(wid,stamp)
         revisions[('friends', wid, uid)] += 1
         data = upload(wid, uid, 'contacts', {'contract': CONTRACT, 'op': 'friends',
             'revision': revisions[('friends', wid, uid)], 'updated_at': stamp,
@@ -187,10 +201,44 @@ def build_harness(tmp_path, monkeypatch, *, configured=True, selected=True):
         api.headers["X-Xunjia-Context"]=response.json()["data"]["binding"]["context_id"]
         # A selected fixture represents a fully connected current-protocol peer.
         # Use real signed manifests/receiver ledger; no business command is sent.
-        initial_collector=collector(s,filename='fixture-context.db')
-        initial_collector.poll();app.state.inbox.poll_once()
-        assert app.state.institution.current_adapter(OWNER).context_ready
+        finish_selection(s,'wb-a','account-a')
     return s
+
+
+def finish_selection(s, wb, uid, *, owner=OWNER, previous=None):
+    """Wait at the real collector boundary before testing an already connected business workspace."""
+    rt=s['app'].state.institution
+    cache=s.setdefault('fixture_collectors',{})
+    pairs=[(wb,uid)] if previous is None else list(dict.fromkeys([previous,(wb,uid)]))
+    for _ in range(12):
+        for wid,account in pairs:
+            key=(wid,account)
+            if key not in cache:
+                import hashlib
+                name=hashlib.sha256(repr(key).encode()).hexdigest()[:20]
+                cache[key]=collector(s,wid,account,filename='fixture-claim-'+name+'.db')
+            queue=s['wire'].queues[account_paths(wid,account)['downlink_path']]
+            # Other tests own their business commands. Never dequeue them to make setup pass.
+            while queue:
+                blob=queue[0][1]
+                data=Codec(s['keys'].binding(wid,account),clock=lambda:s['clock'][0]).unpack(blob)
+                if data['kind']!='manifest':break
+                cache[key].poll(limit=1)
+        rt.tick()
+        s['app'].state.inbox.poll_once()
+        bound=s['repository'].binding_for(owner)
+        adapter=rt.current_adapter(owner)
+        if bound and (bound['workbench_id'],bound['account_uid'])==(wb,uid) and adapter and adapter.context_ready:
+            return
+    raise AssertionError('synthetic collector did not confirm the selected account')
+
+
+def select_and_wait(s, wb, uid, version, *, owner=OWNER):
+    old=s['repository'].binding_for(owner)
+    response=s['api'].post('/api/im/binding/select',json={'workbench_id':wb,'account_uid':uid,'expected_version':version})
+    if response.is_success:
+        finish_selection(s,wb,uid,owner=owner,previous=(old['workbench_id'],old['account_uid']) if old else None)
+    return response
 
 
 @pytest.fixture
@@ -213,14 +261,15 @@ def directory_request(s, *, refresh=False, wid=None, uid=None):
 def collector(s, wid='wb-a', uid='account-a', *, filename='collector.db'):
     keys = s['keys']
     paths = account_paths(wid, uid)
-    channel=InstitutionTransport(keys.binding(wid, uid),
+    channel=ready_collector(InstitutionTransport(keys.binding(wid, uid),
         s['wire'].client(paths['downlink_path']), s['wire'].client(paths['uplink_path']),
         s['tmp'] / filename, role='collector', institution_owner=keys.owner_id,
-        clock=lambda: s['clock'][0])
+        clock=lambda: s['clock'][0]))
     from server.receiver_ledger import ReceiverLedger
     ledger=ReceiverLedger(s['tmp']/(filename+'.context-receiver'),channel.binding,clock=lambda:s['clock'][0])
     def manifests(data):
         payload=data['payload']
+        if s['fixture_claims'].handle(wid,uid,payload,ledger,channel,s['advertise']):return
         if payload.get('op')=='activate_context':
             state=ledger.activate_context(payload['context_id'],payload['context_version'],published_source_highwater=channel.store.source_highwater)
             channel.publish_manifest({'contract':CONTRACT,'op':'context_ready',**state})

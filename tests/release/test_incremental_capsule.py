@@ -27,6 +27,17 @@ def write(root, name, data):
     p.write_bytes(data if isinstance(data, bytes) else data.encode())
     return p
 
+def set_fixture_control(monkeypatch):
+    """A FakeManager capsule test keeps controller deployment on the same synthetic service boundary."""
+    import sys
+    from types import SimpleNamespace
+    from deploy.control_contract import check_installed
+    def install(bundle, prefix, *, config_dir, authorization=None):
+        check_installed(bundle, prefix, authorization=authorization)
+        return {'status':'CONTROL_READY'}
+    monkeypatch.setitem(sys.modules,'install_upgrade_control',SimpleNamespace(install=install))
+
+
 def sample(root, build, code):
     write(root, 'app/server/schema.py', 'SCHEMA = "unchanged"\n')
     write(root, 'sql/oceanbase/001_xunjia_schema_mysql.sql', '-- unchanged schema\n')
@@ -38,6 +49,9 @@ def sample(root, build, code):
     write(root, 'deploy/start.sh', '#!/bin/sh\nexit 0\n')
     for name in ('nginx-xunjia-map.conf','nginx-xunjia-locations.conf'):
         write(root, 'deploy/' + name, (ROOT / 'deploy' / name).read_bytes())
+    # A current source and target both carry the independent controller and pinned mount helper.
+    for relative in ('requirements.lock','deploy/install_upgrade_control.py', 'deploy/remote_upgrade.py', 'deploy/upgrade_daemon.py', 'deploy/control_bootstrap.py', 'deploy/mount_bootstrap.py', 'deploy/common.py', 'deploy/upgrade-recovery.html'):
+        write(root,relative,(ROOT/relative).read_bytes())
     seal(root, build)
     return root
 
@@ -134,7 +148,8 @@ class FakeManager:
     def verify_installed(self):self.calls.append('verify');return {'status':'business_ready'}
 
 @pytest.mark.parametrize('apply',[False,True])
-def test_one_click_uses_transactional_install_only_and_preserves_config_state_and_south_bank(case,apply):
+def test_one_click_uses_transactional_install_only_and_preserves_config_state_and_south_bank(case,apply, monkeypatch):
+    set_fixture_control(monkeypatch)
     bundle,prefix,config=installed(case);ctl=FakeManager(bundle,prefix)
     before={p:p.read_bytes() for base in (prefix,config) for p in base.rglob('*') if p.is_file()}
     mounts=[]
@@ -146,19 +161,22 @@ def test_one_click_uses_transactional_install_only_and_preserves_config_state_an
     assert result['database_ddl_executed'] is False and result['dify_publish_required'] is True
     assert result['external_live_acceptance']=='NOT_PERFORMED'
 
-def test_nginx_failure_rolls_back_only_this_app_release(case):
+def test_nginx_failure_rolls_back_only_this_app_release(case, monkeypatch):
+    set_fixture_control(monkeypatch)
     bundle,prefix,config=installed(case);ctl=FakeManager(bundle,prefix)
     def fail():raise RuntimeError('synthetic nginx failure, its own rollback already completed')
     with pytest.raises(RuntimeError):case.module.deploy(bundle,prefix,apply=True,manager_factory=lambda *_:ctl,mount_function=fail,nginx_config=config)
     assert ctl.calls==['preflight','install','rollback']
 
-def test_rerun_does_not_restart_same_release(case):
+def test_rerun_does_not_restart_same_release(case, monkeypatch):
+    set_fixture_control(monkeypatch)
     bundle,prefix,config=installed(case);ctl=FakeManager(bundle,prefix)
     (prefix/'app/VERSION.json').write_text(json.dumps({'build_id':'target-release'}))
     result=case.module.deploy(bundle,prefix,apply=True,manager_factory=lambda *_:ctl,mount_function=lambda:{},nginx_config=config)
     assert result['already_installed'] and ctl.calls==['preflight','verify']
 
-def test_other_or_unproven_install_is_not_replaced(case):
+def test_other_or_unproven_install_is_not_replaced(case, monkeypatch):
+    set_fixture_control(monkeypatch)
     bundle,prefix,config=installed(case)
     (prefix/'app/VERSION.json').write_text(json.dumps({'build_id':'newer-unreviewed-release'}))
     with pytest.raises(case.module.IncrementalError,match='INSTALLED_BUILD_NOT_SUPPORTED'):

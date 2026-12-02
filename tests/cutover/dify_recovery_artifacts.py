@@ -149,8 +149,8 @@ def analysis_http_projection(snapshot):
     for member in expected['members']:
         member['plan'] = {key: value for key, value in member.get('plan', {}).items()
                           if key in ('name', 'code', 'our_side', 'trade_day')}
-    expected.update(context_policy_revision='latest_quote_confirmation_v1',
-                    history_results=[], tool_results=[])
+    expected.update(
+                    tool_results=[])
     return expected
 
 
@@ -214,7 +214,7 @@ def attempts(directory, phases, spec, target, version=1):
             trace_ids.add(trace)
         need(digest(row['context']) == row['context_sha256'], 'HTTP_CONTEXT_DIGEST_MISMATCH')
         context = row['context']
-        need(context.get('context_policy_revision') == 'latest_quote_confirmation_v1' and
+        need('context_policy_revision' not in context and
              context.get('thread_id') == spec['thread_id'], 'HTTP_CONTEXT_WRONG_POLICY_OR_THREAD')
         if row['stage'] == 'reply':
             need(context.get('member_id') == spec['member_id'], 'HTTP_CONTEXT_WRONG_MEMBER')

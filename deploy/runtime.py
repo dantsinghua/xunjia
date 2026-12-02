@@ -34,6 +34,12 @@ def check_gateway_configuration(app, values):
         raise DeployError(code or 'INSTITUTION_CONFIG_INVALID') from exc
 
 
+def require_managed_login(values):
+    """Apply the same login policy before stopping the service and before launching it."""
+    if values.get('XUNJIA_AUTH_DEV_LOGIN','0').strip().lower() not in ('0','false'):
+        raise DeployError('MANAGED_DEV_LOGIN_FORBIDDEN')
+
+
 def prepare_launch():
     app=Path(__file__).resolve().parents[1]
     meta=load_json(app/'.deployment.json') if (app/'.deployment.json').is_file() else {}
@@ -48,8 +54,8 @@ def prepare_launch():
             raise DeployError('BUSINESS_SERVICE_IDENTITY_INVALID')
         cfg=prefix/'.business/xunjia.env'
     values=effective_env(read_env(cfg),prefix,app)
-    if meta and values.get('XUNJIA_AUTH_DEV_LOGIN','0').strip().lower() not in ('0','false'):
-        raise DeployError('MANAGED_DEV_LOGIN_FORBIDDEN')
+    if meta:
+        require_managed_login(values)
     missing=validate_config(values,config_dir=prefix/'config' if meta else cfg.parent)
     if 'XUNJIA_DATABASE_URL' in missing:
         raise DeployError('CONFIG_DATABASE_PASSWORD_MISSING')

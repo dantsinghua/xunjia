@@ -11,9 +11,9 @@ import pytest
 from server.negotiation.chatflow import FlowUnavailable
 from server.negotiation.prices import InvalidFact
 from server.negotiation.reply_render import render_reply_plan
-from test_production_flow import OWNER, desk
-from test_reply_text_repair import reply_case, replies, unchanged_facts
-from test_dify_output_contract_recovery import make_client, http_error, generated_error_carrier
+from tests.cutover.test_production_flow import OWNER, desk
+from tests.cutover.test_reply_text_repair import reply_case, replies, unchanged_facts
+from tests.cutover.test_dify_output_contract_recovery import make_client, http_error, generated_error_carrier
 from tests.negotiation_support import command_basis
 
 

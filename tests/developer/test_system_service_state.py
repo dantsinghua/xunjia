@@ -10,7 +10,7 @@ import manager as deployment
 
 
 @pytest.mark.parametrize('load_state,active_exit,expected', [
-    ('', 0, False),
+    ('', 0, None),
     ('not-found\n', 0, False),
     ('loaded\n', 0, True),
     ('loaded\n', 3, False),
@@ -29,7 +29,11 @@ def test_service_activity_requires_a_loaded_unit(tmp_path, monkeypatch, load_sta
 
     monkeypatch.setattr(deployment.subprocess, 'run', command)
     service = deployment.SystemService('xunjia-agent-synthetic.service', tmp_path)
-    assert service.active() is expected
+    if expected is None:
+        with pytest.raises(deployment.DeployError, match="SERVICE_LOAD_STATE_UNPROVEN"):
+            service.active()
+    else:
+        assert service.active() is expected
     if load_state.strip() != 'loaded':
         assert all(args[1] != 'is-active' for args in calls)
 

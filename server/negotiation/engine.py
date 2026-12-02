@@ -20,7 +20,7 @@ from .slots import collect_candidates, window_reference_gaps
 from .text_roles import numeric_spelling, settlement_literal
 class Engine:
     def __init__(self,service,chatflows,tools,*,aggregation=None,stage_budget_seconds=150,
-                 context_policy_revision='latest_quote_confirmation_v1',workers=None):
+                 workers=None):
         if (type(stage_budget_seconds) not in (int,float) or not math.isfinite(stage_budget_seconds)
                 or not 1<=stage_budget_seconds<=540):
             raise InvalidFact('Chatflow stage budget must be finite and between 1 and 540 seconds')
@@ -28,9 +28,6 @@ class Engine:
         self.client=chatflows;self.tools=tools;self.aggregation=aggregation
         self.stage_budget_seconds=float(stage_budget_seconds)
         self.lease_seconds=math.ceil(stage_budget_seconds)+30
-        if context_policy_revision not in ('latest_quote_confirmation_v1','explicit_anchors_v0'):
-            raise InvalidFact('Unknown context policy revision')
-        self.context_policy_revision=context_policy_revision
         self._reply_cursor=''  # Fair bounded pages even when 50 peers each discuss several bonds.
         self._analysis_cursor='';self._next_retention=0.0
         if workers is not None and (type(workers) is not int or not 1<=workers<=16):raise InvalidFact('Engine workers must be 1..16')
@@ -41,23 +38,13 @@ class Engine:
         self._schedule_lock=threading.Lock()
         self._closing=False
     @staticmethod
-    def _merge_history(context, additions):
-        targets={p['member_id']:p for p in context.get('members',[])}
-        if 'member_id' in context:targets[context['member_id']]=context
-        for mid,messages in additions.items():
-            if mid not in targets:raise InvalidFact('Private history cannot change the stage member scope')
-            target=targets[mid];current={m['message_id']:m for m in target.get('context',[])}
-            current.update({m['message_id']:deepcopy(m) for m in messages})
-            target['context']=sorted(current.values(),key=lambda m:(m['occurred_at'],m['ingest_revision']))
-
-    @staticmethod
     def _analysis_response(result):
-        fields=('schema_version','scopes','unresolved','observations','corrections','tool_requests','history_requests')
+        fields=('schema_version','scopes','unresolved','observations','corrections','tool_requests')
         return {key:deepcopy(result[key]) for key in fields if key in result}
 
     @staticmethod
     def _reply_response(result):
-        fields=('schema_version','action','proposal','trader_view','tool_requests','history_requests')
+        fields=('schema_version','action','proposal','trader_view','tool_requests')
         return {key:deepcopy(result[key]) for key in fields if key in result}
 
     @staticmethod
@@ -94,41 +81,19 @@ class Engine:
             repair_audit['initial_response']=value if method=='analyze' else self._reply_audit_value(value)
             repair_audit['initial_elapsed_ms']=round((time.monotonic()-started)*1000,3)
         return result
-    def _tool_call_complete(self,method,result,histories,executed_tools,finished,on_final,working,repair_audit,started,deadline):
-        result=dict(result);result['_history_context']=deepcopy(histories)
+    def _tool_call_complete(self,method,result,executed_tools,on_final,working,repair_audit,started,deadline):
+        result=dict(result)
         result['_public_tool_results']=deepcopy(executed_tools)
-        if on_final is None:return finished(result)
+        if on_final is None:return result
         baseline,feedback=on_final(result)
         repair_audit['initial_elapsed_ms']=round((time.monotonic()-started)*1000,3)
         # No baseline may be committed unless its first validation
         # completed inside the same model-stage budget.
         if time.monotonic()>=deadline:raise InvalidFact('CHATFLOW_STAGE_DEADLINE_EXCEEDED')
-        if feedback is None:return finished(baseline)
-        return finished(self._repair_once(method,working,baseline,feedback,on_final,repair_audit,deadline))
-    def _tool_call_private_history(self,method,context,working,private,owner,histories,history_requests,used):
-        for request in private:
-            if owner is None or not isinstance(request,dict) or set(request)!={'member_id','message_ids'}:
-                raise InvalidFact('Invalid private history request')
-            mid=request['member_id'];ids=request['message_ids']
-            members={p['member_id'] for p in context.get('members',[])} if method=='analyze' else {context['member_id']}
-            if mid not in members:raise InvalidFact('History member is outside the current stage')
-            if (not isinstance(ids,list) or not 1<=len(ids)<=30 or
-                any(not isinstance(ref,str) or not 1<=len(ref)<=160 for ref in ids) or len(set(ids))!=len(ids)):
-                raise InvalidFact('Private history requires one to thirty unique explicit message IDs')
-            key=(mid,tuple(sorted(ids)))
-            if key in history_requests:raise InvalidFact('Repeated private history request')
-            old={m['message_id'] for m in histories.get(mid,[])}
-            if len(old|set(ids))>30:raise InvalidFact('Private history exceeds thirty anchors for one member')
-            through=context['through_revision'] if method=='analyze' else context['basis']['observed_watermark']
-            rows=self.store.context(owner,mid,anchors=ids,through_revision=through)
-            indexed={m['message_id']:m for m in rows}
-            messages=[indexed[ref] for ref in ids]
-            merged={m['message_id']:m for m in histories.get(mid,[])};merged.update({m['message_id']:m for m in messages})
-            histories[mid]=list(merged.values());history_requests.add(key)
-            self._merge_history(working,{mid:messages})
-            working['history_results'].append({'member_id':mid,'message_ids':list(ids),'messages':messages})
-            used+=1
-        return used
+        if feedback is not None:
+            baseline=self._repair_once(method,working,baseline,feedback,on_final,repair_audit,deadline)
+        baseline['_public_tool_results']=deepcopy(executed_tools)
+        return baseline
     def _tool_call_public_tools(self,working,requests,executed_tools,used):
         for request in requests:
             if not isinstance(request,dict) or set(request)!={'name','arguments'}:raise InvalidFact('Invalid public tool request')
@@ -138,18 +103,9 @@ class Engine:
             working['tool_results'].append(deepcopy(recorded))
             used+=1
         return used
-    def _tool_call(self,method,context,*,owner=None,on_final=None,repair_audit=None):
-        working=deepcopy(context);working['tool_results']=[];working['history_results']=[]
-        working['context_policy_revision']=self.context_policy_revision
+    def _tool_call(self,method,context,*,on_final=None,repair_audit=None):
+        working=deepcopy(context);working['tool_results']=[]
         executed_tools=[]
-        def finished(value):
-            if method=='analyze':
-                value=dict(value)
-                # This record comes only from this worker's actual invocations,
-                # never from a field supplied by the model or a repair reply.
-                value['_public_tool_results']=deepcopy(executed_tools)
-            return value
-        histories={};history_requests=set()
         used=0;started=time.monotonic();deadline=started+self.stage_budget_seconds
         while True:
             remaining=deadline-time.monotonic()
@@ -159,42 +115,13 @@ class Engine:
             if time.monotonic()>=deadline:raise InvalidFact('CHATFLOW_STAGE_DEADLINE_EXCEEDED')
             if not isinstance(result,dict) or result.get('schema_version')!='2.2':raise InvalidFact('Expected V2.2 Chatflow stage result')
             requests=result.get('tool_requests',[])
-            private=result.get('history_requests',[])
-            if requests and private:raise InvalidFact('Use separate public-tool and private-history rounds')
-            if private and self.context_policy_revision=='latest_quote_confirmation_v1':
-                result=self._reference_confirmation(method,context,private,owner)
-                requests=[];private=[]
-            if not requests and not private:
-                return self._tool_call_complete(method,result,histories,executed_tools,finished,
-                                               on_final,working,repair_audit,started,deadline)
-            batch=private or requests
-            if not isinstance(batch,list) or not 1<=len(batch)<=6 or used+len(batch)>6:raise InvalidFact('Chatflow exceeded the shared six-request budget')
-            used=self._tool_call_private_history(method,context,working,private,owner,histories,history_requests,used)
+            if 'history_requests' in result:
+                raise InvalidFact('Private model history requests are not supported')
+            if not requests:
+                return self._tool_call_complete(method,result,executed_tools,on_final,working,repair_audit,started,deadline)
+            if not isinstance(requests,list) or used+len(requests)>6 or set(result)!={'schema_version','tool_requests'}:
+                raise InvalidFact('Invalid intermediate public tool request')
             used=self._tool_call_public_tools(working,requests,executed_tools,used)
-    def _reference_confirmation(self,method,context,private,owner):
-        """A out-of-window reference becomes an explicit confirmation gap, never a history read."""
-        members={p['member_id']:p for p in context.get('members',[])} if method=='analyze' else {context['member_id']:context}
-        if not isinstance(private,list) or not 1<=len(private)<=6:raise InvalidFact('Invalid bounded reference request')
-        for request in private:
-            if (owner is None or not isinstance(request,dict) or set(request)!={'member_id','message_ids'}
-                    or request['member_id'] not in members or not isinstance(request['message_ids'],list)
-                    or not 1<=len(request['message_ids'])<=30
-                    or any(not isinstance(ref,str) or not 1<=len(ref)<=160 for ref in request['message_ids'])):
-                raise InvalidFact('Invalid scoped reference request')
-        if method!='analyze':
-            raise InvalidFact('Current reply contract does not accept legacy history requests')
-        # Record the missing reference without reading older
-        # history or spending another remote model round.
-        mids={request['member_id'] for request in private}
-        scopes={message['message_id']:[mid for mid,p in members.items()
-                if names_bond(message['text'],p.get('bond_code',''))]
-                for message in context['messages']}
-        for message in context['messages']:
-            if message.get('direction')=='in' and not scopes[message['message_id']]:
-                scopes[message['message_id']]=sorted(mids)
-        return {'schema_version':'2.2','scopes':scopes,'unresolved':{},'observations':[
-            {'member_id':mid,'side':'ofr' if members[mid]['our_side']=='BUY' else 'bid',
-             'validation_error':'REFERENCE_CONFIRMATION_REQUIRED'} for mid in sorted(mids)]}
     def _repair_once(self,method,working,baseline,feedback,on_final,repair_audit,deadline):
         """One bounded repair call inside the same stage budget; any failure keeps the baseline."""
         repair_started=time.monotonic()
@@ -487,9 +414,7 @@ class Engine:
         aliases=self._member_aliases(members)
         self._apply_explicit_scopes(snapshot,scopes,unresolved,aliases)
         checked=[]
-        missing_references=set()
-        if self.context_policy_revision=='latest_quote_confirmation_v1':
-            missing_references=set(window_reference_gaps(snapshot,scopes))
+        missing_references=set(window_reference_gaps(snapshot,scopes))
         for observation in observations:
             try:
                 checked.append(self._normalize_one_observation(
@@ -581,8 +506,7 @@ class Engine:
 
     def analyze_thread(self,owner,thread_id,*,force=False):
         if self.client is None:return None
-        job=self.store.claim_analysis(owner,thread_id,aggregation=self.aggregation,force=force,lease_seconds=self.lease_seconds,
-            include_known_outbound_scopes=self.context_policy_revision=='latest_quote_confirmation_v1')
+        job=self.store.claim_analysis(owner,thread_id,aggregation=self.aggregation,force=force,lease_seconds=self.lease_seconds)
         if job is None:return None
         start=time.monotonic()
         snapshot=deepcopy(job['snapshot'])
@@ -611,7 +535,6 @@ class Engine:
                 prepared['_verified_calculations'].extend(subset['_verified_calculations'])
                 return prepared,None
             original=self._analysis_response(result)
-            self._merge_history(job['snapshot'],result['_history_context'])
             # Hydrate explicit correction anchors in the fixed snapshot only;
             # they are not an extra model/tool round or a new intake watermark.
             correction_context=[]
@@ -643,7 +566,7 @@ class Engine:
                 result={'scopes':{m['message_id']:[] for m in snapshot['messages']},
                     'observations':[],'unresolved':{},'_public_tool_results':[]}
                 repair_audit['mode']='NO_ACTIVE_MEMBERS'
-            elif (self.context_policy_revision=='latest_quote_confirmation_v1' and snapshot['messages']
+            elif (snapshot['messages']
                   and set(snapshot.get('known_outbound_scopes',{}))=={m['message_id'] for m in snapshot['messages']}
                   and all(m.get('kind')=='message' and m.get('direction')=='out' and not m.get('historical') and m.get('native_id')
                           and snapshot['known_outbound_scopes'].get(m['message_id'])
@@ -655,11 +578,10 @@ class Engine:
                     'observations':[],'unresolved':{},'_public_tool_results':[]}
                 repair_audit['mode']='KNOWN_OUTBOUND_ONLY'
             else:
-                result=self._tool_call('analyze',snapshot,owner=owner,on_final=final_analysis,repair_audit=repair_audit)
+                result=self._tool_call('analyze',snapshot,on_final=final_analysis,repair_audit=repair_audit)
             saved=self.store.commit_analysis(owner,job['analysis_id'],job['lease_token'],
                 scopes=result['scopes'],observations=result['observations'],unresolved=result['unresolved'],
                 corrections=result.get('corrections'),public_tool_results=result['_public_tool_results'],
-                reconfirm_current_quotes=self.context_policy_revision=='latest_quote_confirmation_v1',
                 repair=repair_audit, calculations=result.get('_verified_calculations'))
         except Exception as exc:
             repair_audit.update(succeeded=False, stage_error=type(exc).__name__+': '+str(exc))
@@ -674,7 +596,7 @@ class Engine:
                 saved=json.loads(row['result_json'])
                 if result is not None:
                     digest=self.store.analysis_digest(result['scopes'],result['observations'],result['unresolved'],
-                        result.get('corrections'),result['_public_tool_results'],self.context_policy_revision=='latest_quote_confirmation_v1')
+                        result.get('corrections'),result['_public_tool_results'])
                     calculations=result.get('_verified_calculations')
                     if saved.get('input_hash')==digest and ('calculation_hash' not in saved or saved['calculation_hash']==json_digest(calculations)):
                         return saved
@@ -785,7 +707,6 @@ class Engine:
         context['handoff_evidence']=self.commands._handoff_evidence(tx,mid,context['quotes'],actual,thread['analyzed_revision'])
         context['analysis_tool_results']=[]
         context['analysis_tool_source']=None
-        context['context_policy_revision']=self.context_policy_revision
         context['reference_confirmation_required']=False
         analysis=tx.execute("SELECT analysis_id,through_revision,snapshot_json,result_json FROM xj2_analysis WHERE thread_id=? AND through_revision=? AND state='COMMITTED'",
             (thread['thread_id'],thread['analyzed_revision'])).fetchone()
@@ -874,6 +795,8 @@ class Engine:
         body.pop('render_plan',None)
         self._validate_reply_canonicalize(context,proposal,body,kind)
         return body
+    REPLY_TERMINAL = frozenset(('DONE','REJECTED','FAILED_REVIEW'))
+
     def _reply_due(self,tx,owner,mid):
         """Cheap gate and latest-inbound check; the full reply context is built only when due."""
         basis=self.commands._basis(tx,owner,mid,True)
@@ -891,14 +814,16 @@ class Engine:
         return basis,gate_kind,request,old and dict(old)
     def _unresolved_messages(self,tx,mid,thread):
         return [Store.message_row(r) for r in tx.execute("SELECT m.* FROM xj2_message m JOIN xj2_scope s ON s.message_id=m.message_id WHERE s.member_id=? AND s.relation IN ('UNRESOLVED','INVALID') AND m.ingest_revision<=? ORDER BY m.ingest_revision DESC LIMIT ?",(mid,thread['analyzed_revision'],self.store.settings.context_messages)).fetchall()]
-    REPLY_TERMINAL=('DONE','REJECTED','FAILED_REVIEW')
-    def _finish_reply_failure(self, tx, owner, mid, basis, job_id, token, attempt, reason, repair=None):
+    def _finish_reply_failure(self, tx, owner, mid, basis, job_id, token, attempt, reason, repair=None, *, expired=False):
         exhausted=attempt>=self.store.settings.reply_max_attempts
         state='FAILED_REVIEW' if exhausted else 'RETRY'
         detail={'error_type':reason,'attempts':attempt}
         if repair is not None:detail['repair']=repair
-        changed=tx.execute("UPDATE xj2_reply_job SET state=?,lease_until=?,result_json=? WHERE job_id=? AND lease_token=? AND state IN ('RUNNING','RETRY')",
-                           (state,self.store.clock()+self.store.settings.retry_delay(attempt),encoded(detail),job_id,token)).rowcount
+        now=self.store.clock()
+        guard="state IN ('RUNNING','RETRY') AND lease_until<=?" if expired else "state='RUNNING' AND lease_until>?"
+        changed=tx.execute("UPDATE xj2_reply_job SET state=?,lease_until=?,result_json=? "
+                           "WHERE job_id=? AND lease_token=? AND attempts=? AND "+guard,
+                           (state,now+self.store.settings.retry_delay(attempt),encoded(detail),job_id,token,attempt,now)).rowcount
         if not changed:return {'state':'STALE_LEASE'}
         if exhausted:
             tx.execute('UPDATE xj2_peer SET send_allowed=0,control_version=control_version+1 WHERE member_id=?',(mid,))
@@ -923,15 +848,23 @@ class Engine:
             if old and old['attempts']>=self.store.settings.reply_max_attempts:
                 # A dead worker cannot waive the retry budget by leaving its last lease expired.
                 return self._finish_reply_failure(tx,owner,mid,basis,old['job_id'],old['lease_token'],
-                                                  old['attempts'],'REPLY_LEASE_EXPIRED')
-            context=self._reply_context(tx,owner,mid,basis)
+                                                  old['attempts'],'REPLY_LEASE_EXPIRED',expired=True)
+            now=self.store.clock()
             token=new_id()
             if old:
+                if old['state'] not in ('RUNNING','RETRY'):return None
                 job_id=old['job_id']
-                tx.execute("UPDATE xj2_reply_job SET state='RUNNING',lease_token=?,lease_until=?,attempts=attempts+1 WHERE job_id=?",(token,self.store.clock()+self.lease_seconds,job_id))
+                claimed=tx.execute("""UPDATE xj2_reply_job SET state='RUNNING',lease_token=?,lease_until=?,attempts=attempts+1
+                    WHERE job_id=? AND state=? AND lease_token=? AND lease_until<=?
+                    AND attempts=? AND attempts<?""",
+                    (token,now+self.lease_seconds,job_id,old['state'],old['lease_token'],now,
+                     old['attempts'],self.store.settings.reply_max_attempts)).rowcount
+                if not claimed:return None
             else:
                 job_id=new_id()
-                tx.execute("INSERT INTO xj2_reply_job(job_id,member_id,request_id,basis_json,state,lease_token,lease_until,attempts,result_json,created_at) VALUES(?,?,?,?,'RUNNING',?,?,1,'{}',?)",(job_id,mid,request,encoded(basis),token,self.store.clock()+self.lease_seconds,self.store.clock()))
+                tx.execute("INSERT INTO xj2_reply_job(job_id,member_id,request_id,basis_json,state,lease_token,lease_until,attempts,result_json,created_at) VALUES(?,?,?,?,'RUNNING',?,?,1,'{}',?)",
+                           (job_id,mid,request,encoded(basis),token,now+self.lease_seconds,now))
+            context=self._reply_context(tx,owner,mid,basis)
         start=time.monotonic()
         repair_audit={'mode':'TEXT_ONLY','claim_attempt':old['attempts']+1 if old else 1,
             'attempted':False,'succeeded':False,'fallback':False,'initial_response':None,
@@ -944,12 +877,10 @@ class Engine:
                         or requested_volume_signature(value.get('proposal'))!=requested_volume_signature(frozen['original'].get('proposal'))):
                     raise InvalidFact('Text repair changed frozen nontext response fields')
                 prepared=deepcopy(value)
-                prepared['_history_context']=deepcopy(frozen['history'])
             else:
-                self._merge_history(context,value['_history_context'])
                 context['tool_results']=deepcopy(value.get('_public_tool_results',[]))
                 original=self._reply_response(value)
-                frozen.update(original=deepcopy(original),history=deepcopy(value['_history_context']))
+                frozen['original']=deepcopy(original)
                 prepared=dict(value)
             if prepared.get('action')!='SEND':return prepared,None
             proposal=prepared.get('proposal');body=error=None
@@ -982,14 +913,22 @@ class Engine:
             feedback={'mode':'TEXT_ONLY','attempt':1,'max_attempts':1,'reason':str(error),
                 'original_response':deepcopy(frozen['original'])} if eligible else None
             return prepared,feedback
+        def finish(tx,result):
+            if repair_audit['succeeded'] and result['state']!='QUEUED':
+                repair_audit['succeeded']=False
+                repair_audit['repair_error']='Validated text was rejected by the final command gate'
+            result['repair']=deepcopy(repair_audit)
+            now=self.store.clock()
+            changed=tx.execute("""UPDATE xj2_reply_job SET state=?,lease_until=?,result_json=?
+                WHERE job_id=? AND state='RUNNING' AND lease_token=? AND lease_until>?""",
+                ('REJECTED' if result['state']=='REJECTED' else 'DONE',now,encoded(result),job_id,token,now)).rowcount
+            if not changed:raise StaleDecision('Reply lease changed before outcome commit')
+            self.store.audit(tx,owner,'reply_stage_result',job_id,{'result':result,'trader_view':self._reply_audit_value(returned.get('trader_view',{})),'elapsed_ms':round((time.monotonic()-start)*1000,3)})
+            return result
+
         try:
-            returned=self._tool_call('decide',context,owner=owner,on_final=final_reply,repair_audit=repair_audit)
+            returned=self._tool_call('decide',context,on_final=final_reply,repair_audit=repair_audit)
             proposal=returned.get('proposal');action=returned.get('action')
-            with self.store.write(owner) as tx:
-                lease=tx.execute('SELECT state,lease_token,lease_until FROM xj2_reply_job WHERE job_id=?',(job_id,)).fetchone()
-                if lease['state']!='RUNNING' or lease['lease_token']!=token or lease['lease_until']<=self.store.clock():
-                    repair_audit['succeeded']=False;repair_audit['stage_error']='STALE_LEASE'
-                    return {'state':'STALE_LEASE','repair':deepcopy(repair_audit)}
             if action in ('WAIT','HANDOFF'):
                 if proposal is not None:raise InvalidFact('WAIT/HANDOFF must not carry a message')
                 with self.store.write(owner) as tx:
@@ -1002,6 +941,7 @@ class Engine:
                             tx.execute('UPDATE xj2_peer SET send_allowed=0,control_version=control_version+1 WHERE member_id=?',(mid,))
                             self.store._cancel_commands(tx,member_id=mid,reason='CHATFLOW_HANDOFF')
                     tx.execute('INSERT INTO xj2_decision(decision_id,member_id,basis_json,state,result_json,created_at) VALUES(?,?,?,?,?,?)',(new_id(),mid,encoded(basis),result['state'],encoded(result),self.store.clock()))
+                    return finish(tx,result)
             else:
                 if action!='SEND':raise InvalidFact('Reply stage must choose SEND, WAIT, or HANDOFF')
                 checked=returned['_checked_proposal']
@@ -1010,17 +950,9 @@ class Engine:
                         raise InvalidFact('Reply proposal changed after complete validation')
                     if checked['error'] is not None:raise checked['error']
                     return deepcopy(checked['body'])
-                result=self.commands.propose(owner,mid,basis=basis,request_id=request,proposal=proposal,
+                return self.commands.propose(owner,mid,basis=basis,request_id=request,proposal=proposal,
                        validator=validated,expires_at=self.store.clock()+self.store.settings.command_ttl_seconds,
-                       reply_job_id=job_id,reply_lease_token=token)
-            if repair_audit['succeeded'] and result['state']!='QUEUED':
-                repair_audit['succeeded']=False
-                repair_audit['repair_error']='Validated text was rejected by the final command gate'
-            result['repair']=deepcopy(repair_audit)
-            with self.store.write(owner) as tx:
-                tx.execute("UPDATE xj2_reply_job SET state=?,lease_until=?,result_json=? WHERE job_id=? AND lease_token=?",('REJECTED' if result['state']=='REJECTED' else 'DONE',self.store.clock(),encoded(result),job_id,token))
-                self.store.audit(tx,owner,'reply_stage_result',job_id,{'result':result,'trader_view':self._reply_audit_value(returned.get('trader_view',{})),'elapsed_ms':round((time.monotonic()-start)*1000,3)})
-            return result
+                       reply_job_id=job_id,reply_lease_token=token,on_result=finish)
         except StaleDecision:
             repair_audit['succeeded']=False;repair_audit['stage_error']='STALE_LEASE'
             return {'state':'STALE_LEASE','repair':deepcopy(repair_audit)}
@@ -1029,10 +961,8 @@ class Engine:
             repair_audit['stage_error']=type(exc).__name__+': '+str(exc)
             attempt=old['attempts']+1 if old else 1
             with self.store.write(owner) as tx:
-                live=tx.execute("SELECT 1 FROM xj2_reply_job WHERE job_id=? AND lease_token=? AND state='RUNNING' AND lease_until>?",
-                                (job_id,token,self.store.clock())).fetchone()
-                if not live:return {'state':'STALE_LEASE','repair':deepcopy(repair_audit)}
                 result=self._finish_reply_failure(tx,owner,mid,basis,job_id,token,attempt,type(exc).__name__,repair_audit)
+            if result['state']=='STALE_LEASE':return {**result,'repair':deepcopy(repair_audit)}
             self.service.diagnostics.record('reply',owner=owner,code='REPLY_'+result['state'],error=exc,entity=job_id)
             return result
         finally:

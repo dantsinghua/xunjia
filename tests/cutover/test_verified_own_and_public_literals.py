@@ -2,8 +2,8 @@
 import pytest
 
 from server.negotiation.prices import InvalidFact
-from test_verified_literal_fact_binding import quantity_context, reply, assert_same_macro, validated
-from test_rendered_reply_plan_revision import with_public
+from tests.cutover.test_verified_literal_fact_binding import quantity_context, reply, assert_same_macro, validated
+from tests.cutover.test_rendered_reply_plan_revision import with_public
 
 
 @pytest.mark.parametrize('side,literal', [('BUY','3.15%收'),('BUY','3.15收'),('SELL','3.15%出')])

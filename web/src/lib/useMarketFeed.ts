@@ -5,7 +5,7 @@ import { authToken, authUserId, requestJson } from './http'
 import { createQuoteClient, type QuoteLinkState } from './quoteClient'
 import type { QuoteDelta, QuoteTransport } from './quoteTypes'
 import { formatYield, shanghaiTime } from './format'
-import { backoffDelay, pageHidden, pollDelay, useVisiblePoll } from './polling'
+import { isDeterministicFailure, pageHidden, pollDelay, useVisiblePoll } from './polling'
 import type { PipelineStat } from '../components/PipelineStats.vue'
 import type { BondRow, QtColumn } from './types'
 
@@ -60,6 +60,7 @@ export function useMarketFeed(options: MarketFeedOptions) {
   const loading = ref(false)
   const feedHint = ref('正在读取公共行情…')
 
+  let blocked = false, connectionRequested = false
   let lastMarketSuccess = 0
   let pageController: AbortController | undefined
   let headController: AbortController | undefined
@@ -88,7 +89,7 @@ export function useMarketFeed(options: MarketFeedOptions) {
       (quoteConfigRevision !== undefined && page.quoteConfigRevision !== quoteConfigRevision)
   }
   async function readPage(more:boolean): Promise<boolean> {
-    if (feedStopped) return false
+    if (feedStopped || blocked || pageHidden()) return false
     const cursor = more ? { before: nextBefore, uni: beforeUni.value } : firstCursor
     const request = ++generation, key = scopeKey()
     if (!more) pendingOffset.value = undefined
@@ -102,9 +103,8 @@ export function useMarketFeed(options: MarketFeedOptions) {
     try {
       const page = await quoteBonds(cursor.before, cursor.uni, controller.signal)
       if (request !== generation || key !== scopeKey() || feedStopped) return false
-      if (!page.ok) { marketFailure(page.hint); return false }
+      if (!page.ok) return marketFailure(page.hint,page)
       if (more && (projectionChanged(page) || projectionReview.value)) return revalidateProjection(page)
-      if (feedTimer) { clearTimeout(feedTimer); feedTimer = null }
       if (more && page.hasMore && !above(cursor,cursorOf(page))) {
         marketFailure('历史行情游标未推进'); return false
       }
@@ -116,6 +116,10 @@ export function useMarketFeed(options: MarketFeedOptions) {
       lastMarketSuccess = Date.now()
       if (!more && scroller.value) { scroller.value.scrollTop = 0; syncViewport() }
       return true
+    } catch (error) {
+      if (request === generation && key === scopeKey() && !controller.signal.aborted && !feedStopped)
+        return marketFailure(error instanceof Error ? error.message : '',error)
+      return false
     } finally { if (request === generation) loading.value = false }
   }
   async function loadMore() {
@@ -172,9 +176,10 @@ export function useMarketFeed(options: MarketFeedOptions) {
     } })
   }
 
-  /* 行身份 = bondUniCode(契约 §1.2),推送 delta.u 也是它;老 mock 里它恰好等于 code,
-     真实源(QB)两者不同,按 code 建索引会让所有推送对不上号。没有 bondUniCode 的老行回落到 code。 */
-  function reindex() { idx.clear(); bonds.value.forEach((b, i) => idx.set(b.bondUniCode ?? b.code, i)) }
+  function reindex() {
+    idx.clear()
+    bonds.value.forEach((bond, i) => { if (bond.bondUniCode) idx.set(bond.bondUniCode, i) })
+  }
 
   /** delta 的缩写字段 → 表格行字段。契约 §2.2 定的缩写,这里是唯一的映射点。 */
   function applyDelta(row: BondRow, d: QuoteDelta): { row: BondRow; chg: Record<string, number> } {
@@ -211,7 +216,7 @@ export function useMarketFeed(options: MarketFeedOptions) {
   }
 
   function onBatch(b: Map<string, QuoteDelta[]>) {
-    if (projectionReview.value || !aggregate()) return
+    if (blocked || pageHidden() || projectionReview.value || !aggregate()) return
     // Public worker deltas are not an owner-scoped combined best. Refresh the
     // server projection instead of overwriting a winning private QT side.
     if (privateCombined.value || clearingFilter()) {
@@ -268,12 +273,12 @@ export function useMarketFeed(options: MarketFeedOptions) {
   let headTimer: ReturnType<typeof setTimeout> | null = null
   let lastHeadSyncAt = 0
   function scheduleHeadSync() {
-    if (headTimer !== null) return
+    if (headTimer !== null || blocked || pageHidden() || feedStopped) return
     const wait = Math.max(HEAD_SYNC_MS, lastHeadSyncAt + HEAD_SYNC_GAP_MS - Date.now())
     headTimer = setTimeout(() => { headTimer = null; void headSync() }, wait)
   }
   async function headSync() {
-    if (headController || loading.value || feedStopped) return
+    if (headController || loading.value || feedStopped || blocked || pageHidden()) return
     lastHeadSyncAt = Date.now()
     const controller = new AbortController()
     headController = controller
@@ -288,9 +293,9 @@ export function useMarketFeed(options: MarketFeedOptions) {
         const started = rowsById(bonds.value, identity)
         const page = await quoteBonds(cursor.before,cursor.uni,controller.signal)
         if (!valid()) return
-        if (!page.ok) { marketFailure(page.hint); return false }
+        if (!page.ok) return marketFailure(page.hint,page)
         if (projectionReview.value || (projectionChanged(page) && (scan || pageIndex.value || scrollTop.value))) {
-          await revalidateProjection(page); return
+          return revalidateProjection(page)
         }
         const incoming = reconcilePage(page,started,!scan && !pageIndex.value && !scrollTop.value)
         if ((page.emptyReason || !page.total) && (pageIndex.value || scrollTop.value)) {
@@ -330,9 +335,9 @@ export function useMarketFeed(options: MarketFeedOptions) {
           const started = rowsById(bonds.value, identity)
           const response = await api.resolveBonds(selected,controller.signal)
           if (!valid()) return
-          if (!response.ok) { marketFailure(response.hint); return false }
+          if (!response.ok) return marketFailure(response.hint,response)
           if (response.privateCombined !== undefined && projectionChanged(response)) {
-            await revalidateProjection(); return
+            return revalidateProjection()
           }
           const wanted = new Set(visible.map(identity))
           const updates = rowsById(response.data, identity)
@@ -345,7 +350,7 @@ export function useMarketFeed(options: MarketFeedOptions) {
       }
       lastMarketSuccess = Date.now()
       await refreshBusiness()
-    } catch (e) { if (valid()) { marketFailure(e instanceof Error ? e.message : ''); return false } }
+    } catch (e) { if (valid()) return marketFailure(e instanceof Error ? e.message : '',e) }
     finally { if (headController === controller) headController = undefined }
   }
   function identity(row: BondRow) { return quoteRowId(row, qt()) }
@@ -417,20 +422,21 @@ export function useMarketFeed(options: MarketFeedOptions) {
     // A worker pull can already be in flight for this port when the revision changes.
     if (quote) {
       quote.dispose()
-      quote = newQuoteClient()
+      quote = blocked ? null : newQuoteClient()
     }
     qtColumns.value = []; sourceNotice.value = ''
     onProjectionInvalidated()
   }
   function subscribeFeed() {
     unsub?.(); unsub = null
-    if (!quote || feedStopped || projectionReview.value) return
+    if (!quote || blocked || feedStopped || projectionReview.value) return
     const epoch = feedEpoch, key = scopeKey()
     unsub = quote.subscribe(groups(), batch => {
       if (epoch === feedEpoch && key === scopeKey()) onBatch(batch)
     })
   }
   async function revalidateProjection(metadata?:MarketPage): Promise<boolean> {
+    if (feedStopped || blocked || pageHidden()) return false
     const request = ++generation, key = scopeKey()
     headController?.abort(); headController = undefined
     pageController?.abort()
@@ -450,14 +456,15 @@ export function useMarketFeed(options: MarketFeedOptions) {
     try {
       const page = metadata ?? await quoteBonds(0,0,controller.signal)
       if (!valid()) return false
-      if (!page.ok) throw new Error(page.hint || '行情配置读取失败')
+      if (!page.ok) return marketFailure(page.hint || '行情配置读取失败',page)
       const visible = new Map<string,BondRow>()
       for (let i=0; i<review.ids.length && !page.emptyReason; i+=PAGE) {
         const ids = review.ids.slice(i,i+PAGE)
         const selection = rowSelection(ids)
         const result = await api.resolveBonds(selection,controller.signal)
         if (!valid()) return false
-        if (!result.ok || result.privateCombined !== page.privateCombined || result.quoteConfigRevision !== page.quoteConfigRevision)
+        if (!result.ok) return marketFailure(result.hint || '行情权限核对失败',result)
+        if (result.privateCombined !== page.privateCombined || result.quoteConfigRevision !== page.quoteConfigRevision)
           throw new Error(result.hint || '行情权限尚未核对完成')
         for (const row of result.data) if (hasRealName(row) && ids.includes(identity(row))) visible.set(identity(row),row)
       }
@@ -481,7 +488,7 @@ export function useMarketFeed(options: MarketFeedOptions) {
       await refreshBusiness()
       return valid()
     } catch (e) {
-      if (valid()) marketFailure(e instanceof Error ? e.message : '')
+      if (valid()) return marketFailure(e instanceof Error ? e.message : '',e)
       return false
     } finally { if (valid()) loading.value = false }
   }
@@ -496,32 +503,33 @@ export function useMarketFeed(options: MarketFeedOptions) {
       issuer:current.issuer, issuerRating:current.issuerRating, implied:current.implied, tags:current.tags,
       nature:current.nature, industry:current.industry, prov:current.prov }
   }
-  function marketFailure(hint?: string) {
+  function marketFailure(hint?: string, cause?: unknown): false {
+    if (isDeterministicFailure(cause)) {
+      blocked = true
+      if (headTimer) { clearTimeout(headTimer); headTimer = null }
+      marketPoll.reschedule()
+      // A revoked or invalid projection cannot continue to show cached private rows.
+      generation++; pageController?.abort(); headController?.abort()
+      headController = undefined; loading.value = false
+      invalidateProjection()
+      resetMarketPages(); clearSel()
+      feedHint.value = (hint || '行情请求被拒绝') + '。已暂停补拉，请核对身份或筛选后重新读取。'
+      return false
+    }
     const last = lastMarketSuccess ? `；最近成功读取 ${shanghaiTime(new Date(lastMarketSuccess))}` : ''
     feedHint.value = `行情已过期：${hint || '刷新失败，保留上次成功内容'}${last}`
+    return false
   }
   async function refreshLatest() { await loadFirst() }
   // 后台标签暂停补拉,回到前台立即补一次。
   // 实时推送在线且本视图由推送驱动时只做兜底补拉,与机器人监控一致;私有 QT 合并报价不走推送,仍按 3 秒。
   const pushLive = computed(() => feedLink.value?.connected === true && aggregate() && !privateCombined.value)
-  const marketPoll = useVisiblePoll(() => headSync(), () => pollDelay(MARKET_CADENCE, { hidden: pageHidden(), live: pushLive.value }))
+  const marketPoll = useVisiblePoll(() => headSync(), () => pollDelay(MARKET_CADENCE, { hidden: pageHidden(), live: pushLive.value, active: !blocked }))
   watch(pushLive, () => marketPoll.reschedule())
 
-  let feedTimer: ReturnType<typeof setTimeout> | null = null
   let feedStopped = false
-  let feedRetries = 0
   /** 首屏只接受正式公共行情；未配置显示服务端空态，不补示例券。 */
   async function loadFirst(): Promise<boolean> { return readPage(false) }
-  function scheduleFeedRetry() {
-    if (feedStopped || feedTimer) return
-    feedTimer = setTimeout(async () => {
-      feedTimer = null
-      if (feedStopped) return
-      if (await loadFirst()) feedRetries = 0
-      else scheduleFeedRetry()
-    }, backoffDelay(feedRetries++, { baseMs: 1000, maxMs: 30000 }))
-  }
-
   function quoteBonds(before: number, uni: number | string = 0, signal?: AbortSignal) {
     const filter = filterSpec()
     return api.bonds(before, PAGE, filter.groups, filter.channel, filter.broker, uni, filter, signal)
@@ -531,7 +539,6 @@ export function useMarketFeed(options: MarketFeedOptions) {
     privateCombined.value = r.privateCombined === true
     quoteConfigRevision = r.quoteConfigRevision
     sourceNotice.value = r.sourceNotice || ''
-    if (qt() && r.qtStatus?.state === 'input_error') sourceNotice.value += ' 接入日志异常，当前仅显示已保存记录。'
 
   }
   function resetMarketPages() {
@@ -548,6 +555,7 @@ export function useMarketFeed(options: MarketFeedOptions) {
       subscribeFeed()
     }
     applyPageMetadata(r)
+    if (connectionRequested && !quote) connect()
     if (r.emptyReason && (mode === 'replace' || !r.total)) {
       resetMarketPages()
       channelNote.value = r.emptyReason
@@ -577,6 +585,7 @@ export function useMarketFeed(options: MarketFeedOptions) {
 
   /** 筛选或账号范围变化:作废在途请求与全部分页状态,由页面安排重新读取。 */
   function resetScope() {
+    blocked = false; marketPoll.reschedule()
     generation++; feedEpoch++; projectionReview.value = null; pendingOffset.value = undefined; loading.value = false
     pageController?.abort(); headController?.abort()
     headController = undefined
@@ -594,11 +603,13 @@ export function useMarketFeed(options: MarketFeedOptions) {
     quote.dispose()
     quote = newQuoteClient()
   }
-  function connect() { quote = newQuoteClient(); subscribeFeed() }
+  function connect() {
+    connectionRequested = true
+    if (!blocked && !pageHidden() && !feedStopped && !quote) { quote = newQuoteClient(); subscribeFeed() }
+  }
   function startPolling() { marketPoll.start() }
   function stop() {
     feedStopped = true; generation++; pageController?.abort(); headController?.abort(); marketPoll.stop()
-    if (feedTimer) clearTimeout(feedTimer)
     unsub?.(); quote?.dispose()
     if (headTimer) clearTimeout(headTimer)
   }
@@ -607,7 +618,7 @@ export function useMarketFeed(options: MarketFeedOptions) {
     PAGE, bonds, total, hasMore, loading, feedHint, channelNote, qtColumns, privateCombined, sourceNotice, pageIndex, beforeUni,
     projectionReview, feedLink, liveHint, stat,
     readPage, loadMore, loadFirst, refreshLatest, onScroll, headSync, scheduleHeadSync, revalidateProjection, takePage, updateAnchored,
-    onBatch, applyDelta, subscribeFeed, scheduleFeedRetry, resetScope, renewClient, connect, startPolling, stop,
+    onBatch, applyDelta, subscribeFeed, resetScope, renewClient, connect, startPolling, stop,
     isStopped: () => feedStopped, currentGeneration: () => generation, currentEpoch: () => feedEpoch,
     pageSignal: () => pageController?.signal,
   }

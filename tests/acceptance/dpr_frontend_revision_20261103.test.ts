@@ -15,11 +15,11 @@ console.warn=()=>{};
 const response=(data:any)=>new Response(JSON.stringify(data),{status:200});
 const base={code:'DPR.IB',name:'合成券',bondUniCode:'uni-dpr',flowId:10,status:'待询价',tags:[],ob:2.0,oo:2.1,obs:'public',oos:'public',ib:'—',io:'—'};
 const setup=()=>{const scope=effectScope();scopes.push(scope);return scope.run(()=>(Quote as any).setup({}, {expose(){},emit(){}}));};
-const frame=(row:any=base,revision='same-revision')=>({ok:true,data:[row],total:150,hasMore:true,nextBefore:10,nextUni:77,privateCombined:false,quoteConfigRevision:revision});
+const frame=(row:any=base,revision='same-revision')=>({ok:true,data:[row],total:150,hasMore:true,nextBefore:10,nextUni:77,source:'public',privateCombined:false,quoteConfigRevision:revision});
 afterEach(()=>{for(const scope of scopes.splice(0))scope.stop();for(const id of timers.splice(0))clearTimeout(id);clearImState()});
 
 for(const privateCombined of [false,true])test('DPR06 actual API normalizers preserve quoteConfigRevision with privateCombined='+privateCombined,async()=>{
-  globalThis.fetch=async()=>response({...frame(),privateCombined});
+  globalThis.fetch=async()=>response({...frame(),source:privateCombined?'public_with_private_qt':'public',privateCombined});
   const listed:any=await api.bonds(0,50);
   const resolved:any=await api.resolveBonds({windcodes:[base.code]});
   for(const value of [listed,resolved]){

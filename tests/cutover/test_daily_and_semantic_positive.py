@@ -8,7 +8,7 @@ from server.auth import AuthConfig
 from server.negotiation.settings import Aggregation
 from server.negotiation.reply_render import render_reply_plan
 from server.reference_data import ReferenceSnapshot
-from test_production_flow import Clock, FakeFlows, FakeNative, OWNER, User, confirm, desk, draft, item, raw
+from tests.cutover.test_production_flow import Clock, FakeFlows, FakeNative, OWNER, User, confirm, desk, draft, item, raw
 from test_acceptance_contract import current, observation, parser, setup_groups
 
 
@@ -27,7 +27,7 @@ def test_rollover_asks_every_counterparty_and_updates_only_bp_boundary(tmp_path,
                         "valuation_date": self.day, "aliases": []}])
     reference, clock, flows, transport = Reference(), Clock(), FakeFlows(), FakeNative()
     app = create_app(submission_guard=lambda _owner: None, database_url="sqlite:///" + str(tmp_path / "daily.db"),
-        auth_config=AuthConfig(sso_secret="synthetic-sso", session_secret="synthetic-session-at-least-32-characters", clock=clock),
+        auth_config=AuthConfig(sso_secret="synthetic-sso", session_secret="synthetic-session-at-least-32-characters", clock=clock, state_dir=str(tmp_path / "state")),
         enable_background=False, chatflows=flows, transport=transport,
         aggregation=Aggregation(0, 0, 1000, "synthetic-fixture-only"),
         reference_provider=reference, calendar=reference)

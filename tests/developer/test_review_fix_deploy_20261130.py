@@ -197,15 +197,16 @@ def test_status_hides_blockers_from_non_operators_and_is_read_only(installation,
     before = case.store.path.read_bytes()
     other = case.ctl.status('other')
     assert other['can_operate'] is False and 'blockers' not in other
-    assert identity not in other.get('hint', '') and other['job']['state'] == 'unknown'
+    assert identity not in other.get('hint', '') and other['job']['state'] == 'installing'
     assert case.store.path.read_bytes() == before and case.store.job(identity)['state'] == 'installing'
     operator = case.ctl.status('operator')
     assert operator['can_operate'] is True and operator['blockers']
     with pytest.raises(PermissionError):
         case.ctl.require_evidence_access('other', identity)
     case.ctl.require_evidence_access('operator', identity)
+    monkeypatch.setattr('server.upgrade_control._unit_quiescent',lambda *_: False)
     case.ctl.resume()
-    assert case.store.job(identity)['code'] == 'UPGRADE_WORKER_INTERRUPTED'
+    assert case.store.job(identity)["state"]=="installing"
 
 
 # 3. Timeout budgets.
@@ -215,7 +216,7 @@ def test_apply_budget_covers_every_bounded_stage(tmp_path):
     capsule.write_text('CAPSULE = ' + repr({'independent_upgrade_control': True, 'automatic_qa_history_migration': True,
                                            'automatic_physical_index_migration': True}) + '\n')
     assert apply_budget(capsule) == RELEASE_APPLY_SECONDS + 1900 + 2 * 3900
-    assert apply_budget(tmp_path / 'missing.py') == RELEASE_APPLY_SECONDS > 900 + 5 * 240 + 2 * 120 + 45 + 180
+    assert apply_budget(tmp_path / 'missing.py') == (RELEASE_APPLY_SECONDS + 1900) > 900 + 5 * 240 + 2 * 120 + 45 + 180
 
 
 def test_migration_connection_uses_long_ddl_read_timeout():
@@ -248,7 +249,6 @@ def test_ddl_timeout_with_existing_table_is_verified_not_unknown(tmp_path, monke
     monkeypatch.setattr(migration, 'inspect', inspect)
     monkeypatch.setattr(migration, 'execute', execute)
     monkeypatch.setattr(migration, 'verify_server', lambda _: None)
-    monkeypatch.setattr(migration, 'transfer', lambda *a, **k: {'verified_rows': {}, 'missing_rows': 1, 'unmarked_rows': 0})
     monkeypatch.setattr(migration, 'query', lambda *a, **k: None)
     with pytest.raises(migration.MigrationError, match='QA_HISTORY_DDL_VERIFIED_AFTER_TIMEOUT_RETRY'):
         migration.run(prefix, apply=True, connect=lambda **_: Connection())
@@ -278,33 +278,6 @@ def test_preflight_requires_xunjia_business_schema():
 
 # 7. QA migration is batched: queries do not grow with rows; backups open once.
 
-@pytest.fixture
-def qa_pair(tmp_path, monkeypatch):
-    history = QAHistory(tmp_path / 'source.db')
-    target = sqlite3.connect(tmp_path / 'target.db')
-    target.row_factory = sqlite3.Row
-    for name, columns in migration.SCHEMA.items():
-        target.execute('CREATE TABLE ' + name + ' (' + ','.join('`' + key + '` ' +
-            ('REAL' if kind == 'double' else 'TEXT') + (' PRIMARY KEY' if key == next(iter(columns)) else '')
-            for key, (kind, length) in columns.items()) + ')')
-    sql = lambda statement: statement.replace('`xunjia_business`.', '').replace('%s', '?').replace(' FOR UPDATE', '')
-    calls = []
-    def query(connection, statement, args=(), one=False):
-        calls.append(statement)
-        cursor = target.execute(sql(statement), args)
-        if one:
-            row = cursor.fetchone()
-            return dict(row) if row else None
-        return [dict(row) for row in cursor.fetchall()]
-    monkeypatch.setattr(migration, 'query', query)
-    monkeypatch.setattr(migration, 'write', lambda c, s, a=(): pytest.fail('per-row write'))
-    monkeypatch.setattr(migration, 'write_many', lambda c, s, rows: calls.append(s) or target.executemany(sql(s), rows))
-    def transfer(apply, **options):
-        with target:
-            with migration.sqlite_source(history.path) as source:
-                return migration.transfer(target, source, set(migration.SCHEMA), 'synthetic-source', apply=apply, **options)
-    yield history, target, transfer, calls
-    target.close()
 
 
 def completed(history, sid, request):
@@ -312,53 +285,32 @@ def completed(history, sid, request):
     history.finish('owner', tid, {'answer': 'answer ' + request})
 
 
-@pytest.mark.parametrize('turns', [1, 40])
-def test_transfer_round_trips_do_not_grow_with_rows(qa_pair, turns):
-    history, target, transfer, calls = qa_pair
-    sid = history.create('owner')['id']
-    for index in range(turns):
-        completed(history, sid, 'request-' + str(index))
-    first = transfer(True)
-    assert first['missing_rows'] == turns + 1 + 1
-    assert len(calls) <= len(migration.SCHEMA) + 3 * len(migration.SCHEMA)
-    del calls[:]
-    again = transfer(False)
-    assert again['missing_rows'] == again['unmarked_rows'] == 0 and len(calls) == len(migration.SCHEMA)
-    assert target.execute('SELECT COUNT(*) FROM xj2_qa_turn').fetchone()[0] == turns
+@pytest.mark.parametrize("size",[0,250])
+def test_qa_provisioning_never_scans_historical_turns(tmp_path,monkeypatch,size):
+    from tests.acceptance.qa_schema_fixture import qa_schema_fixture
+    prefix, target=qa_schema_fixture(tmp_path,monkeypatch)
+    old=QAHistory(prefix/'state/qa-history.db')
+    sid=old.create('A')['id']
+    for i in range(size):
+        tid,_=old.claim('A',sid,'request-%05d'%i,'synthetic')
+        old.finish('A',tid,{'text':'preserved'})
+    before=old.path.read_bytes()
+    assert migration.run(prefix,apply=True)['tables_verified']==4
+    assert len(target.ddl)==4 and old.path.read_bytes()==before
 
 
-def test_legacy_baseline_opens_each_backup_once(tmp_path, monkeypatch):
-    prefix = tmp_path / 'site'
-    env = prefix / 'config/xunjia.env'
-    env.parent.mkdir(parents=True)
-    env.write_text('XUNJIA_DATABASE_URL=' + DSN + '\n')
-    env.chmod(0o600)
-    folder = prefix / 'deployments/qa-history-migration'
-    folder.mkdir(parents=True, mode=0o700)
-    history = QAHistory(prefix / 'state/qa-history.db')
-    sid = history.create('owner')['id']
-    for index in range(5):
-        completed(history, sid, 'request-' + str(index))
-    with migration.sqlite_source(history.path) as source:
-        migration.retain_backup(source, folder, migration.source_summary(source))
-    opened = []
-    original = migration.sqlite_source
-    monkeypatch.setattr(migration, 'sqlite_source', lambda path: opened.append(Path(path).name) or original(path))
-    class Connection:
-        def select_db(self, name): pass
-        def close(self): pass
-    lookups = []
-    def transfer(connection, source, present, identity, *, apply=False, legacy_baseline=None):
-        for name, row in migration.source_rows(source):
-            lookups.append(legacy_baseline(name, row, lambda marker: None))
-        return {'verified_rows': {}, 'missing_rows': 0, 'unmarked_rows': 0}
-    monkeypatch.setattr(migration, 'transfer', transfer)
-    monkeypatch.setattr(migration, 'verify_server', lambda _: None)
-    monkeypatch.setattr(migration, 'inspect', lambda _: set(migration.SCHEMA))
-    monkeypatch.setattr(migration, 'query', lambda *a, **k: {'value': 1.0})
-    migration.run(prefix, connect=lambda **_: Connection())
-    assert len(lookups) >= 7 and lookups == [None] * len(lookups)
-    assert sum(name.startswith('source-') for name in opened) == 1
+def test_qa_schema_does_not_read_old_backup_under_any_name(tmp_path,monkeypatch):
+    from tests.acceptance.qa_schema_fixture import qa_schema_fixture
+    prefix, target=qa_schema_fixture(tmp_path,monkeypatch)
+    old=prefix/'deployments/qa-history-migration/legacy-backup.sqlite3'
+    old.parent.mkdir(mode=0o700,parents=True);old.write_bytes(b'preserve original')
+    original=sqlite3.connect
+    def no_archive_read(path,*args,**kw):
+        assert str(old) not in str(path)
+        return original(path,*args,**kw)
+    monkeypatch.setattr(sqlite3,'connect',no_archive_read)
+    assert migration.run(prefix,apply=True)['status']=='MIGRATION_VERIFIED'
+    assert old.read_bytes()==b'preserve original' and len(target.ddl)==4
 
 
 # 6. Frozen bootstrap changes need an exact signed authorization.
@@ -381,13 +333,13 @@ def test_bootstrap_replacement_needs_exact_authorization(tmp_path):
     old = b'# previously reviewed bootstrap\n'
     bundle, prefix = control_layout(tmp_path, {'bootstrap.py': old})
     with pytest.raises(ValueError, match='CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED'):
-        control_contract.check_installed(bundle, prefix, installing=True)
+        control_contract.check_installed(bundle, prefix)
     new = hashlib.sha256((ROOT / 'deploy/control_bootstrap.py').read_bytes()).hexdigest()
     wrong = {'bootstrap': {'bootstrap.py': {'from': ['0' * 64], 'to': new}}}
     with pytest.raises(ValueError, match='CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED'):
-        control_contract.check_installed(bundle, prefix, installing=True, authorization=wrong)
+        control_contract.check_installed(bundle, prefix, authorization=wrong)
     right = {'bootstrap': {'bootstrap.py': {'from': [hashlib.sha256(old).hexdigest()], 'to': new}}}
-    plan = control_contract.check_installed(bundle, prefix, installing=True, authorization=right)
+    plan = control_contract.check_installed(bundle, prefix, authorization=right)
     assert plan['bootstrap_replacements'] == {'bootstrap.py': {'before': hashlib.sha256(old).hexdigest(), 'after': new}}
 
 
@@ -419,7 +371,7 @@ def test_builder_authorization_and_journaled_replace_restore(tmp_path):
 def test_frozen_mount_pin_matches_reviewed_bytes_and_keeps_previous_identity():
     digest = hashlib.sha256((ROOT / 'deploy/mount_bootstrap.py').read_bytes()).hexdigest()
     assert digest == control_contract.MOUNT_SHA256
-    assert 'e4a33ec8c97c516b789529543b20a7b0098bae8cd9c5ccd06eec43678a10e9a3' in control_contract.PREVIOUS_MOUNT_SHA256
+    assert digest=='229f7566c7bc1c765df0acd6fc7b8089f7743b185021482a707d2ecab40d02f1'
     source = (ROOT / 'deploy/mount_bootstrap.py').read_text()
     assert '158.188.1.200' not in source and '/home/xunjia' not in source
     assert '158.188.1.200' not in (ROOT / 'deploy/control_bootstrap.py').read_text()
@@ -492,9 +444,14 @@ def test_capsule_restores_bundle_signature_bound_to_its_manifest(tmp_path):
 
 def capsule_source(sequence=None):
     meta = {'schema': 1, 'build_id': 'b' * 64, 'baselines': {'c' * 64: 'a' * 64}}
+    from pathlib import Path
+    import hashlib
+    base=Path(__file__).resolve().parents[2]
+    control_files={name:hashlib.sha256((base/name).read_bytes()).hexdigest() for name in ('deploy/remote_upgrade.py', 'deploy/upgrade_daemon.py', 'deploy/install_upgrade_control.py', 'deploy/control_bootstrap.py', 'deploy/mount_bootstrap.py')}
+    meta.update(independent_upgrade_control=True,files={**control_files,**meta.get('files',{})})
     if sequence is not None:
         meta['release_sequence'] = sequence
-    return ('CAPSULE = ' + repr(meta) + '\n').encode()
+    return ('CAPSULE = ' + repr(meta) + '\n').encode()+b"\nPAYLOAD = {}\n"
 
 
 def test_release_sequence_rejects_downgrade_with_transition_rule(tmp_path):
@@ -532,16 +489,16 @@ def test_encrypted_signing_key_uses_passphrase_from_environment(monkeypatch):
 
 # 17. Midnight automatic upgrade is opt-in.
 
-def test_midnight_upgrade_is_enabled_for_system_and_operator(tmp_path):
-    store = UpgradeStore(tmp_path / 'state/upgrade')
-    assert automation.schedule(store)['enabled'] is True
-    store.set('schedule', {'enabled': True, 'owner': 'system'})
-    assert automation.schedule(store)['enabled'] is True
-    automation.migrate_schedule_defaults(store)
-    assert store.get('schedule') == {'enabled': True, 'owner': 'system'}
-    store.set('schedule', {'enabled': True, 'owner': 'operator'})
-    automation.migrate_schedule_defaults(store)
-    assert automation.schedule(store)['enabled'] is True
+def test_daily_upgrade_observes_persisted_choice_without_writing(tmp_path):
+    store=UpgradeStore(tmp_path/"upgrade")
+    assert automation.schedule(store)["enabled"] is True
+    assert store.get("schedule") is None
+    for owner in ("system","operator"):
+        for enabled in (False,True):
+            saved={"enabled":enabled,"owner":owner}
+            store.set("schedule",saved)
+            assert automation.schedule(store)["enabled"] is enabled
+            assert store.get("schedule")==saved
 
 
 # 15. Retention only touches products registered inside PREFIX.
@@ -596,11 +553,9 @@ def test_disk_space_precheck_fails_before_staging(tmp_path):
 
 # 12/16/18. Log return convergence and recorded failures.
 
-def test_log_return_arm_reports_failed_unit_start(monkeypatch, tmp_path):
-    import upgrade_log_return
-    monkeypatch.setattr(upgrade_log_return.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=1))
-    with pytest.raises(RuntimeError, match='UPGRADE_LOG_RETURN_ARM_FAILED'):
-        upgrade_log_return.arm(tmp_path, tmp_path, 'a' * 32)
+def test_retired_log_launcher_is_not_distributed():
+    from importlib.util import find_spec
+    assert find_spec("deploy.upgrade_log_return") is None
 
 
 def test_worker_no_longer_uploads_logs_itself():

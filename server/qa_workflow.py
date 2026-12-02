@@ -22,6 +22,8 @@ import threading
 import time
 from deploy.dify_config import can_manage, check_target, paired_key, service_url as _url, target_permitted
 from .db import sqlite_rows
+from .qa_conditions import bond_keyword, broker_matches, parse_conditions
+from .qa_quote_selection import CLEARING, requested_clearings, select_quotes
 from .upgrade_config_io import atomic_stream, config_write_lock, read_private_json
 import urllib.error
 import urllib.request
@@ -163,6 +165,7 @@ class QAWorkflow:
                     nonce TEXT PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL,
                     used INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0,
                     receipt TEXT NOT NULL DEFAULT '', facts TEXT NOT NULL DEFAULT '{}')''')
+            db.execute('CREATE TABLE IF NOT EXISTS qa_run_settlement(nonce TEXT PRIMARY KEY, question TEXT NOT NULL)')
             db.execute('''CREATE TABLE IF NOT EXISTS qa_run_archive(
                     nonce TEXT PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL,
                     used INTEGER NOT NULL, closed INTEGER NOT NULL,
@@ -181,11 +184,11 @@ class QAWorkflow:
     def _sign(payload, secret):
         return hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
 
-    def _capability(self, owner, config):
+    def _capability(self, owner, config, question=''):
         nonce = secrets.token_hex(24)
         expires = int(self.clock()) + CAPABILITY_TTL
         payload = base64.urlsafe_b64encode(json.dumps({'nonce': nonce, 'exp': expires,
-            'owner': hashlib.sha256(owner.encode()).hexdigest()}, separators=(',', ':')).encode()).decode().rstrip('=')
+            'owner': hashlib.sha256(owner.encode()).hexdigest(), 'revision':config['revision']}, separators=(',', ':')).encode()).decode().rstrip('=')
         with self._db() as db:
             db.execute('BEGIN IMMEDIATE')
             # Move the complete raw row atomically before retiring its expired
@@ -199,8 +202,11 @@ class QAWorkflow:
                         raise WorkflowError('QA_ARCHIVE_CONFLICT')
                     if prior is None:
                         db.execute('INSERT INTO qa_run_archive(nonce,owner,expires,used,closed,receipt,facts) VALUES(?,?,?,?,?,?,?)',tuple(row))
+                db.execute('DELETE FROM qa_run_settlement WHERE nonce=?',(row['nonce'],))
                 db.execute('DELETE FROM qa_run WHERE nonce=?',(row['nonce'],))
             db.execute('INSERT INTO qa_run(nonce,owner,expires) VALUES(?,?,?)', (nonce, owner, expires))
+            if CLEARING.search(question) or parse_conditions(question).active:
+                db.execute('INSERT INTO qa_run_settlement(nonce,question) VALUES(?,?)',(nonce,question))
         return nonce, payload + '.' + self._sign(payload, config['capability_secret'])
 
     def _verify(self, token):
@@ -208,8 +214,7 @@ class QAWorkflow:
         try:
             payload, signature = token.split('.')
             config = self._load()
-            # A previously issued read capability keeps its own expiry. Enforce any
-            # explicit destination revocation without requiring legacy runs to carry URLs.
+            # The grant is bound to the exact saved workflow configuration.
             for field,setting,api in (('base_url','XUNJIA_DIFY_ALLOWED_BASES',True),
                                       ('tool_base_url','XUNJIA_QA_ALLOWED_TOOL_BASES',False)):
                 if os.environ.get(setting) and not target_permitted(config.get(field),os.environ,api=api):
@@ -217,8 +222,10 @@ class QAWorkflow:
             if not config['enabled'] or not hmac.compare_digest(signature, self._sign(payload, config['capability_secret'])):
                 raise ValueError
             value = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
-            if value['exp'] <= self.clock():raise ValueError
-            with self._db() as db:run = db.execute('SELECT * FROM qa_run WHERE nonce=?', (value['nonce'],)).fetchone()
+            if value['exp'] <= self.clock() or value['revision']!=config['revision']:raise ValueError
+            with self._db() as db:
+                run = db.execute('SELECT r.*,COALESCE(s.question,\'\') AS settlement_question FROM qa_run r '
+                                 'LEFT JOIN qa_run_settlement s USING(nonce) WHERE r.nonce=?', (value['nonce'],)).fetchone()
             if run is None or run['closed'] or run['expires'] != value['exp'] or value['owner'] != hashlib.sha256(run['owner'].encode()).hexdigest():
                 raise ValueError
             return dict(run)
@@ -232,34 +239,58 @@ class QAWorkflow:
         action, queries = body['action'], body['queries']
         if not isinstance(queries, list) or len(queries) > 10 or any(not isinstance(q, str) or not 1 <= len(q.strip()) <= 80 for q in queries):
             raise ValueError('每次最多查询10个明确债券关键词')
-        if action != 'smalltalk' and not queries:raise ValueError('行情查询须提供债券关键词')
+        question = run['settlement_question']
+        conditions = parse_conditions(question)
+        if action != 'smalltalk' and not queries and not conditions.active:
+            raise ValueError('行情查询须提供债券关键词')
         if action == 'smalltalk' and queries:raise ValueError('闲聊不能附带行情查询')
+        if conditions.active:
+            # Older published intent workflows can classify an instrument-free
+            # market filter as smalltalk. The user's signed query defines its scope.
+            subject = bond_keyword(question)
+            keywords = [bond_keyword(q) for q in queries]
+            queries = list(dict.fromkeys(k for k in keywords if k and k.casefold() in subject.casefold())) or [subject]
+            if action == 'smalltalk':
+                action = 'latest' if '最新' in question else 'best'
         cost = max(1, len(queries))
         with self._db() as db:
             updated = db.execute('UPDATE qa_run SET used=used+? WHERE nonce=? AND used+?<=10 AND closed=0 AND expires>?',
                                  (cost, run['nonce'], cost, self.clock()))
             if updated.rowcount != 1:raise WorkflowError('QA_QUERY_BUDGET_EXHAUSTED')
-        now = self.clock()
-        if not _MARKET_READERS.acquire(timeout=10):raise WorkflowError('QA_MARKET_BUSY')
-        try:groups = self._market_groups(run['owner'], queries, action, now)
-        finally:_MARKET_READERS.release()
+        facts = self.market_facts(run['owner'], queries, action, question)
         receipt = secrets.token_hex(24)
-        facts = {'action': action, 'as_of': datetime.fromtimestamp(now, ZONE).isoformat(), 'groups': groups}
         with self._db() as db:
             updated = db.execute('UPDATE qa_run SET receipt=?,facts=? WHERE nonce=? AND closed=0 AND expires>?',
                 (receipt, json.dumps(facts, ensure_ascii=False, allow_nan=False), run['nonce'], self.clock()))
             if updated.rowcount != 1:raise WorkflowError('QA_CAPABILITY_EXPIRED')
         return {'ok': True, 'receipt_id': receipt, 'data': facts}
 
-    def _market_groups(self, owner, queries, action, now):
+    def market_facts(self, owner, queries, action, question):
+        now = self.clock()
+        if not _MARKET_READERS.acquire(timeout=10):
+            raise WorkflowError('QA_MARKET_BUSY')
+        try:
+            groups = self._market_groups(owner, queries, action, now, question)
+        finally:
+            _MARKET_READERS.release()
+        return {'action': action, 'as_of': datetime.fromtimestamp(now, ZONE).isoformat(), 'groups': groups}
+
+    def _market_groups(self, owner, queries, action, now, question=''):
         groups = []
         quote_cache = {}
+        conditions = parse_conditions(question)
+        if conditions.active:
+            return self._filtered_groups(owner, queries, action, now, question, conditions)
         for query in queries:
-            try:page = self.market.page(owner, filter_spec={'keyword': query.strip(), 'channel': 'best'}, limit=500)
+            # The model may retain a settlement in its bond keyword. Keep its filter outside the code lookup.
+            keyword = CLEARING.sub('',query).strip(' /、,，')
+            if not keyword:raise ValueError('行情查询须提供债券关键词')
+            try:page = self.market.page(owner, filter_spec={'keyword': keyword, 'channel': 'best'}, limit=500)
             except Exception:raise WorkflowError('QA_MARKET_UNAVAILABLE') from None
             rows = sorted(page['data'], key=lambda r: _finite(r.get('issueTime')) or 0, reverse=True)
             candidates = []
             truncated = bool(page.get('hasMore') or len(rows) > 20)
+            bond_names = {str(r['name']) for r in rows} if question else set()
             for row in rows[:20]:
                 code = str(row['code'])
                 if code not in quote_cache:
@@ -267,10 +298,34 @@ class QAWorkflow:
                         truncated = True
                         break
                     quote_cache[code] = self._quotes(owner, code, now)
-                candidates.append(self._candidate(row, quote_cache[code], action))
-            groups.append({'query': query.strip(), 'candidates': candidates,
+                allowed = requested_clearings(question, (str(row['name']), code, code.split('.')[0]),
+                                              keyword=keyword, other_names=bond_names - {str(row['name'])})
+                candidates.append(select_quotes(row, quote_cache[code], action, allowed))
+            groups.append({'query': keyword, 'candidates': candidates,
                            'truncated': truncated, 'notice': page.get('emptyReason') or ''})
         return groups
+
+    def _filtered_groups(self, owner, queries, action, now, question, conditions):
+        from .qa_market_candidates import MAX_RECORDS, iter_candidate_quotes
+        from .qa_rankings import ranked_groups
+        label = ' / '.join(queries)
+
+        def records():
+            seen = set()
+            compared = 0
+            for keyword in queries:
+                source = iter_candidate_quotes(self.market, owner, keyword, conditions, now,
+                                               question=question, ranking_keyword=label)
+                for row, quotes in source:
+                    code = row['code']
+                    if code not in seen:
+                        seen.add(code)
+                        compared += len(quotes)
+                        if compared > MAX_RECORDS:
+                            raise WorkflowError('QA_QUOTE_CAPACITY_EXCEEDED')
+                        yield row, quotes
+
+        return ranked_groups(records(), question, label, conditions, action)
 
     @staticmethod
     def _current(stamp, now):
@@ -292,7 +347,9 @@ class QAWorkflow:
         except Exception:raise WorkflowError('QA_MARKET_UNAVAILABLE') from None
         for item in (detail or {}).get('quotes', []):
             if not self._current(item.get('updated_at'), now):continue
-            result.append({'at': float(item['updated_at']), 'source': str(item.get('channel') or 'QB'),
+            channel = str(item.get('channel') or 'QB')
+            suffix = ' · ' + str(item.get('clearing') or '清算未知')
+            result.append({'at': float(item['updated_at']), 'source': channel.removesuffix(suffix),
                 'clearing': item.get('clearing'), 'bid': _finite(item.get('best_bid')),
                 'ofr': _finite(item.get('best_ofr')), 'bid_volume_wan': _finite(item.get('best_bid_vol')),
                 'ofr_volume_wan': _finite(item.get('best_ofr_vol'))})
@@ -305,41 +362,19 @@ class QAWorkflow:
                 at = _finite(item.get('issueTime'))
                 if item.get('code') != code or at is None or not self._current(at / 1000, now):continue
                 for side, price, volume in (('bid', 'ob', 'obv'), ('ofr', 'oo', 'oov')):
-                    if item.get('qt_compare_reasons', {}).get(side, 'UNVERIFIED'):continue
-                    result.append({'at': at / 1000, 'source': 'QT',
+                    reason = item.get('qt_compare_reasons', {}).get(side, 'UNVERIFIED')
+                    if reason and not (reason == 'SETTLEMENT_UNCONFIRMED' and item.get('qt_status') == 'ACTIVE'):
+                        continue
+                    result.append({'at': at / 1000, 'source': 'QT', 'broker': item.get('qt_broker_name'),
                         'clearing': item.get('qt_settlement', {}).get(side), side: _finite(item.get(price)),
                         side + '_volume_wan': _finite(item.get(volume))})
-        return result
-
-    @staticmethod
-    def _candidate(row, quotes, action):
-        clearing = row.get('clearing')
-        if clearing not in ('+0', '+1', '+N'):
-            clearing = next((item['clearing'] for item in sorted(quotes, key=lambda q: q['at'], reverse=True)
-                             if item['clearing'] in ('+0', '+1', '+N')), None)
-        result = {'code': str(row['code']), 'name': str(row['name']), 'clearing': clearing,
-                  'current_day': False, 'source_at': None}
-        times = []
-        for side in ('bid', 'ofr'):
-            eligible = [q for q in quotes if clearing is not None and q['clearing'] == clearing and q.get(side) is not None]
-            if action == 'latest':eligible.sort(key=lambda q: q['at'], reverse=True)
-            else:eligible.sort(key=lambda q: (q[side] if side == 'bid' else -q[side], -q['at']))
-            winner = eligible[0] if eligible else None
-            result[side] = winner[side] if winner else None
-            result[side + '_volume_wan'] = winner.get(side + '_volume_wan') if winner else None
-            result[side + '_source'] = winner['source'] if winner else ''
-            result[side + '_at'] = datetime.fromtimestamp(winner['at'], ZONE).isoformat() if winner else None
-            if winner:times.append(winner['at'])
-        if times:
-            result['current_day'] = True
-            result['source_at'] = datetime.fromtimestamp(max(times), ZONE).isoformat()
         return result
 
     def answer(self, owner, question):
         config = self._load()
         if not config['enabled']:raise WorkflowError('QA_WORKFLOW_DISABLED')
         if not self._targets_permitted(config):raise WorkflowError('QA_WORKFLOW_TARGET_UNAPPROVED')
-        nonce, capability = self._capability(owner, config)
+        nonce, capability = self._capability(owner, config, question)
         body = {'inputs': {'question': question, 'tool_url': _url(config['tool_base_url']) + TOOL_PATH,
                            'capability': capability}, 'response_mode': 'blocking',
                 'user': 'qa-' + hashlib.sha256(owner.encode()).hexdigest()}
@@ -366,7 +401,9 @@ class QAWorkflow:
             if row is None or not row['receipt']:raise WorkflowError('QA_UNVERIFIED_FACTS')
             return self.render(json.loads(row['facts']))
         finally:
-            with self._db() as db:db.execute('UPDATE qa_run SET closed=1 WHERE nonce=?', (nonce,))
+            with self._db() as db:
+                db.execute('UPDATE qa_run SET closed=1 WHERE nonce=?', (nonce,))
+                db.execute('DELETE FROM qa_run_settlement WHERE nonce=?', (nonce,))
 
     @staticmethod
     def render(facts):
@@ -374,24 +411,37 @@ class QAWorkflow:
         if action == 'smalltalk':
             lines = ['你好，我可以帮你查找债券、查看今天已采集的最新或最优报价。需要询价时，我会列出候选债券，由你设置策略、选择对手并确认。']
         else:
-            mode = '各方向最新有效' if action == 'latest' else '同清算口径最优'
+            mode = '各方向最新有效' if action == 'latest' else '各方向最优有效'
             lines = ['查询时点：' + _text(facts['as_of']) + '（Asia/Shanghai）。' + mode + '收益率；仅使用本服务已采集的当日行情，不代表成交价。']
             for group in facts['groups']:
-                lines.append('**' + _text(group['query']) + '**')
+                side = group.get('ranking_side')
+                direction = {'bid':'最优 Bid 从高到低', 'ofr':'最优 Ofr 从低到高'}.get(side)
+                title = _text(group['query']) + (' · ' + direction if direction else '')
+                lines.append('**' + title + '**')
                 if not group['candidates']:lines.append('未找到匹配债券或当日行情，不生成报价。')
                 for row in group['candidates']:
                     candidates[row['code']] = {'code': row['code'], 'name': row['name'], 'current_day': row['current_day']}
-                    text = _text(row['code']) + ' ' + _text(row['name'])
-                    if row['current_day']:
-                        values = []
-                        for side, label in (('bid', 'Bid'), ('ofr', 'Ofr')):
-                            price = row[side]
-                            values.append(label + (' 未接入或缺失' if price is None else f' {price:g}%') +
-                                          (' · ' + _text(row[side + '_source']) + ' · ' + _text(row[side + '_at']) if row[side + '_source'] else ''))
-                        text += '：' + '；'.join(values) + '。清算 ' + _text(row.get('clearing'))
-                    else:text += '：暂无可核验的当日报价。'
-                    lines.append('- ' + text)
-                if group['truncated']:lines.append('匹配较多，仅列最多20个候选，请补充完整代码。')
+                    label = _text(row['code']) + ' ' + _text(row['name'])
+                    if not row['current_day']:
+                        lines.append('- ' + label + '：暂无可核验的当日报价。')
+                        continue
+                    values = []
+                    for side, name in (('bid', 'Bid'), ('ofr', 'Ofr')):
+                        if group.get('ranking_side') and side != group['ranking_side']:
+                            continue
+                        price = row.get(side)
+                        if price is None:
+                            values.append(name + ' 未接入或缺失')
+                            continue
+                        speed = row.get(side + '_clearing', row.get('clearing'))
+                        values.append(f'{name} {price:g}% · ' + _text(row[side + '_source']) + ' · '
+                                      + _text(row[side + '_at']) + ' · ' + ('清算 ' + _text(speed) if speed else '清算未知'))
+                    if group.get('ranking_side') and action == 'latest' and row['ranking_yield'] != row[group['ranking_side']]:
+                        values.append(f"排序用最优收益率 {row['ranking_yield']:g}%")
+                    lines.append('- ' + label + '：' + '；'.join(values) + '。')
+                if group['truncated']:
+                    lines.append(f"该方向共 {group['total']} 只券有匹配报价，展示前 20 只。" if direction
+                                 else '匹配较多，仅列最多20个候选，请补充完整代码。')
             if action == 'inquiry':lines.append('请明确选择债券，再在本页设置询价策略、选择对手并确认。尚未发送任何询价。')
         return {'answer': '\n\n'.join(lines), 'workflow_enabled': True, 'action': action,
                 'candidates': list(candidates.values()), 'requires_selection': action == 'inquiry',

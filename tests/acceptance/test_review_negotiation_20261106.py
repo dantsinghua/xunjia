@@ -93,8 +93,8 @@ def test_native_identity_conflict_after_failed_content_never_reapplies_pause(tmp
 @pytest.mark.parametrize('repeat', [True, False])
 def test_sent_without_time_deduplicates_body_but_never_proves_financial_time(tmp_path, monkeypatch, repeat):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'cutover'))
-    from test_reference_window_policy import Desk, OWNER, DAY
-    from test_verified_reply_repetition_closure import proposal, ORIGINAL, REPAIRED
+    from tests.cutover.test_reference_window_policy import Desk, OWNER, DAY
+    from tests.cutover.test_verified_reply_repetition_closure import proposal, ORIGINAL, REPAIRED
     case = Desk(tmp_path / 'untimed.sqlite')
     with case.store.write(OWNER) as tx:
         tx.execute('UPDATE xj2_group SET plan_json=? WHERE group_id=?',

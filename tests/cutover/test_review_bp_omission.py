@@ -7,7 +7,7 @@ from dify.negotiation_v22.build import build
 from dify.negotiation_v22.slot_wire import decode_slot_observation
 from server.negotiation.slots import collect_candidates
 from server.reference_data import ReferenceSnapshot
-from test_reference_window_policy import Desk, DAY, OWNER
+from tests.cutover.test_reference_window_policy import Desk, DAY, OWNER
 @lru_cache(maxsize=2)
 def contract(version):
     graph=build('analysis',version=version,provider='synthetic',model='synthetic')['workflow']['graph']

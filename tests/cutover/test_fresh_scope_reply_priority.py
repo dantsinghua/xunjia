@@ -1,5 +1,5 @@
 """Fresh in-pass inbound scopes reorder only the original rotating reply batch."""
-from test_reference_window_policy import DAY, OWNER, Desk
+from tests.cutover.test_reference_window_policy import DAY, OWNER, Desk
 from server.negotiation.prices import LimitPolicy
 
 

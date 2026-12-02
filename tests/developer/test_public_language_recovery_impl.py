@@ -12,7 +12,7 @@ from server.negotiation import text_roles
 from server.negotiation.engine import Engine
 from server.negotiation.chatflow import _http_failure, ChatflowClient
 from server.negotiation.prices import InvalidFact
-from test_literal_fact_binding_impl import current
+from tests.developer.test_literal_fact_binding_impl import current
 
 
 CASES=[
@@ -33,7 +33,7 @@ def test_original_backend_still_raises_the_exact_same_public_error(template,erro
 @pytest.mark.parametrize('version',['0.15.3','1.17.1'])
 @pytest.mark.parametrize('template,error',CASES)
 def test_generated_code_rejects_the_same_public_error_through_the_existing_private_carrier(version,template,error):
-    ctx=current();ctx.update(schema_version='2.2',stage='reply',context_policy_revision='latest_quote_confirmation_v1')
+    ctx=current();ctx.update(schema_version='2.2',stage='reply',)
     graph=build('reply',version=version,provider='synthetic',model='synthetic')['workflow']['graph']
     scope={};exec(next(n['data']['code'] for n in graph['nodes'] if n['id']=='contract'),scope)
     raw={'schema_version':'2.2','reply_plan':{'kind':'REPLY','quote_value':'3.15','text':template}}
@@ -55,7 +55,7 @@ def test_shared_helper_keeps_the_existing_predicate_local_negation_semantics():
 
 @pytest.mark.parametrize('template,error',CASES)
 def test_each_fixed_public_reason_gets_only_the_existing_one_corrective_request(template,error):
-    ctx=current();ctx.update(schema_version='2.2',stage='reply',context_policy_revision='latest_quote_confirmation_v1')
+    ctx=current();ctx.update(schema_version='2.2',stage='reply',)
     before=deepcopy(ctx);graph=build('reply',version='0.15.3',provider='synthetic',model='synthetic')['workflow']['graph']
     scope={};exec(next(n['data']['code'] for n in graph['nodes'] if n['id']=='contract'),scope)
     raw={'schema_version':'2.2','reply_plan':{'kind':'REPLY','quote_value':'3.15','text':template}}

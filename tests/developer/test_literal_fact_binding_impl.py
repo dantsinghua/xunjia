@@ -8,7 +8,7 @@ from server.negotiation.engine import Engine
 from server.negotiation.reply_render import render_reply_plan
 from dify.negotiation_v22.build import build
 from dify.negotiation_v22.node_code import compact_context
-from test_rendered_reply_plan_revision import context
+from tests.cutover.test_rendered_reply_plan_revision import context
 
 
 def current():
@@ -74,22 +74,24 @@ def test_production_view_hides_only_mechanical_ids_without_mutating_the_original
     ctx=current();ctx.update(schema_version='2.2',stage='reply',context_policy_revision=policy)
     ctx['our_quote'].update(command_id='synthetic-command',message_id='synthetic-out',verified_sent=True)
     ctx['context'][0].update(native_id='synthetic-native',source_seq=9)
-    original=deepcopy(ctx);view=compact_context(ctx)
+    original = deepcopy(ctx)
+    if policy != 'latest_quote_confirmation_v1':
+        with pytest.raises(ValueError, match='Unsupported context policy'):
+            compact_context(ctx)
+        assert ctx == original
+        return
+    view = compact_context(ctx)
     assert ctx==original and [r['text'] for r in view['context']]==[r['text'] for r in ctx['context']]
     assert view['quotes']==ctx['quotes']
-    if policy=='latest_quote_confirmation_v1':
-        assert 'evidence_index' not in view and 'member_id' not in view and 'thread_id' not in view
-        assert not {'message_id','native_id','source_seq'}&set(view['context'][0])
-        assert not {'command_id','message_id','native_id'}&set(view['our_quote'])
-        assert view['our_quote']['verified_sent'] is True and view['our_quote']['price']==ctx['our_quote']['price']
-    else:
-        assert view['evidence_index'] and view['member_id']==ctx['member_id']
-        assert view['context'][0]['message_id']==ctx['context'][0]['message_id']
+    assert 'evidence_index' not in view and 'member_id' not in view and ('thread_id' not in view)
+    assert not {'message_id', 'native_id', 'source_seq'} & set(view['context'][0])
+    assert not {'command_id', 'message_id', 'native_id'} & set(view['our_quote'])
+    assert view['our_quote']['verified_sent'] is True and view['our_quote']['price'] == ctx['our_quote']['price']
 
 
 @pytest.mark.parametrize('version',['0.15.3','1.17.1'])
 def test_generated_code_still_uses_the_original_context_for_source_bound_aliases(version):
-    ctx=current();ctx.update(schema_version='2.2',stage='reply',context_policy_revision='latest_quote_confirmation_v1')
+    ctx=current();ctx.update(schema_version='2.2',stage='reply',)
     raw={'schema_version':'2.2','reply_plan':{'kind':'REPLY','quote_value':'3.15','text':'{own_quote}，500万，可以报价吗？'}}
     graph=build('reply',version=version,provider='synthetic',model='synthetic')['workflow']['graph']
     nodes={n['id']:n['data'] for n in graph['nodes']};scope={};exec(nodes['contract']['code'],scope)

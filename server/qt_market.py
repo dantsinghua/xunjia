@@ -61,21 +61,6 @@ def enriched(service,owner,records,overlays=None):
     return result,public
 
 
-def _chunks(provider,owner,*,codes=None,row_ids=None,excluded=(),grouped=False):
-    if callable(getattr(provider,'record_chunks',None)):
-        yield from provider.record_chunks(owner,codes=codes,row_ids=row_ids,excluded=excluded,grouped=grouped)
-        return
-    # Existing small adapter implementations expose just rows(owner).
-    selected=set(codes) if codes is not None else None
-    ids=set(row_ids) if row_ids is not None else None
-    omitted=set(excluded)
-    rows=[r for r in provider.rows(owner) if (selected is None or r['code'] in selected)
-          and (ids is None or r['rowId'] in ids) and r['rowId'] not in omitted]
-    rows.sort(key=order,reverse=True)
-    if grouped:rows.sort(key=lambda row:row['code'])
-    yield rows
-
-
 def _before(row,before,before_uni):
     if not before:return True
     return order(row)<(before,str(before_uni)) if before_uni else order(row)[0]<before
@@ -87,12 +72,12 @@ def details(service,owner,f,*,before=0,before_uni=0,limit=50,codes=None,row_ids=
     if provider is None:return [],0
     simple=(not f['keyword'].strip() and not any(f['chips'].values()) and not f['prices']
             and all(group=='bond-all' for group in f['groups']))
-    if simple and callable(getattr(provider,'page_records',None)):
+    if simple:
         records,total=provider.page_records(owner,codes=codes,row_ids=row_ids,excluded=excluded,before=before,
             before_uni=before_uni,limit=limit)
         return enriched(service,owner,records,overlays)[0],total
     picked=[];total=0
-    for records in _chunks(provider,owner,codes=codes,row_ids=row_ids,excluded=excluded):
+    for records in provider.record_chunks(owner,codes=codes,row_ids=row_ids,excluded=excluded):
         for row in enriched(service,owner,records,overlays)[0]:
             if matches(row,f):
                 total+=1
@@ -166,7 +151,7 @@ def _combine(first,public,summary,f):
 
 def combined(service,owner,f,*,before=0,before_uni=0,limit=50,codes=None,excluded=(),overlays=None):
     from .market import matches
-    chunks=_chunks(service.qt_provider,owner,codes=codes,grouped=True)
+    chunks=service.qt_provider.record_chunks(owner,codes=codes,grouped=True)
     summaries=_summaries(chain.from_iterable(chunks))
     touched=set(excluded)
     total=0

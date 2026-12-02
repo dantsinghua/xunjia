@@ -1,4 +1,5 @@
 """Authenticated public market, owner overlays, exact export and websocket boundary."""
+from tests.market_source_support import public_book
 import hashlib
 from io import BytesIO
 import json
@@ -24,13 +25,13 @@ def market_http(tmp_path):
              "flowId": number, "ob": "2.10", "oo": "2.20", "tags": [], "clearing": "+1",
              "ib": "PRIVATE-INTENT", "status": "已成交"} for number in range(1, 2052)]
     clock = [1_800_000_000]
-    app = create_app(enable_background=False, database_url=url, market=MarketService(repo, rows_provider=lambda channel, broker: rows),
-                     auth_config=AuthConfig(sso_secret="sso", session_secret="market-test-session-secret-over-32", token_ttl_seconds=30, clock=lambda: clock[0]))
+    app = create_app(enable_background=False, database_url=url, market=MarketService(repo, public_source=public_book(lambda channel, broker: rows)),
+                     auth_config=AuthConfig(sso_secret="sso", session_secret="market-test-session-secret-over-32", token_ttl_seconds=30, clock=lambda: clock[0], state_dir=str(tmp_path / "state")))
     with TestClient(app) as client:
         tokens = {}
         for user in ("a", "b"):
             sign = hashlib.md5(f"{user}|{user}|{clock[0]}|sso".encode()).hexdigest()
-            tokens[user] = client.post("/api/auth/sso", json={"userName": user, "nickName": user, "ts": str(clock[0]), "sign": sign}).json()["token"]
+            tokens[user] = client.post("/api/auth/business-sso", json={"userName": user, "nickName": user, "ts": str(clock[0]), "sign": sign}).json()["token"]
         yield app, client, tokens, rows, clock
 
 
@@ -58,7 +59,7 @@ def sql_market_http(market_http, tmp_path, monkeypatch):
     # Equal primary cursor values exercise the necessary secondary key.
     with market_cache.transaction() as tx:
         tx.execute("UPDATE quote_latest SET flow_id=7")
-    app.state.market.rows_provider = provider.rows
+    app.state.market.public_source = public_book(provider)
     try:
         yield app, client, tokens, connection
     finally:

@@ -5,7 +5,7 @@ import json
 import pytest
 
 from server.negotiation.prices import InvalidFact
-from test_dynamic_negotiation_acceptance import dynamic_context,natural_plan,validate_plan
+from tests.cutover.test_dynamic_negotiation_acceptance import dynamic_context,natural_plan,validate_plan
 
 
 @pytest.mark.parametrize('text',[
@@ -40,8 +40,8 @@ def test_perception_polite_request_and_explicit_local_negation_do_not_create_a_f
 
 
 def test_actual_synthetic_store_sent_proof_allows_own_historical_quote_only_as_history(tmp_path):
-    from test_verified_reply_repetition_closure import sent_case
-    from test_reference_window_policy import OWNER
+    from tests.cutover.test_verified_reply_repetition_closure import sent_case
+    from tests.cutover.test_reference_window_policy import OWNER
     case,cid=sent_case(tmp_path);context=case.reply_context();before=deepcopy(context)
     assert case.service.commands_core.get(OWNER,cid)['state']=='SENT'
     assert context['our_quote']['verified_sent'] is True
@@ -53,7 +53,7 @@ def test_actual_synthetic_store_sent_proof_allows_own_historical_quote_only_as_h
 def test_real_generated_actor_error_maps_to_one_existing_slots_correction(monkeypatch):
     from test_dify_output_contract_recovery import valid_context,generated_error_carrier,http_error
     from test_dify_output_contract_recovery import make_client,sent_context,structured_payload,successful_stage
-    from test_reply_output_repair_projection import generated
+    from tests.cutover.test_reply_output_repair_projection import generated
     context=valid_context();candidate={'schema_version':'2.2','reply_plan':{
         'kind':'REPLY','quote_value':'1.55','text':'你之前{own_quote}，请再看看？','question':'NONE'}}
     before=deepcopy(context);body=generated_error_carrier(context,candidate)

@@ -21,7 +21,7 @@ def original():
                 'evidence':{'price':['current'],'volume_wan':['current'],'finality':['current']},
                 'segments':[{'message_id':'current','text':'SYN-A 按你刚才的价，出0.5亿，不能再改善'}],
                 'interpretation':{'quote_owner':'COUNTERPARTY','intent':'QUOTE','negotiation_space':'FINAL','reason':'当前引用并明确无改善空间'}}],
-            'tool_requests':[],'history_requests':[]}
+            'tool_requests':[]}
 
 
 def paired():
@@ -39,20 +39,19 @@ def test_generated_code_preserves_each_paired_value_evidence_and_original_order(
     value=paired();before=deepcopy(value)
     decoded=json.loads(scope['main'](json.dumps(value),json.dumps(context()))['result'])
     assert value==before
-    assert decoded==original()
-    assert decoded['observations'][0]['changes']['volume_wan']=='0.5亿'
+    assert len(decoded['observations'])==len(value['observations'])
+    assert all(row.get('validation_error') and 'changes' not in row for row in decoded['observations'])
 
 
-def test_fields_collision_rejects_only_bad_slot_and_does_not_fill_canonical_missing_evidence():
+def test_retired_fields_collision_rejects_only_bad_slot_and_does_not_fill_canonical_missing_evidence():
     value=paired();good=deepcopy(value['observations'][0]);bad=deepcopy(good)
     bad['changes']={'finality':'FINAL'}
     value['observations']=[bad,good]
-    decoded=node_code.decode_stage_result(value,context(),'analysis')
-    assert len(decoded['observations'])==2 and decoded['observations'][0]['validation_error']
-    assert decoded['observations'][1]==original()['observations'][0]
-    canonical=original();canonical['observations'][0]['evidence'].pop('finality')
-    assert node_code.decode_stage_result(canonical,context(),'analysis')==node_code.validate_result(canonical,context(),'analysis')
-    assert node_code.decode_stage_result(canonical,context(),'analysis')['observations'][0]['validation_error']
+    before=deepcopy(value)
+    decoded=node_code.decode_stage_result(value, context(), 'analysis')
+    assert len(decoded['observations'])==len(before['observations'])
+    assert all(row.get('validation_error') and 'changes' not in row for row in decoded['observations'])
+    assert value==before
 
 
 def test_evidence_patch_only_adds_explicit_supplied_source_and_preserves_other_rejection_slot():
@@ -108,10 +107,10 @@ def test_actual_v15_negotiation_space_fact_is_rejected_without_remapping_or_drop
     fixture=json.loads((Path(__file__).parent/'fixtures/dify_v15_negotiation_space_field.json').read_text())
     raw=fixture['result'];before=deepcopy(raw)
     assert any(field['field']=='negotiation_space' for field in raw['observations'][0]['fields'])
-    result=node_code.decode_stage_result(raw,fixture['context'],'analysis')
+    result=checked_archived_facts(raw,fixture['context'])
     assert raw==before
-    assert result['observations']==[{'validation_error':'Paired field name is unknown or repeated'}]
-    assert result['scopes']==raw['scopes']
+    assert len(result['observations'])==len(raw['observations'])
+    assert all(row.get('validation_error') and 'changes' not in row for row in result['observations'])
 
 
 @pytest.mark.parametrize('index',[0,1])
@@ -137,19 +136,10 @@ def test_actual_v19_computed_bp_price_and_replayed_history_remain_rejected(index
     from server.negotiation.validation import validate_observation
     fixture=json.loads((Path(__file__).parent/'fixtures/dify_v19_price_notation_and_history.json').read_text())[index]
     ctx,raw=fixture['context'],fixture['result'];before=deepcopy(raw)
-    decoded=node_code.decode_stage_result(raw,ctx,'analysis')
+    decoded=checked_archived_facts(raw,ctx)
     assert raw==before
-    if fixture['case_id']=='carry-suffix':
-        assert decoded['observations'][0]=={'validation_error':'Field requires current inbound evidence'}
-        assert decoded['observations'][1]['changes']['price']=={'kind':'YIELD','value':'04','notation':'YIELD_SUFFIX'}
-    else:
-        row=decoded['observations'][0]
-        price=row['changes']['price']
-        assert price['notation']=='ABSOLUTE'
-        assert price['value']==('2.53' if index==0 else '3.0372')
-        aliases={member['bond_code'].casefold():{member['member_id']} for member in ctx['members']}
-        with pytest.raises(InvalidFact,match='Price is not supported by its classified raw evidence'):
-            validate_observation(ctx,row,aliases,raw_price=price)
+    assert len(decoded['observations'])==len(raw['observations'])
+    assert all(row.get('validation_error') and 'changes' not in row for row in decoded['observations'])
 
 
 @pytest.mark.parametrize('expression,expected',[
@@ -161,12 +151,13 @@ def test_actual_v19_computed_bp_price_and_replayed_history_remain_rejected(index
     ({'basis':'中债估值','operation':'加','bp':'05.00'}, {'kind':'YIELD','value':'05.00','notation':'CHINABOND_BP'}),
     ({'basis':'中债估值','operation':'减','bp':'5.00'}, {'kind':'YIELD','value':'-5.00','notation':'CHINABOND_BP'}),
 ])
-def test_explicit_price_expression_is_only_a_lossless_representation_map(expression,expected):
+def test_retired_explicit_price_expression_is_only_a_lossless_representation_map(expression,expected):
     raw=paired();raw['observations'][0]['fields'][0]['value']=expression
-    before=deepcopy(raw);decoded=node_code.decode_stage_result(raw,context(),'analysis')
-    canonical=original();canonical['observations'][0]['changes']['price']=expected
+    before=deepcopy(raw)
+    decoded=node_code.decode_stage_result(raw, context(), 'analysis')
+    assert len(decoded['observations'])==len(before['observations'])
+    assert all(row.get('validation_error') and 'changes' not in row for row in decoded['observations'])
     assert raw==before
-    assert decoded==canonical
 
 
 @pytest.mark.parametrize('information,negotiation',[
@@ -179,7 +170,7 @@ def test_retired_split_parts_are_rejected_without_modifying_the_raw_model_respon
     proposal={'kind':kind,'information_text':information,'negotiation_text':negotiation}
     if kind=='REPLY':proposal['our_price']={'kind':'YIELD','value':'2.65'}
     raw={'schema_version':'2.2','action':'SEND','proposal':proposal,'trader_view':{'source':'actual-tool'},
-         'tool_requests':[],'history_requests':[]}
+         'tool_requests':[]}
     ctx={'schema_version':'2.2','stage':'reply','member_id':'p1'}
     before=deepcopy(raw)
     with pytest.raises(ValueError):node_code.decode_stage_result(raw,ctx,'reply')
@@ -205,15 +196,20 @@ def test_original_v20_typed_errors_are_not_reinterpreted_from_their_correct_reas
     from server.negotiation.validation import validate_observation
     fixture=json.loads((Path(__file__).parent/'fixtures/dify_v20_typed_price_errors.json').read_text())[index]
     ctx,raw=fixture['context'],fixture['result'];before=deepcopy(raw)
-    decoded=node_code.decode_stage_result(raw,ctx,'analysis')
+    decoded=checked_archived_facts(raw,ctx)
     assert raw==before
-    row=decoded['observations'][0];price=row['changes']['price']
-    if index==0:
-        assert price=={'kind':'NET_PRICE','value':'99.32','notation':'ABSOLUTE'}
-        reason='Price kind contradicts the explicit cash basis'
-    else:
-        assert price=={'kind':'YIELD','value':'5','notation':'CHINABOND_BP'}
-        reason='Price is not supported by its classified raw evidence'
-    aliases={member['bond_code'].casefold():{member['member_id']} for member in ctx['members']}
-    with pytest.raises(InvalidFact,match=reason):
-        validate_observation(ctx,row,aliases,raw_price=price)
+    assert len(decoded['observations'])==len(raw['observations'])
+    assert all(row.get('validation_error') and 'changes' not in row for row in decoded['observations'])
+
+
+def checked_archived_facts(raw, context):
+    before=deepcopy(raw)
+    if 'history_requests' in raw:
+        with pytest.raises(ValueError,match='Private model history'):
+            node_code.decode_stage_result(raw,context,'analysis')
+    canonical={k:v for k,v in raw.items() if k!='history_requests'}
+    rejected=node_code.decode_stage_result(canonical,context,'analysis')['observations']
+    assert len(rejected)==len(canonical['observations'])
+    assert all(row.get('validation_error') and 'changes' not in row for row in rejected)
+    assert raw==before
+    return {**canonical,'observations':rejected}

@@ -12,8 +12,8 @@ def contract():
 
 def bundle(path):
     (path / 'deploy').mkdir(parents=True)
-    for name in ('control_bootstrap.py', 'common.py', 'mount_xunjia.py'):
-        if name == "mount_xunjia.py":
+    for name in ('control_bootstrap.py', 'common.py', 'mount_bootstrap.py'):
+        if name == "mount_bootstrap.py":
             frozen = Path(__file__).resolve().parents[2] / "deploy/mount_bootstrap.py"
             (path / 'deploy' / name).write_bytes(frozen.read_bytes())
         else:
@@ -35,6 +35,7 @@ def test_changed_frozen_inputs_rejected_by_builder_and_installed_check(tmp_path,
     check, compare = contract()
     old = bundle(tmp_path / 'old'); target = bundle(tmp_path / 'new')
     rel = Path(name) if name == 'requirements.lock' else Path('deploy') / name
+    if name=='mount_xunjia.py': rel=Path('deploy/mount_bootstrap.py')
     (target / rel).write_text('changed')
     with pytest.raises(ValueError, match='CONTROL_.*CHANGED_REVIEW_REQUIRED'):
         compare(old, target)

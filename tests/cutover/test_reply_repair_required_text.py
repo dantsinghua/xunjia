@@ -5,8 +5,8 @@ import json
 import pytest
 
 from server.negotiation.engine import Engine
-from test_reply_output_repair_projection import context_with_feedback, generated
-from test_dify_output_contract_recovery import successful_stage
+from tests.cutover.test_reply_output_repair_projection import context_with_feedback, generated
+from tests.cutover.test_dify_output_contract_recovery import successful_stage
 
 
 def test_output_contract_requires_fresh_nonempty_final_text_but_retains_full_private_input():
@@ -33,7 +33,7 @@ def test_output_contract_requires_fresh_nonempty_final_text_but_retains_full_pri
 
 
 def test_required_final_text_does_not_remove_tools_wait_handoff_or_change_other_prompt_roles():
-    from test_prompt_modes import ordinary, repairing, generated as generated_mode
+    from tests.cutover.test_prompt_modes import ordinary, repairing, generated as generated_mode
     from dify.negotiation_v22 import prompts
     for version in ['0.15.3','1.17.1']:
         context=context_with_feedback();before=deepcopy(context)

@@ -41,9 +41,7 @@ def apply_budget(capsule_path):
         meta = {}
     if not isinstance(meta, dict):
         meta = {}
-    budget = RELEASE_APPLY_SECONDS
-    if meta.get('independent_upgrade_control'):
-        budget += CONTROL_APPLY_SECONDS
+    budget = RELEASE_APPLY_SECONDS + CONTROL_APPLY_SECONDS
     budget += MIGRATION_APPLY_SECONDS * sum(MIGRATION_WEIGHTS.get(flag, 1) for flag in MIGRATION_FLAGS if meta.get(flag))
     return budget
 

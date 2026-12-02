@@ -35,6 +35,7 @@ const reviewOpen=ref(false)
 
 const botOn = ref(false)
 const serverBotStatus = ref('未知')
+const sendingHint = ref('')
 const botStarting = ref(false)
 const stats = ref<{ k: string; v: string; d: string }[]>([])
 const cps = ref<Counterparty[]>([])
@@ -81,7 +82,8 @@ function syncActiveBond() {
 }
 watch(currentBonds, syncActiveBond, { flush: 'sync' })
 const botStatus = computed(() => botStarting.value ? '启动中' : serverBotStatus.value)
-const botDot = computed(() => botStarting.value ? '#E0A030' : botOn.value ? '#3DA65E' : '#B0A69B')
+const botReady = computed(() => !botStarting.value && botOn.value && serverBotStatus.value === '正常')
+const botDot = computed(() => botReady.value ? '#3DA65E' : botOn.value || botStarting.value ? '#E0A030' : '#B0A69B')
 
 async function toggleBot() {
   if (botStarting.value) return
@@ -204,7 +206,7 @@ let lastEventRevision=0
 function accountScope() { return accountScopeKey() }
 const { updatesState, connectUpdates, stopUpdates, resetUpdates, startPolling } = useDeskPolling({ reloadDesk, loadChat, accountScope,
   disposed: () => disposed, revision: { get: () => lastEventRevision, set: value => { lastEventRevision = value } } })
-const { sendPhase, sendFail, currentDraft, chatInput, sendBusy, pendingReceipts, unknownPending, sendLabel, pollReceipts, sendChat } =
+const { sendPhase, sendFail, currentDraft, chatInput, sendBusy, pendingReceipts, sendLabel, pollReceipts, sendChat } =
   useManualSend({ selCp, activeBond, accountScope, disposed: () => disposed, catalogStale: () => !!imCurrent.value?.catalog_stale, loadChat, message })
 function onSendKey(event: KeyboardEvent) { if (!isImeComposing(event)) void sendChat() }
 const chatPageCursor=reactive<Record<string,string>>({})
@@ -253,7 +255,7 @@ async function reloadDesk() {
   try {
     const [s, c] = await Promise.all([api.summary(), api.counterparties()])
     if (disposed || generation !== deskGeneration || account !== accountScope()) return
-    if (s.ok && (s.revision==null||s.revision>=summaryRevision)) { stats.value = s.data.stats; serverBotStatus.value = s.data.botStatus; botOn.value = s.data.botEnabled ?? s.data.botStatus === '正常';summaryRevision=s.revision??summaryRevision }
+    if (s.ok && (s.revision==null||s.revision>=summaryRevision)) { stats.value = s.data.stats; serverBotStatus.value = s.data.botStatus; sendingHint.value = s.data.sendingHint || ''; botOn.value = s.data.botEnabled ?? s.data.botStatus === '正常';summaryRevision=s.revision??summaryRevision }
     if (c.ok && (c.revision==null||c.revision>=counterpartiesRevision)) {
       if (detailOpen.value && !c.data.some(cp => cp.id === detailPeer.value?.id)) message.info('当前对手已变化，已关闭询价明细')
       cps.value = c.data
@@ -288,6 +290,7 @@ watch(accountScope, () => {
   accountGeneration++; bondRequests.clear(); pendingBondControls.clear()
   deskGeneration++; chatGeneration++
   counterpartiesRevision=0;summaryRevision=0
+  serverBotStatus.value = '未知'; sendingHint.value = ''; botOn.value = false
   resetUpdates()
   for (const key of Object.keys(chatRevisions)) delete chatRevisions[key]
   for (const pages of [chatPageCursor, chatNextCursor, rawChatCache])
@@ -439,7 +442,7 @@ function onJump(cpId: string, bondName: string) {
       <div class="hero-l">
         <div class="hero-line">
           <span class="qd">企点</span><template v-if="heroNick"><b>{{ heroNick }}</b><span class="sep">·</span></template><b class="mono">{{ heroUid }}</b><span class="sep">·</span>
-          <span class="bot-status"><span class="dot" :style="{ background: botDot, boxShadow: '0 0 10px ' + botDot }" :class="{ pulse: botOn && !botStarting }" />{{ botStatus }}</span>
+          <span class="bot-status" :title="sendingHint || undefined"><span class="dot" :style="{ background: botDot, boxShadow: '0 0 10px ' + botDot }" :class="{ pulse: botReady }" />{{ botStatus }}</span>
         </div>
         <div class="hero-line">
           <span class="desk">{{ deskTitle }}</span>
@@ -616,7 +619,7 @@ function onJump(cpId: string, bondName: string) {
   <div class="manual-dock">
     <button type="button" class="manual-tag" @click="confirmPause()">人工介入</button>
     <input v-model="chatInput" class="send-input" placeholder="人工回复将接管该对手线程所有券；本系统不支持成交" :disabled="!selCp || !!imCurrent?.catalog_stale" @keydown.enter="onSendKey" />
-    <button class="btn-primary send-btn" :disabled="!chatInput.trim() || sendBusy || unknownPending || !!imCurrent?.catalog_stale" @click="sendChat">{{ sendLabel }}</button>
+    <button class="btn-primary send-btn" :disabled="!chatInput.trim() || sendBusy || !!imCurrent?.catalog_stale" @click="sendChat">{{ sendLabel }}</button>
     <span v-if="sendFail" class="send-fail">{{ sendFail }}</span>
   </div>
 </template>

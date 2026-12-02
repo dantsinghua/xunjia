@@ -56,7 +56,7 @@ def application(tmp_path, monkeypatch):
     monkeypatch.setattr('urllib.request.build_opener', lambda *handlers: Opener())
     app = create_app(database_url='sqlite:///' + str(tmp_path / 'business.sqlite'), enable_background=False,
         quote_control=QuoteControl(directory=tmp_path / 'innodealing'),
-        auth_config=AuthConfig(sso_secret='synthetic-sso', session_secret='synthetic-session-secret-32-characters'),
+        auth_config=AuthConfig(sso_secret='synthetic-sso', session_secret='synthetic-session-secret-32-characters', state_dir=str(tmp_path / "state")),
         aggregation=Aggregation(quiet_ms=1, max_wait_ms=2, reference_ms=100, measurement_id='isolated-fixture'))
     token = app.state.auth.issue_token(AuthUser('synthetic-settings-owner', '合成设置用户'))
     with TestClient(app) as client:
@@ -138,7 +138,7 @@ def test_hot_configuration_changes_next_real_client_request_only(application):
 
 
 def test_save_refreshes_runtime_readiness_without_service_restart(application):
-    flows = application.app.state.chat_client
+    flows = application.app.state.chatflows
     flows.settings.env['XUNJIA_DIFY_REPLY_APP_KEY'] = ''
     application.client.get('/api/runtime/status', headers=application.headers)
     assert not application.app.state.runtime_status['analysis_enabled']

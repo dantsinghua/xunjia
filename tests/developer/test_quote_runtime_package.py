@@ -38,7 +38,7 @@ def test_package_builder_rejects_incomplete_payload_before_wheel_install(monkeyp
     monkeypatch.setattr(export_oceanbase_schema, 'render', lambda: 'synthetic schema')
     monkeypatch.setattr(build_offline, 'ROOT', root)
     monkeypatch.setattr(build_offline, 'template_is_clean', lambda path: {})
-    monkeypatch.setattr(build_offline, 'input_files', lambda path: {})
+    monkeypatch.setattr(build_offline, 'input_files', lambda path, *, release: {})
     output = tmp_path / 'package.tar.gz'
     with pytest.raises(RuntimeError, match='QUOTE_RUNTIME_MISSING'):
         build_offline.render_package(output, tmp_path / 'wheels')

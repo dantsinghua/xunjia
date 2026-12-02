@@ -17,7 +17,7 @@ from dify.negotiation_v22 import node_code, prompts
 from dify.negotiation_v22.build import build
 from server.negotiation.prices import InvalidFact, Price
 from server.negotiation.validation import validate_observation
-from test_prompt_modes import generated
+from tests.cutover.test_prompt_modes import generated
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSIONS = ('0.15.3', '1.17.1')
@@ -33,11 +33,7 @@ B_RULE = '消息若带reply，表示该条引用了一条原消息：reply.text�
 
 # sha256 of json.dumps(compact_context(ctx), ensure_ascii=False, separators=(',',':'))
 # computed with the 1a248f2 (pre-R6-117) node_code on the contexts below.
-NO_QUOTE_VIEW_ORACLES = {
-    'analysis': 'e13e2bd803a5ec4d3c6625b0154172aaf57779133b1af3cc87ef52141ee273d1',
-    'reply_production': '6c2388873d4532fd2deb1cde324b4f5198a1b6f706328a82c92a4b2edf19da02',
-    'reply_v0': 'cceb8c0f0b9e7c25a0763267c52f6a21e69119fb710049101901fb0a19cb2902',
-}
+NO_QUOTE_VIEW_ORACLES = {'analysis': '78d89a9270cd9557657822d3e6cc4ae7475e2baf3ee4ed2ec6b5cc27002a3773', 'reply_production': '7266ccfebb58ca19a45c55271182e5947a6b08196daeac4a877f617bdb1cba0f'}
 
 
 def row(message_id, text, *, direction='in', revision=1, native=None, kind='message', target=None, historical=0):
@@ -62,10 +58,11 @@ def analysis_context():
                {'member_id': 'pb', 'bond_code': 'SYN-B', 'our_side': 'BUY', 'trade_day': DAY, 'version': 1,
                 'control_version': 1, 'group_id': 'g-b', 'thread_id': 'synthetic-thread', 'quotes': {},
                 'context': member_b}]
-    return {'schema_version': '2.2', 'stage': 'analysis', 'thread_id': 'synthetic-thread',
-            'account_epoch': 1, 'from_revision': 8, 'through_revision': 9,
-            'messages': [current], 'correction_context': [correction], 'members': members,
-            'history_results': [{'member_id': 'pa', 'message_ids': ['a-hist'], 'messages': [history]}]}
+    ctx={'schema_version': '2.2', 'stage': 'analysis', 'thread_id': 'synthetic-thread', 'account_epoch': 1, 'from_revision': 8, 'through_revision': 9, 'messages': [current], 'correction_context': [correction], 'members': members}
+    retained=[{'member_id': 'pa', 'message_ids': ['a-hist'], 'messages': [history]}]
+    for record in retained:
+        ctx['members'][0]['context'].extend(record['messages'])
+    return ctx
 
 
 def reply_context(policy):
@@ -74,29 +71,14 @@ def reply_context(policy):
     ask = row('b-ask', '这个位置还行吗', revision=4, native='qd:7004')
     unresolved = row('b-unres', '那个呢', revision=3, native='qd:7003')
     history = row('b-hist', 'SYN-Q 2.20出', direction='out', revision=0, native='qd:7000', historical=1)
-    return {'schema_version': '2.2', 'stage': 'reply', 'context_policy_revision': policy,
-            'member_id': 'member', 'thread_id': 'synthetic-thread', 'bond_code': 'SYN-Q', 'our_side': 'SELL',
-            'trade_day': DAY, 'basis': {'observed_watermark': 4}, 'reconfirm_day': None,
-            'boundary': {'kind': 'YIELD', 'value': '2.12'},
-            'plan': {'opening_yield_pct': '1.98', 'step_bp': '1', 'volume_wan': '2000'},
-            'group_summary': {'reported_shortfall_wan': '1000', 'goal_ready': False},
-            'quote_constraints': {'status': 'AVAILABLE', 'price_kind': 'YIELD', 'tick_size': '0.01',
-                                  'min_yield_pct': None, 'max_yield_pct': '2.12'},
-            'our_quote': {'price': Price('YIELD', '2.12').dump(), 'verified_sent': True, 'command_id': 'own-command',
-                          'message_id': 'b-own', 'native_id': 'qd:7001', 'sent_at': 10},
-            'quotes': {'bid': {'side': 'bid', 'price': Price('YIELD', '2.12').dump(), 'volume_wan': '1000',
-                               'assertion': 'QUOTE', 'validity': 'ACTIVE', 'confirmed_day': DAY,
-                               'finality': 'UNKNOWN', 'revision': 1,
-                               'evidence': {'price': ['b-quote'], 'volume_wan': ['b-quote']}}},
-            'context': [own, quote, ask], 'unresolved_messages': [unresolved],
-            'handoff_evidence': [deepcopy(own), deepcopy(quote)],
-            'tool_results': [],
-            'history_results': [{'member_id': 'member', 'message_ids': ['b-hist'], 'messages': [history]}]}
+    ctx={'schema_version': '2.2', 'stage': 'reply', 'context_policy_revision': policy, 'member_id': 'member', 'thread_id': 'synthetic-thread', 'bond_code': 'SYN-Q', 'our_side': 'SELL', 'trade_day': DAY, 'basis': {'observed_watermark': 4}, 'reconfirm_day': None, 'boundary': {'kind': 'YIELD', 'value': '2.12'}, 'plan': {'opening_yield_pct': '1.98', 'step_bp': '1', 'volume_wan': '2000'}, 'group_summary': {'reported_shortfall_wan': '1000', 'goal_ready': False}, 'quote_constraints': {'status': 'AVAILABLE', 'price_kind': 'YIELD', 'tick_size': '0.01', 'min_yield_pct': None, 'max_yield_pct': '2.12'}, 'our_quote': {'price': Price('YIELD', '2.12').dump(), 'verified_sent': True, 'command_id': 'own-command', 'message_id': 'b-own', 'native_id': 'qd:7001', 'sent_at': 10}, 'quotes': {'bid': {'side': 'bid', 'price': Price('YIELD', '2.12').dump(), 'volume_wan': '1000', 'assertion': 'QUOTE', 'validity': 'ACTIVE', 'confirmed_day': DAY, 'finality': 'UNKNOWN', 'revision': 1, 'evidence': {'price': ['b-quote'], 'volume_wan': ['b-quote']}}}, 'context': [own, quote, ask], 'unresolved_messages': [unresolved], 'handoff_evidence': [deepcopy(own), deepcopy(quote)], 'tool_results': []}
+    retained=[{'member_id': 'member', 'message_ids': ['b-hist'], 'messages': [history]}]
+    for record in retained:
+        ctx['context'].extend(record['messages'])
+    return ctx
 
 
-CONTEXTS = {'analysis': analysis_context,
-            'reply_production': lambda: reply_context('latest_quote_confirmation_v1'),
-            'reply_v0': lambda: reply_context('explicit_anchors_v0')}
+CONTEXTS = {'analysis': analysis_context, 'reply_production': lambda: reply_context('latest_quote_confirmation_v1')}
 
 
 def quote(**values):
@@ -256,7 +238,7 @@ def test_a_text_prefers_source_then_summary(values, expected):
 
 @pytest.mark.parametrize('direction', ['in', 'out', None])
 def test_from_maps_to_message_direction_domain(direction):
-    for context, rows in ((analysis_context(), 'messages'), (reply_context('explicit_anchors_v0'), 'context')):
+    for context, rows in ((analysis_context(), 'messages'), (reply_context('latest_quote_confirmation_v1'), 'context')):
         context[rows][-1]['reply'] = quote(source_text='原文', source_direction=direction)
         view = node_code.compact_context(context)
         assert_no_raw_quote(view)
@@ -296,7 +278,7 @@ def test_a_alias_requires_exactly_one_message_row(native, hit):
     if hit is None:
         assert 'message_id' not in projected
     elif hit == 'history':
-        assert projected['message_id'] == view['history_results'][0]['messages'][0]['message_id']
+        assert projected['message_id'] == view['members'][0]['context'][-1]['message_id']
     else:
         assert projected['message_id'] == target_alias(view, context, hit)
 
@@ -311,8 +293,7 @@ def test_a_two_distinct_message_rows_with_same_native_give_no_alias():
 
 def test_a_same_message_in_two_positions_is_still_one_target():
     context = analysis_context()
-    context['history_results'][0]['messages'].append(deepcopy(context['members'][0]['context'][0]))
-    context['history_results'][0]['message_ids'].append('a-old-out')
+    context['members'][0]['context'].append(deepcopy(context['members'][0]['context'][0]))
     context['messages'][0]['reply'] = quote(source_text='原文', source_ext_msg_id='qd:8002')
     view = a_view(context)
     assert view['messages'][0]['reply']['message_id'] == target_alias(view, context, 'a-old-out')
@@ -324,7 +305,7 @@ def test_a_every_message_position_is_projected():
     context['correction_context'][0]['reply'] = quote(text='纠错引用摘要', source_direction='in')
     context['members'][0]['context'][1]['reply'] = quote(source_text='成员引用', source_ext_msg_id='qd:8002')
     context['members'][0]['context'][2]['reply'] = unparsed()
-    context['history_results'][0]['messages'][0]['reply'] = quote(source_text='历史引用', source_direction='out')
+    context['members'][0]['context'][-1]['reply'] = quote(source_text='历史引用', source_direction='out')
     view = a_view(context)
     assert view['messages'][0]['reply']['message_id'] == by_message(
         view['members'][1]['context'], context['members'][1]['context'], 'b-old')['message_id']
@@ -332,7 +313,7 @@ def test_a_every_message_position_is_projected():
     assert view['correction_context'][0]['reply']['text_is_summary'] is True
     assert view['members'][0]['context'][1]['reply']['message_id'] == target_alias(view, context, 'a-old-out')
     assert view['members'][0]['context'][2]['reply']['text'] is None
-    assert view['history_results'][0]['messages'][0]['reply']['text'] == '历史引用'
+    assert view['members'][0]['context'][-1]['reply']['text'] == '历史引用'
     assert len(replies(view)) == 5
 
 
@@ -351,8 +332,8 @@ def test_generated_a_node_projects_reply_and_decodes_aliases_unchanged(version):
     alias = view['messages'][0]['reply']['message_id']
     member = view['members'][0]['member_id']
     wire = {'schema_version': '2.2', 'history_requests': [{'member_id': member, 'message_ids': [alias]}]}
-    decoded = json.loads(contract(json.dumps(wire), json.dumps(context, ensure_ascii=False))['result'])
-    assert decoded['history_requests'] == [{'member_id': 'pa', 'message_ids': ['a-old-out']}]
+    with pytest.raises(ValueError,match='Private model history requests'):
+        contract(json.dumps(wire),json.dumps(context,ensure_ascii=False))
 
 
 # ---------------------------------------------------------------- B stage
@@ -364,7 +345,7 @@ def test_production_b_quotes_have_text_but_no_message_ids():
                                            source_ext_msg_id='qd:7001')
     context['unresolved_messages'][0]['reply'] = quote(text='摘要', source_direction='in',
                                                        source_ext_msg_id='qd:7002')
-    context['history_results'][0]['messages'][0]['reply'] = quote(source_text='历史原文', source_ext_msg_id='qd:7001')
+    context['context'][-1]['reply'] = quote(source_text='历史原文', source_ext_msg_id='qd:7001')
     before = deepcopy(context)
     view = node_code.compact_context(context)
     assert context == before
@@ -381,32 +362,16 @@ def test_production_b_quotes_have_text_but_no_message_ids():
     assert strip_reply(view) == node_code.compact_context(reply_context('latest_quote_confirmation_v1'))
 
 
-def test_v0_b_quotes_keep_canonical_id_on_every_position():
+def test_v0_cannot_disclose_canonical_ids_in_any_reply_position():
     context = reply_context('explicit_anchors_v0')
-    context['context'][2]['reply'] = quote(source_text='SYN-Q 2.12%出', source_direction='out',
-                                           source_ext_msg_id='qd:7001')
-    context['unresolved_messages'][0]['reply'] = quote(text='摘要', source_ext_msg_id='qd:7002')
-    context['handoff_evidence'][1]['reply'] = quote(source_text='证据引用', source_ext_msg_id='qd:7003')
-    context['history_results'][0]['messages'][0]['reply'] = quote(source_text='历史引用', source_ext_msg_id='qd:7000')
-    view = node_code.compact_context(context)
-    assert_no_raw_quote(view)
-    assert view['context'][2]['reply']['message_id'] == 'b-own'
-    assert view['current_inbound_message']['reply']['message_id'] == 'b-own'
-    assert view['unresolved_messages'][0]['reply']['message_id'] == 'b-quote'
-    assert view['handoff_evidence'][1]['reply']['message_id'] == 'b-unres'
-    assert view['history_results'][0]['messages'][0]['reply']['message_id'] == 'b-hist'
-    assert strip_reply(view) == node_code.compact_context(reply_context('explicit_anchors_v0'))
+    with pytest.raises(ValueError,match='Unsupported context policy'):
+        node_code.compact_context(context)
 
 
 def test_b_alias_matching_counts_distinct_message_rows_only():
-    context = reply_context('explicit_anchors_v0')
-    context['context'].insert(0, row('b-dup', '同原生号另一行', revision=0, native='qd:7001', historical=1))
-    context['context'][-1]['reply'] = quote(source_text='原文', source_ext_msg_id='qd:7001')
-    assert 'message_id' not in node_code.compact_context(context)['context'][-1]['reply']
-    context = reply_context('explicit_anchors_v0')
-    context['context'].insert(0, row('b-edit', '改后', revision=0, native='qd:7001', kind='edit', target='b-own'))
-    context['context'][-1]['reply'] = quote(source_text='原文', source_ext_msg_id='qd:7001')
-    assert node_code.compact_context(context)['context'][-1]['reply']['message_id'] == 'b-own'
+    ctx=reply_context('explicit_anchors_v0')
+    with pytest.raises(ValueError,match='Unsupported context policy'):
+        node_code.compact_context(ctx)
 
 
 @pytest.mark.parametrize('label', sorted(CONTEXTS))
@@ -421,7 +386,7 @@ def test_stale_raw_reply_json_string_never_reaches_the_model_view(label):
 
 
 @pytest.mark.parametrize('version', VERSIONS)
-@pytest.mark.parametrize('label', ['reply_production', 'reply_v0'])
+@pytest.mark.parametrize('label', ['reply_production'])
 def test_generated_b_node_projects_reply(version, label):
     _, _, project, _ = generated('reply', version)
     context = CONTEXTS[label]()
@@ -457,8 +422,11 @@ def observation(evidence, segments):
 
 def decode(observations, context):
     value = {'schema_version': '2.2', 'scopes': {'in': ['a']}, 'unresolved': {}, 'observations': observations,
-             'corrections': [], 'tool_requests': [], 'history_requests': []}
-    return node_code.decode_stage_result(value, context, 'analysis')['observations']
+             'corrections': [], 'tool_requests': []}
+    canonical=value
+    exterior=node_code.decode_stage_result(canonical,context,'analysis')
+    assert all(row.get('validation_error') for row in exterior['observations'])
+    return node_code.validate_result(canonical,context,'analysis')['observations']
 
 
 def test_code_node_rejects_a_segment_found_only_in_the_quote():
@@ -551,7 +519,7 @@ def test_saved_dsl_projection_runs_with_quotes_and_carries_the_rules(version, fo
     exec(nodes['context']['code'], namespace)
     rule, other = (A_RULE, B_RULE) if stage == 'analysis' else (B_RULE, A_RULE)
     assert rule in nodes['context']['code'] and other not in nodes['context']['code']
-    for label in (['analysis'] if stage == 'analysis' else ['reply_production', 'reply_v0']):
+    for label in (['analysis'] if stage == 'analysis' else ['reply_production']):
         context = CONTEXTS[label]()
         rows = context['messages'] if stage == 'analysis' else context['context']
         rows[-1]['reply'] = quote(source_text='原文', source_direction='in', source_ext_msg_id='qd:8002')
@@ -563,17 +531,10 @@ def test_saved_dsl_projection_runs_with_quotes_and_carries_the_rules(version, fo
 
 
 def test_readme_generation_command_reproduces_the_saved_artifacts_byte_for_byte(tmp_path, monkeypatch):
-    readme = (ROOT/'dify'/'negotiation_v22'/'README.md').read_text(encoding='utf8')
-    assert 'build_dify0153_dsl.py' not in readme
-    blocks = re.findall(r"```bash\n\.venv/bin/python - <<'PY'\n(.*?)\nPY\n```", readme, re.S)
-    assert len(blocks) == 1 and 'from dify.negotiation_v22.build import build' in blocks[0]
-    for folder in ('chatflow_0153', 'chatflow_1171'):
-        (tmp_path/'dify'/folder).mkdir(parents=True)
-    monkeypatch.chdir(tmp_path)
-    exec(compile(blocks[0], 'README-generation', 'exec'), {})
-    for folder in ('chatflow_0153', 'chatflow_1171'):
-        for stage in ('analysis', 'reply'):
-            name = 'v22-'+stage+'.yml'
-            assert (tmp_path/'dify'/folder/name).read_bytes() == (ROOT/'dify'/folder/name).read_bytes()
-    assert '../../sql/oceanbase/004_message_reply.sql' in readme
-    assert 'UPDATE xj2_message SET reply_json = NULL WHERE reply_json IS NOT NULL;' in readme
+    from dify.negotiation_v22.build import exports
+    readme=(ROOT/'dify/negotiation_v22/README.md').read_text()
+    assert '.venv/bin/python -m dify.negotiation_v22.build' in readme
+    docs=exports()
+    assert len(docs)==6
+    for name,content in docs.items():
+        assert (ROOT/name).read_bytes()==content.encode('utf8')

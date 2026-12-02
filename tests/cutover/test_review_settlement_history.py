@@ -1,7 +1,7 @@
 """Unrelated cancelled command history must not erase a current settlement question."""
 import pytest
-from test_settlement_followup_revision import cash_desk,ask,answer,question_in,SETTLEMENT
-from test_reference_window_policy import OWNER
+from tests.cutover.test_settlement_followup_revision import cash_desk,ask,answer,question_in,SETTLEMENT
+from tests.cutover.test_reference_window_policy import OWNER
 @pytest.mark.parametrize('history_count',[99,200])
 @pytest.mark.parametrize('version',['0.15.3','1.17.1'])
 def test_settlement_survives_cancelled_history(tmp_path,history_count,version):

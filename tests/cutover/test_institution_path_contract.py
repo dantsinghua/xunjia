@@ -1,4 +1,5 @@
 """Approved institution/path contract; no real credentials, IM or network."""
+from tests.tls_material import ready_collector
 from collections import defaultdict
 from email import policy
 from email.parser import BytesParser
@@ -39,7 +40,7 @@ def pair(tmp_path):
     g=Paths();k=InstitutionKeys.from_auth(AUTH);paths=account_paths("wb-a","10001")
     local=k.binding("wb-a","10001","workspace-a");wire=k.binding("wb-a","10001")
     s=InstitutionTransport(local,g.client(paths["uplink_path"]),g.client(paths["downlink_path"]),tmp_path/"s.db",role="service",institution_owner=k.owner_id,clock=lambda:g.now)
-    c=InstitutionTransport(wire,g.client(paths["downlink_path"]),g.client(paths["uplink_path"]),tmp_path/"c.db",role="collector",institution_owner=k.owner_id,clock=lambda:g.now)
+    c=ready_collector(InstitutionTransport(wire,g.client(paths["downlink_path"]),g.client(paths["uplink_path"]),tmp_path/"c.db",role="collector",institution_owner=k.owner_id,clock=lambda:g.now))
     s.online_guard=lambda:True
     return g,k,s,c
 

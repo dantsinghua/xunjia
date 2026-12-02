@@ -151,17 +151,18 @@ def test_committed_journal_no_longer_holds_previous_secrets(tmp_path, monkeypatc
     assert credentials.snapshot(tmp_path) == identity('synthetic-new')
 
 
-def test_qt_journal_backup_is_removed_after_next_fix_save(tmp_path):
+def test_replacing_retired_qt_configuration_never_creates_a_secret_backup(tmp_path):
     path = tmp_path / 'qt.json'
-    qt_creds.write(path, {'enabled': False, 'source_id': 'qtrade', 'account_owners': {}, 'timezone': 'Asia/Shanghai',
-                          'journal_path': str(tmp_path / 'journal.jsonl')})
+    path.write_text(json.dumps({'enabled': False, 'source_id': 'qtrade', 'account_owners': {}, 'timezone': 'Asia/Shanghai',
+                          'journal_path': str(tmp_path / 'journal.jsonl')}),encoding="utf8")
+    path.chmod(0o600)
     control = QtControl(path, tmp_path / 'state')
     fix = {'host': 'qt.invalid', 'port': 9443, 'username': 'synthetic-login', 'password': 'synthetic-password',
            'sender_comp_id': 'TEST', 'target_comp_id': 'QTRADE', 'qt_account_ids': ['qt-alice']}
 
     async def run():
         first = await control.save('alice', {**fix, 'expected_revision': control.status('alice')['revision']})
-        assert list(tmp_path.glob('qt.json.journal-backup-*'))
+        assert not list(tmp_path.glob('qt.json.journal-backup-*'))
         await control.save('alice', {'expected_revision': first['revision'], 'qt_account_ids': []})
     asyncio.run(run())
     assert not list(tmp_path.glob('qt.json.journal-backup-*'))

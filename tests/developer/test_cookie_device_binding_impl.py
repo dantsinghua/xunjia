@@ -3,8 +3,15 @@ import asyncio
 
 import pytest
 
-from server.quote_credentials import load_for_probe, merged, save_quote, snapshot
+from server.quote_credentials import merged, save_quote, snapshot
 from server.quote_probe import probe_quote
+
+
+def supplier_state(directory):
+    """Inspect the saved supplier session without invoking a public credential login."""
+    values=merged({},directory)
+    return values['cookie'],values['device_id'],values['sid']
+
 
 
 @pytest.mark.parametrize('device_field', [{}, {'device_id': ''}, {'device_id': None}])
@@ -17,7 +24,7 @@ def test_new_cookie_device_replaces_implicit_saved_device_for_test_and_save(tmp_
     result = save_quote(body, tmp_path)
     assert result['device_id_set'] is True
     assert snapshot(tmp_path)['device_id'] == 'synthetic-new-device'
-    assert load_for_probe(tmp_path)[:2] == (body['cookie'], 'synthetic-new-device')
+    assert supplier_state(tmp_path)[:2] == (body['cookie'], 'synthetic-new-device')
 
 
 def test_first_save_can_derive_device_without_separate_field(tmp_path):
@@ -64,7 +71,7 @@ def test_loading_older_saved_cookie_derives_device_without_disk_mutation(tmp_pat
     (tmp_path / 'device_id.txt').write_text('synthetic-stale')
     (tmp_path / 'cookie.txt').chmod(0o600)
     (tmp_path / 'device_id.txt').chmod(0o600)
-    assert load_for_probe(tmp_path)[1] == 'synthetic-current'
+    assert supplier_state(tmp_path)[1] == 'synthetic-current'
     assert (tmp_path / 'device_id.txt').read_text() == 'synthetic-stale'
 
 

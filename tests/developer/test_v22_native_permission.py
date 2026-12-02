@@ -9,7 +9,7 @@ def test_final_permission_observes_barriers_after_native_claim(tmp_path, barrier
     clock=[1800000000.0]
     binding=Binding('synthetic-owner','synthetic-account','synthetic-wb',b'0123456789abcdef',b's'*32)
     ledger=ReceiverLedger(tmp_path/'receiver.db',binding,clock=lambda:clock[0])
-    wire={'command_id':'synthetic-command','owner_user_id':binding.owner_user_id,
+    wire={'op': 'send_text', 'account_epoch': 0, 'command_id':'synthetic-command','owner_user_id':binding.owner_user_id,
           'account_uid':binding.account_uid,'workbench_id':binding.workbench_id,
           'peer_id':'synthetic-peer','kind':'send_text','text':'synthetic test message',
           'content_hash':'e'*64,'control_version':1,'expires_at':clock[0]+120,'transport':'oss',

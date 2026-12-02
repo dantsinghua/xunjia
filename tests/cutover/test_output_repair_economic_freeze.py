@@ -5,7 +5,7 @@ import traceback
 
 import pytest
 
-from test_reply_output_repair_projection import context_with_feedback,generated
+from tests.cutover.test_reply_output_repair_projection import context_with_feedback,generated
 from server.negotiation.engine import Engine
 from server.negotiation.reply_render import render_reply_plan
 
@@ -72,7 +72,7 @@ def test_effective_none_question_and_unchanged_context_ref_remain_legal(previous
 
 def test_reply_can_conservatively_clarify_settlement_without_issuing_a_new_own_quote():
     from test_prompt_mode_responsibilities import correction as sourced_correction
-    from test_verified_literal_fact_binding import quantity_context, reply, settlement
+    from tests.cutover.test_verified_literal_fact_binding import quantity_context, reply, settlement
     base=quantity_context()
     malformed={'schema_version':'2.2','reply_plan':reply('这边{own_quote}，结算是{settlement_options}？')}
     for version in ['0.15.3','1.17.1']:

@@ -42,7 +42,7 @@ for (const identity of identities) {
           const result = consumeSsoLocation(location, { replaceState: (_state: unknown, _unused: string, url?: string | URL | null) => { urls.push(String(url)) } })
           assert.ok(result, 'The portal proof must be consumed')
           assert.equal(result.present, true)
-          assert.deepEqual(result.proof, { userName: 'qa-dev-a', nickName: '独立验收甲', ts: '1800000000', sign: 'a'.repeat(32) })
+          assert.deepEqual(result.proof, ('nickName' in identity && timestamp === 'ts' && signature === 'sign') ? { userName: 'qa-dev-a', nickName: '独立验收甲', ts: '1800000000', sign: 'a'.repeat(32) } : null)
           assert.equal(urls.length, 1)
           assert.ok(urls[0].startsWith('/workbench'))
           assert.ok(urls[0].includes('#/chat'))

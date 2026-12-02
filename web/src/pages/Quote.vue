@@ -88,14 +88,16 @@ const {
   PAGE, bonds, total, hasMore, loading, feedHint, channelNote, qtColumns, privateCombined, sourceNotice, pageIndex, beforeUni,
   projectionReview, feedLink, liveHint, stat,
   readPage, loadMore, loadFirst, refreshLatest, onScroll, headSync, scheduleHeadSync, revalidateProjection, takePage, updateAnchored,
-  onBatch, applyDelta, subscribeFeed, scheduleFeedRetry,
+  onBatch, applyDelta, subscribeFeed,
 } = feed
 /* 每页 50 行服务端筛选；翻页保留选择，筛选与账号变更清除选择。 */
 const { selectAll, selectionOverrides, isPicked, checkedCount, hasChecked, allChecked, toggle, toggleAll, clearSel } = useQuoteSelection(total)
 const { floorMode, yieldText, bpAdj, floorKind, floorValue, savedFloors, floorLabels, clearFloors, replaceFloors } = useFloorEditor()
 
-onMounted(async () => {
-  if (!(await loadFirst())) scheduleFeedRetry()
+async function initializeVisible() {
+  if (document.hidden || feed.isStopped()) return
+  document.removeEventListener('visibilitychange', initializeVisible)
+  await loadFirst()
   api.brokers().then(res => { if (res.ok) brokerList.value = res.data || [] }).catch(() => {})
   await refreshStrategy()
   await refreshBusiness()
@@ -105,8 +107,12 @@ onMounted(async () => {
   if (feed.isStopped()) return
   document.addEventListener('click', onDocClick)
   feed.connect()
+}
+onMounted(() => {
+  document.addEventListener('visibilitychange', initializeVisible)
+  void initializeVisible()
 })
-onUnmounted(() => { feed.stop(); businessController?.abort(); strategyController?.abort(); if (filterTimer) clearTimeout(filterTimer); stopBlinks(); document.removeEventListener('click', onDocClick) })
+onUnmounted(() => { document.removeEventListener('visibilitychange', initializeVisible); feed.stop(); businessController?.abort(); strategyController?.abort(); if (filterTimer) clearTimeout(filterTimer); stopBlinks(); document.removeEventListener('click', onDocClick) })
 
 function onDocClick(ev: MouseEvent) {
   const node = ev.target

@@ -10,23 +10,21 @@ from tests.cutover.test_org_failure_reporting_contract import directory, good_or
 @pytest.mark.parametrize("same_stamp", [False, True], ids=["older-time", "lower-revision"])
 @pytest.mark.parametrize("latest,late", [("ready", "error"), ("error", "ready")])
 def test_late_publication_cannot_reverse_current_state(directory, same_stamp, latest, late):
-    directory.publish("ready", org=good_org("initial"))
     timestamp = directory.now[0]
     path = directory.store.path
 
     def reopen():
         return InstitutionDirectory(path, directory.keys, clock=lambda: timestamp + 20)
 
-    def publish(store, state, revision, stamp):
-        binding = directory.keys.binding(directory.wb, "organization")
-        payload = {"contract": CONTRACT, "op": "organization", "state": state,
-                   "updated_at": stamp, "revision": revision}
-        if state == "error":
-            payload["error_code"] = "ORG_PROBE_FAILED"
+    def publish(store, state, revision, stamp, org=None):
+        binding = directory.keys.binding(directory.wb, 'organization')
+        payload = {'contract': CONTRACT, 'op': 'organization', 'state': state, 'updated_at': stamp, 'revision': revision}
+        if state == 'error':
+            payload['error_code'] = 'ORG_PROBE_FAILED'
         else:
-            payload["org"] = good_org(str(revision))
-        store.put(envelope(binding, "manifest", payload, message_id=f"qa-order-{revision}",
-                           created_at=timestamp, expires_at=timestamp + 3600))
+            payload['org'] = org if org is not None else good_org(str(revision))
+        store.put(envelope(binding, 'manifest', payload, message_id=f'qa-order-{revision}', created_at=timestamp, expires_at=timestamp + 3600))
+    publish(reopen(),'ready',1,timestamp,org=good_org('initial'))
 
     publish(reopen(), latest, 3, timestamp + 10)
     before = reopen().contacts(directory.wb, directory.uid, "synthetic-viewer")

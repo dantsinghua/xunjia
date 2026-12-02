@@ -1,4 +1,5 @@
 """Isolated QA workflow regression; synthetic records, no real model or sending."""
+from tests.market_source_support import public_book, qt_book
 from copy import deepcopy
 from datetime import datetime
 import json
@@ -19,16 +20,16 @@ def workflow(tmp_path, *, quotes=(), rows=None, qt=None):
         flowId=1, issueTime=NOW * 1000, ob=9.99, oo=9.98, clearing='+1')]
     market = MarketService(SimpleNamespace(market_overlays=lambda owner: ({}, {'000001.IB': {
         'kind': 'yield', 'value': '123.456', 'private': 'secret-floor'}})),
-        rows_provider=lambda channel, broker: deepcopy(public),
-        detail_provider=lambda code: {'quotes': deepcopy(quotes)}, qt_provider=qt)
+        public_source=public_book(lambda channel, broker: deepcopy(public)),
+        detail_provider=lambda code: {'quotes': deepcopy(quotes)}, qt_provider=qt_book(qt))
     flow = QAWorkflow(market, config_path=tmp_path/'config/qa-workflow.json', clock=lambda: NOW)
     flow.save(dict(enabled=True, base_url='https://dify.invalid', tool_base_url='https://app.invalid/xunjia',
                    app_key='synthetic-key', expected_revision=''))
     return flow
 
 
-def read(flow, action='best', owner='alice', queries=None):
-    _, token = flow._capability(owner, flow._load())
+def read(flow, action='best', owner='alice', queries=None, *, question=''):
+    _, token = flow._capability(owner, flow._load(), question)
     return flow.read_market(token, {'action': action, 'queries': ['000001.IB'] if queries is None else queries})
 
 
@@ -67,10 +68,18 @@ def test_quote_source_failure_is_sanitized_instead_of_exposing_connection_detail
         read(flow)
 
 
-def test_different_settlement_quotes_do_not_compete_with_same_day_basis(tmp_path):
-    flow = workflow(tmp_path, quotes=[quote(), quote(0.01, 8.88, clearing='+0')])
+def test_best_yields_across_settlements_unless_user_selects_same_day(tmp_path):
+    originals = [quote(), quote(0.01, 8.88, clearing='+0')]
+    flow = workflow(tmp_path, quotes=originals)
     row = read(flow)['data']['groups'][0]['candidates'][0]
-    assert (row['bid'], row['ofr'], row['clearing']) == (2.0, 2.2, '+1')
+    for side, field, best in (('bid', 'best_bid', min), ('ofr', 'best_ofr', max)):
+        expected = best((q for q in originals if q[field] is not None), key=lambda q: q[field])
+        assert (row[side], row[side+'_clearing']) == (expected[field], expected['clearing'])
+
+    selected = read(flow, queries=[row['code']], question=row['code'] + ' T+0')['data']['groups'][0]['candidates'][0]
+    zero = next(q for q in originals if q['clearing']=='+0')
+    assert (selected['bid'], selected['ofr']) == (zero['best_bid'], zero['best_ofr'])
+    assert (selected['bid_clearing'], selected['ofr_clearing']) == ('+0','+0')
 
 
 def test_capability_rejects_forgery_expiry_replay_and_send_action(tmp_path):
@@ -175,7 +184,7 @@ def test_full_app_routes_require_login_but_capability_callback_bypasses_ab_catch
     flow = workflow(tmp_path, quotes=[quote()])
     app = create_app(database_url='sqlite:///'+str(tmp_path/'app.sqlite'), market=flow.market,
         enable_background=False,
-        auth_config=AuthConfig(sso_secret='synthetic-sso', session_secret='synthetic-qa-session-key-over-32-bytes', clock=lambda: NOW))
+        auth_config=AuthConfig(sso_secret='synthetic-sso', session_secret='synthetic-qa-session-key-over-32-bytes', clock=lambda: NOW, state_dir=str(tmp_path / "state")))
     with TestClient(app) as client:
         for method, path in [('GET', '/api/qa/workflow'), ('PUT', '/api/qa/workflow'), ('POST', '/api/qa')]:
             assert client.request(method, path).status_code == 401
@@ -190,7 +199,7 @@ def test_full_app_routes_require_login_but_capability_callback_bypasses_ab_catch
         # The unchanged A/B catch-all rejects this undeclared name as a tool result.
         assert 'receipt_id' not in client.post('/api/agent/tools/qa_market', json={}).json()
         sign = hashlib.md5(f'alice|Alice|{int(NOW)}|synthetic-sso'.encode()).hexdigest()
-        token = client.post('/api/auth/sso', json=dict(userName='alice', nickName='Alice', ts=str(int(NOW)), sign=sign)).json()['token']
+        token = client.post('/api/auth/business-sso', json=dict(userName='alice', nickName='Alice', ts=str(int(NOW)), sign=sign)).json()['token']
         headers = {'Authorization': 'Bearer '+token}
         state = client.get('/api/qa/workflow', headers=headers).json()['data']
         assert state['enabled'] and 'synthetic-key' not in json.dumps(state)

@@ -18,7 +18,7 @@ const seed=(page:any,rows=[base])=>page.takePage(head(rows),'replace');
 function head(rowList:any[], extra:any={}) {
  const tail=rowList.at(-1);
  return {ok:true,data:rowList,total:rowList.length,hasMore:false,nextBefore:tail?.flowId??0,
-   nextUni:tail?.bondUniCode??0,privateCombined:false,quoteConfigRevision:'public',...extra};
+   nextUni:tail?.bondUniCode??0,source:'public',privateCombined:false,quoteConfigRevision:'public',...extra};
 }
 function isHead(url:string) {
  const parsed=new URL(url,'http://localhost');
@@ -48,7 +48,7 @@ test('XCR09 late filtered-out REST cannot erase an in-flight WS update',async()=
  assert.equal(page.bonds.value[0].ib,'—');assert.equal(page.bonds.value[0].hasActiveIntent,false);
 });
 test('XCR10 empty first page discovers newly available members',async()=>{
- const calls:string[]=[];globalThis.fetch=async(u)=>{calls.push(String(u));return String(u).includes('/api/bonds?')?response({ok:true,data:[base],total:1,hasMore:false}):response({ok:true,data:{items:[]}})};
+ const calls:string[]=[];globalThis.fetch=async(u)=>{calls.push(String(u));return String(u).includes('/api/bonds?')?response({source:'public',ok:true,data:[base],total:1,hasMore:false}):response({ok:true,data:{items:[]}})};
  const page=setup();seed(page,[]);await page.headSync();
  assert.equal(page.bonds.value.length,1);assert.equal(page.total.value,1);assert(calls.some(u=>u.includes('/api/bonds?')));
 });
@@ -80,7 +80,7 @@ test('XCR10 new head identity is prepended without moving the historical anchor'
  assert.equal(page.beforeUni.value,anchor.bondUniCode,'History must keep its original server cursor');
 });
 test('XCR11 account switch clears private overlays and open detail immediately',async()=>{
- globalThis.fetch=async()=>response({ok:true,data:[],total:0});
+ globalThis.fetch=async()=>response({source:'public',ok:true,data:[],total:0});
  imBinding.value={account_uid:'synthetic-A',workbench_id:'wb',version:1} as any;
  const page=setup();page.serverStatus[base.code]='已报价';page.floorKind[base.code]='yield';page.floorValue[base.code]=9.99;page.modalBond.value=base;
  imBinding.value={account_uid:'synthetic-B',workbench_id:'wb',version:2} as any;await nextTick();seed(page);

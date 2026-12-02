@@ -1,6 +1,4 @@
-"""V2 production HTTP projections and explicit human actions.
-Compatibility URLs map to new group/member state; no legacy-table queries.
-"""
+"""Production HTTP projections and explicit actions for inquiry groups and members."""
 from __future__ import annotations
 import asyncio
 import base64
@@ -12,10 +10,11 @@ import tempfile
 from contextlib import closing,nullcontext
 from fastapi import APIRouter,Body,Query,Request,HTTPException
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse,JSONResponse
 from .prices import InvalidFact,Price,number,comparison
 from .store import encoded, native_sent_at
 from ..channel_readiness import ChannelUnavailable
+from ..institution_selection import SelectionConflict
 from .application_store import TRANSPORT_RETIRED, status_label as label
 from .runtime import Inbox
 from ..market import parse_filter
@@ -144,15 +143,11 @@ def router(service,market,tools,transport,*,collector_selection=None):
             store.require_current_thread(tx,owner(request),member['thread_id'])
             rows=tx.execute('SELECT * FROM xj2_decision WHERE member_id=? ORDER BY created_at DESC LIMIT 100',(member_id,)).fetchall()
         return {'ok':True,'data':[{**dict(row),'result':json.loads(row['result_json'])} for row in rows]}
-    @r.post('/im/binding')
-    def bind(request:Request,body:dict=Body(default_factory=dict)):
-        if collector_selection and collector_selection.configured:
-            raise InvalidFact('请从采集端目录选择工作台和企点号，使用版本校验的选择接口')
-        return {'ok':True,'data':store.bind_account(owner(request),body.get('account_uid'),body.get('workbench_id'),body.get('transport','oss'))}
     @r.post('/im/binding/select')
     def select_collector(request:Request,body:dict=Body(default_factory=dict)):
         if not collector_selection or not collector_selection.configured:raise InvalidFact('当前服务尚未接入采集端目录发现')
-        return {'ok':True,'data':collector_selection.select(owner(request),body)}
+        try:return {'ok':True,'data':collector_selection.select(owner(request),body)}
+        except SelectionConflict as exc:return JSONResponse({'ok':False,'code':exc.code,'hint':str(exc)}, status_code=409)
     @r.post('/im/catalog/refresh')
     def refresh_collectors(request:Request):
         if not collector_selection or not collector_selection.configured:raise InvalidFact('当前服务尚未接入采集端目录发现')
@@ -277,21 +272,15 @@ def router(service,market,tools,transport,*,collector_selection=None):
     @r.post('/monitor/send')
     def send(request:Request,body:dict=Body(default_factory=dict)):
         return submission(request,lambda fence:service.manual_send(owner(request),body.get('cp'),body.get('text'),body.get('request_id'),binding_fence=fence))
-    @r.post('/im/send')
-    def im_send(request:Request,body:dict=Body(default_factory=dict)):
-        return submission(request,lambda fence:service.manual_send(owner(request),body.get('uin'),body.get('text'),body.get('request_id'),binding_fence=fence))
-    @r.post('/session/{session_id}/takeover')
-    def takeover(request:Request,session_id:str):
-        return set_sending(request, False, member_id=session_id)
     @r.post('/im/inquiry/session/pause')
     def pause(request:Request,body:dict=Body(default_factory=dict)):
-        mid=body.get('member_id') or body.get('session_id')
+        mid=body.get('member_id')
         if not mid:raise InvalidFact('请选择单券对手子会话，不能隐式暂停整个线程')
         return set_sending(request, False, member_id=mid)
     @r.post('/im/inquiry/session/resume')
     def resume(request:Request,body:dict=Body(default_factory=dict)):
         require_online(request)
-        mid=body.get('member_id') or body.get('session_id')
+        mid=body.get('member_id')
         if not mid:raise InvalidFact('请选择需要恢复的单券对手子会话')
         return set_sending(request, True, member_id=mid)
     @r.post('/im/inquiry/status')
@@ -428,7 +417,6 @@ def router(service,market,tools,transport,*,collector_selection=None):
         detail=market.detail(owner(request),code)
         if detail is None:return {'ok':False,'hint':'债券数据源尚无对应记录'}
         return {'ok':True,'data':detail}
-    @r.post('/tools/{name}')
     @r.post('/agent/tools/{name}')
     def tool(name:str,body:dict=Body(default_factory=dict)):
         from .chatflow import json_object
@@ -458,9 +446,6 @@ def router(service,market,tools,transport,*,collector_selection=None):
     @r.post('/im/inquiry/floor')
     def floor(request:Request,body:dict=Body(default_factory=dict)):
         kind=body.get('kind','bp');return save_floor(request,body.get('codes',[]),kind,body.get('bp') if kind=='bp' else body.get('value'))
-    @r.post('/instruction/floor')
-    def instruction(request:Request,body:dict=Body(default_factory=dict)):
-        return save_floor(request,list(dict.fromkeys(v['code'] for v in market.resolve(owner(request),body))),'bp',body.get('bp'))
     def strategy_view(prefs):
         value=prefs.get('strategy')
         return {'templates':[value] if value else [],'active_template_id':value.get('template_id') if value else None,'system':value.get('system',{}) if value else {},'configured':bool(value)}
@@ -495,8 +480,6 @@ def router(service,market,tools,transport,*,collector_selection=None):
     @r.post('/rfq/stop')
     def rfq_stop(request:Request,body:dict=Body(default_factory=dict)):
         return {'ok':True,'data':service.stop_sessions(owner(request),list(dict.fromkeys(v['code'] for v in market.resolve(owner(request),body))))}
-    @r.post('/rfq/start')
-    def rfq_start():raise InvalidFact('须先分配、预览并确认')
     def spreadsheet(rows,columns):
         from openpyxl import Workbook
         from openpyxl.cell import WriteOnlyCell

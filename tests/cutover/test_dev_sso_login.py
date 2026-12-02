@@ -26,7 +26,7 @@ def application(tmp_path, **overrides):
     config = dict(sso_secret=SECRET, session_secret=SESSION, clock=lambda: NOW)
     config.update(overrides)
     return create_app(database_url="sqlite:///" + str(tmp_path / "dev-sso.db"),
-                      auth_config=AuthConfig(**config), enable_background=False)
+                      auth_config=AuthConfig(**config, state_dir=str(tmp_path / "state")), enable_background=False)
 
 
 def assert_public_safe(response):
@@ -51,9 +51,9 @@ def assert_public_safe(response):
     return payload
 
 
-def test_auth_config_defaults_are_closed():
+def test_auth_config_defaults_are_closed(tmp_path):
     from server.auth import AuthConfig
-    config = AuthConfig()
+    config = AuthConfig(state_dir=str(tmp_path / "state"))
     assert config.dev_login is False
     assert config.dev_user_name == ""
     assert config.dev_nick_name == ""
@@ -83,7 +83,7 @@ def test_config_without_keys_does_not_enable_a_working_dev_login(tmp_path):
     with TestClient(app) as client:
         data = assert_public_safe(client.get("/api/auth/sso-config"))
         assert data.get("sso_configured") is False
-        response = client.post("/api/auth/sso", json=proof())
+        response = client.post("/api/auth/business-sso", json=proof())
         assert response.status_code in (401, 503)
         assert "token" not in response.json()
 
@@ -103,7 +103,10 @@ def test_portal_aliases_sign_in_and_read_only_fixed_binding(tmp_path, identity, 
     }
     body = {**names[identity], time_key: str(NOW), signature_key: proof()["sign"]}
     with TestClient(app) as client:
-        response = client.post("/api/auth/sso", json=body)
+        response = client.post("/api/auth/business-sso", json=body)
+        if (identity,time_key,signature_key)!=('canonical','ts','sign'):
+            assert response.status_code == 401 and 'token' not in response.json()
+            return
         assert response.status_code == 200, response.text
         assert response.json()["ok"] is True
         token = response.json()["token"]
@@ -132,7 +135,7 @@ def test_bad_portal_proof_never_issues_session(tmp_path, change):
     elif change == "bad-timestamp":
         body["ts"] = "NaN"
     with TestClient(application(tmp_path, dev_login=True)) as client:
-        response = client.post("/api/auth/sso", json=body)
+        response = client.post("/api/auth/business-sso", json=body)
         assert response.status_code == 401, response.text
         assert "token" not in response.json()
         assert SECRET not in response.text
@@ -140,7 +143,7 @@ def test_bad_portal_proof_never_issues_session(tmp_path, change):
 
 def test_session_has_xunjia_audience_and_rejects_ibquote_credentials(tmp_path):
     with TestClient(application(tmp_path)) as client:
-        token = client.post("/api/auth/sso", json=proof()).json()["token"]
+        token = client.post("/api/auth/business-sso", json=proof()).json()["token"]
         encoded, signature = token.split(".")
         payload = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
         assert payload["aud"] == "xunjia"
@@ -158,4 +161,4 @@ def test_session_has_xunjia_audience_and_rejects_ibquote_credentials(tmp_path):
         legacy_body = f"qa-dev-a|{NOW + 300}"
         legacy = base64.b64encode((legacy_body + "|" + hmac.new(SESSION.encode(), legacy_body.encode(), hashlib.sha256).hexdigest()).encode()).decode()
         for rejected in (foreign, ibquote, legacy, token[:-1] + ("0" if token[-1] != "0" else "1")):
-            assert client.get("/api/auth/me", headers={"X-Auth-Token": rejected}).status_code == 401
+            assert client.get("/api/auth/me", headers={'Authorization':'Bearer '+rejected}).status_code == 401

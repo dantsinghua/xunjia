@@ -136,9 +136,9 @@ def subpath_site(request, subpath_dist):
                 elif relative == '/api/monitor/chat': data = [{'id': 'synthetic-message', 'role': 'peer', 'text': '合成历史', 'time': '10:00:00'}]
                 elif relative == '/api/monitor/send': data = {'cmd_id': 'synthetic-subpath-command', 'status': 'queued'}
                 elif relative.startswith('/api/im/receipts/'): data = {'status': 'queued'}
-                elif relative == '/api/im/mq-config': data = {'editable': True, 'configured': True, 'backend': 'file_gateway', 'credentials_set': True, 'revision': 'synthetic', 'applied': True}
+                elif relative == '/api/im/mq-config': data = {'can_manage':True,'editable': True, 'configured': True, 'backend': 'file_gateway', 'credentials_set': True, 'revision': 'synthetic', 'applied': True}
                 elif relative in ('/api/im/rfq/status', '/api/im/inquiry/floor'): data = {'items': []}
-                self.response({'ok': True, 'data': data, 'total': 0, 'hasMore': False, 'nextBefore': 0}); return
+                self.response({'source':'public','ok': True, 'data': data, 'total': 0, 'hasMore': False, 'nextBefore': 0}); return
             if relative == '/assets/build-version.json' and state['version']:
                 self.response({'version': state['version']}); return
             if relative == '/blank.html':

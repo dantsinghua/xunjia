@@ -15,25 +15,84 @@ let pageToken = '', pollTimer;
 const requests = new Set();
 const status = document.getElementById('status');
 const tokenKey = 'xj_auth_token';
-// Same query/hash and legacy-field contract as web/src/lib/sso.ts.
+const sharedToken = () => localStorage.getItem(tokenKey) || '';
+const changeKey = 'xj_auth_change', pendingKey = 'xj_auth_pending_login';
+const changeId = () => localStorage.getItem(changeKey) || '';
+let observedToken = sharedToken(), sessionRevision = 0, pendingEpoch = null;
+// Use the same origin lock as the business page; HTTP sites use an IndexedDB write transaction.
+async function replaceSession(expected, next, current = () => true, epoch) {
+  const replace = () => {
+    const stored = sharedToken();
+    if (!current() || (epoch !== undefined && changeId() !== epoch)) return false;
+    if (stored !== expected && !(epoch !== undefined && !stored)) return false;
+    if (stored !== next) {
+      if (next) localStorage.setItem(tokenKey,next); else localStorage.removeItem(tokenKey);
+    }
+    if (epoch !== undefined) localStorage.setItem(changeKey, crypto.getRandomValues(new Uint32Array(4)).join('-'));
+    observedToken = next;
+    return true;
+  };
+  if (navigator.locks) return navigator.locks.request(tokenKey,replace);
+  return new Promise((resolve,reject) => {
+    let failed = false;
+    const fail = () => { failed = true; reject(new Error('无法同步浏览器登录状态，请刷新后重试')); };
+    const open = indexedDB.open(tokenKey,1);
+    open.onupgradeneeded = () => open.result.createObjectStore('session');
+    open.onerror = open.onblocked = fail;
+    open.onsuccess = () => {
+      const db = open.result;
+      if (failed) { db.close(); return; }
+      const tx = db.transaction('session','readwrite');
+      let changed = false;
+      tx.objectStore('session').get(0).onsuccess = () => { changed = replace(); };
+      tx.oncomplete = () => { db.close(); resolve(changed); };
+      tx.onabort = () => { db.close(); fail(); };
+    };
+  });
+}
+async function retire(token) {
+  if (!token) return true;
+  const controller = new AbortController(), timer = setTimeout(() => controller.abort(),5000);
+  try {
+    const response = await fetch('/xunjia/api/system/upgrade/session/logout', {method:'POST',headers:{Authorization:'Bearer '+token},keepalive:true,signal:controller.signal});
+    return response.ok || response.status === 401;
+  } catch { return false; }
+  finally { clearTimeout(timer); }
+}
+function checkSharedChange(force=false) {
+  const token = sharedToken();
+  if (!force && !token && pendingEpoch !== null && changeId() === pendingEpoch) return;
+  if (force || token !== observedToken || (pendingEpoch !== null && changeId() !== pendingEpoch)) {
+    observedToken = token; sessionRevision++; pendingEpoch = null; lockControls();
+    if (token) sessionStorage.removeItem(pendingKey);
+    status.textContent = '登录身份已变化，请刷新页面验证当前会话，或从门户重新进入。';
+  }
+}
+window.addEventListener('storage', event => {
+  if (event.key === tokenKey || event.key === changeKey || event.key === null) checkSharedChange(event.key === null);
+});
+window.addEventListener('pageshow', () => checkSharedChange());
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkSharedChange(); });
+window.addEventListener('hashchange', () => {
+  const incoming=consumeSsoLocation(); if(incoming.present) void initialize(incoming);
+});
+// Same portal fields, proof boundaries and URL scrubbing as web/src/lib/sso.ts.
 function consumeSsoLocation() {
-  const keys = ['userId','user_id','userName','user_name','nickName','nick_name','ts','timestamp','sign','md5','sig','token','secret'];
+  const fields = ['userName','nickName','ts','sign'];
+  const keys = [...fields,'userId','user_id','user_name','nick_name','timestamp','md5','sig','token','secret'];
   const query = new URLSearchParams(location.search), split = location.hash.indexOf('?');
   const hashPath = split < 0 ? location.hash : location.hash.slice(0, split);
   const hashQuery = new URLSearchParams(split < 0 ? '' : location.hash.slice(split + 1));
   const present = keys.some(key => query.has(key) || hashQuery.has(key));
   if (!present) return {present: false, proof: null};
-  localStorage.removeItem(tokenKey); // Incoming proof must never fall back to the previous identity.
-  const read = (...names) => {
-    for (const name of names) { const value = query.get(name) ?? hashQuery.get(name); if (value) return value.trim(); }
-    return '';
-  };
-  const legacy = read('userId','user_id'), user = read('userName','user_name');
-  const userName = legacy || user, nickName = read('nickName','nick_name') || (legacy ? user : '');
-  const ts = read('ts','timestamp'), sign = read('sign','md5','sig','token');
+  const [source,other] = query.has('userName') ? [query,hashQuery] : [hashQuery,query];
+  const values = fields.map(key => (source.get(key) || '').trim());
+  const valid = fields.every((key,i) => values[i] && source.getAll(key).length === 1 && !other.has(key))
+    && !keys.slice(fields.length).some(key => source.has(key) || other.has(key));
+  const [userName,nickName,ts,sign]=values;
   for (const key of keys) { query.delete(key); hashQuery.delete(key); }
   history.replaceState(null, '', location.pathname + (query.size ? '?' + query.toString() : '') + hashPath + (hashQuery.size ? '?' + hashQuery.toString() : ''));
-  return {present, proof: userName && nickName && ts && sign ? {userName,nickName,ts,sign} : null};
+  return {present, proof: valid ? {userName,nickName,ts,sign} : null};
 }
 function lockControls() {
   authenticated = false; job = null; refreshRevision++;
@@ -60,7 +119,7 @@ async function request(path = '', method = 'GET', bodyType = 'json') {
     });
     checkIdentity();
     if (response.status === 401) {
-      localStorage.removeItem(tokenKey); lockControls();
+      await replaceSession(pageToken,''); lockControls();
       throw new Error('登录已过期，请重新从门户进入询价以查看升级状态。');
     }
     const failure = response.status === 409 ? await response.clone().json().catch(() => null) : null;
@@ -92,7 +151,7 @@ async function refresh(method = 'GET') {
     if (revision !== refreshRevision) return false;
     if (!result.ok) throw new Error(result.message || '状态读取失败');
     job = result.data.job;
-    document.getElementById('log').disabled = !job;
+    document.getElementById('log').disabled = !job || result.data.can_read_diagnostics !== true;
     document.getElementById('start').disabled = !result.data.can_upgrade || !!(job && ['queued','downloading','verifying','installing','unknown'].includes(job.state));
     document.getElementById('recover').disabled = recovering || !result.data.can_upgrade || !job?.can_recover;
     const waiting = job?.recovery?.code === 'UPGRADE_RECOVERY_REQUESTED'
@@ -135,26 +194,49 @@ document.getElementById('log').onclick = async () => {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (error) { status.textContent = error.message; }
 };
-async function initialize() {
+async function initialize(entry) {
+  const revision = ++sessionRevision, old = sharedToken(), epoch = changeId();
+  const current = () => revision === sessionRevision;
+  const changed = '登录身份已变化，请刷新页面验证当前会话，或从门户重新进入。';
+  const incoming = entry || consumeSsoLocation();
+  let candidate = '';
+  lockControls();
   try {
-    const incoming = consumeSsoLocation();
     if (incoming.present) {
+      pendingEpoch = epoch;
+      sessionStorage.setItem(pendingKey,'portal');
       if (!incoming.proof) throw new Error('登录参数不完整，请重新从门户进入。');
+      const headers = {'Content-Type':'application/json'};
+      if (old) headers.Authorization = 'Bearer '+old;
       const response = await fetch('/xunjia/api/auth/sso', {
-        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(incoming.proof)
+        method:'POST', headers, body:JSON.stringify(incoming.proof)
       });
       const result = await response.json();
       if (!response.ok || !result.ok || typeof result.token !== 'string' || !result.token)
         throw new Error(result.hint || '登录验证失败，请重新从门户进入。');
-      localStorage.setItem(tokenKey, result.token);
+      candidate = result.token;
+      if (!await replaceSession(old,candidate,current,epoch) || sharedToken() !== candidate) throw new Error(changed);
+    } else if (sessionStorage.getItem(pendingKey)) {
+      throw new Error('上次登录未完成，请从门户重新进入。');
     }
-    pageToken = localStorage.getItem(tokenKey) || '';
+    if (!current()) throw new Error(changed);
+    sessionStorage.removeItem(pendingKey);
+    pageToken = observedToken = sharedToken();
     authenticated = !!pageToken;
     if (!authenticated) throw new Error('请重新从门户进入询价，以验证登录身份。');
     document.getElementById('refresh').disabled = false;
     await refresh();
-    if (authenticated) pollTimer = setInterval(() => { if (authenticated) refresh(); }, 5000);
-  } catch (error) { lockControls(); status.textContent = error.message; }
+    if (current() && authenticated) pollTimer = setInterval(() => { if (authenticated) refresh(); }, 5000);
+  } catch (error) {
+    if (!current()) return;
+    if (incoming.present && !candidate && old && sharedToken() === old && await retire(old)) {
+      try { await replaceSession(old,'',current); } catch { /* Keep the local portal gate on storage errors. */ }
+    }
+    if (current()) { lockControls(); status.textContent = error.message; }
+  } finally {
+    if (current()) pendingEpoch = null;
+    if (candidate && candidate !== sharedToken()) void retire(candidate);
+  }
 }
 initialize();
 </script></html>

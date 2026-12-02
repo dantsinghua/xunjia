@@ -25,7 +25,7 @@ class Reference:
 def setup(tmp_path):
     ref=Reference();now=[datetime(2026,10,16,23,59,tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()]
     app=create_app(submission_guard=lambda _owner: None, database_url='sqlite:///'+str(tmp_path/'recovery.sqlite'),enable_background=False,
-        auth_config=AuthConfig(clock=lambda:now[0]),reference_provider=ref,calendar=ref)
+        auth_config=AuthConfig(clock=lambda:now[0], state_dir=str(tmp_path / "state")),reference_provider=ref,calendar=ref)
     store=app.state.repository
     store.bind_account(OWNER,'synthetic-account','synthetic-valuation-workbench',transport='oss')
     group=store.create_group(OWNER,bond_code='SYN-A',our_side='BUY',target_volume='2000',trade_day='2026-10-16',
@@ -169,7 +169,7 @@ def test_application_market_loop_consumes_new_valuation_without_best_quote_delta
         'QB_MYSQL_USER':'synthetic','QB_MYSQL_PASSWORD':'synthetic','QB_MYSQL_DB':'synthetic',
         'XUNJIA_QUOTE_CACHE':str(tmp_path/'unused.sqlite')}.items():monkeypatch.setenv(key,value)
     app=create_app(database_url='sqlite:///'+str(tmp_path/'market-loop.sqlite'),enable_background=True,
-        auth_config=AuthConfig(clock=lambda:now,sso_secret='synthetic-only',session_secret='synthetic-session-at-least-32-characters'),
+        auth_config=AuthConfig(clock=lambda:now,sso_secret='synthetic-only',session_secret='synthetic-session-at-least-32-characters', state_dir=str(tmp_path / "state")),
         reference_provider=ref,calendar=ref)
     store=app.state.repository
     gid=store.create_group(OWNER,bond_code='SYN-A',our_side='BUY',target_volume='1000',trade_day=ref.day,

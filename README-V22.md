@@ -1,5 +1,8 @@
 # 当前唯一运行合同
 
+当前部署使用独立升级控制器、持久登录状态目录、FIX 行情与新版 A/B 谈价合同。旧文件行情、旧模型输入、无会话 ID 的登录令牌和平铺部署不再接入。现有业务记录和未决回执保留；旧认证或数据格式不能授权新的发送、升级或恢复。每日自动升级在没有设置时默认开启，已有开关照原值执行，启动不改写。
+
+
 生产入口：`server.app:create_app`；业务核心：`server/negotiation/`；传输：`its-relay-path-v1`。
 不保留旧业务后台、双通道邮件回退、本地队列协调器或旧 Dify Agent 流程。
 当前模型源码为 `dify/negotiation_v22/`，导出到 `chatflow_0153/v22-*.yml`、`chatflow_1171/v22-*.yml` 和现场 `site_workflows/*.yml`；六份文件统一由 `python -m dify.negotiation_v22.build` 重新生成（现场模型用 `dify/site_workflows/build.py --provider/--model` 参数）。

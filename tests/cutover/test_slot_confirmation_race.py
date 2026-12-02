@@ -6,7 +6,7 @@ import pytest
 from dify.negotiation_v22.node_code import decode_stage_result
 from server.negotiation.prices import InvalidFact
 from server.negotiation.slots import collect_candidates
-from test_reference_window_policy import DAY, OWNER, Desk
+from tests.cutover.test_reference_window_policy import DAY, OWNER, Desk
 from tests.negotiation_support import store_group
 
 
@@ -138,7 +138,7 @@ def test_explicit_illegal_confirmed_day_is_still_rejected_without_automatic_repa
     assert current_member(case)['reconfirm_day'] == TODAY
 
 
-def test_direct_legacy_store_commit_does_not_opt_in_to_automatic_day_confirmation(rolled):
+def test_current_direct_store_confirms_today_from_real_sent_question(rolled):
     case = rolled
     question(case)
     case.now += .1
@@ -152,12 +152,12 @@ def test_direct_legacy_store_commit_does_not_opt_in_to_automatic_day_confirmatio
     result = case.store.commit_analysis(OWNER, job['analysis_id'], job['lease_token'],
         scopes=scopes, observations=observations, unresolved=unresolved)
     assert result['accepted'] and not result['rejected']
-    assert case.quote()['price']['value'] == '3.15' and case.quote()['confirmed_day'] is None
-    assert current_member(case)['reconfirm_day'] == TODAY
+    assert case.quote()['price']['value'] == '3.15' and case.quote()['confirmed_day'] == TODAY
+    assert current_member(case)['reconfirm_day'] is None
 
 
 @pytest.mark.parametrize('opt_in', [False, True])
-def test_confirmation_policy_is_part_of_commit_replay_identity_and_does_not_mutate_input(rolled, opt_in):
+def test_confirmation_replay_has_one_result_and_rejects_old_optional_switch(rolled, opt_in):
     case = rolled
     command_id = question(case)
     case.now += .1
@@ -167,18 +167,18 @@ def test_confirmation_policy_is_part_of_commit_replay_identity_and_does_not_muta
     assert 'confirmed_day' not in canonical['observations'][0]['changes']
     scopes, observations, unresolved = case.engine._normalize(job['snapshot'], canonical)
     arguments = {'scopes': scopes, 'observations': observations, 'unresolved': unresolved,
-                 'reconfirm_current_quotes': opt_in}
+                 }
     original = deepcopy(arguments)
     saved = case.store.commit_analysis(OWNER, job['analysis_id'], job['lease_token'], **arguments)
     assert saved['accepted'] and not saved['rejected'] and arguments == original
     before = case.quote()
-    assert before['confirmed_day'] == (TODAY if opt_in else None)
+    assert before['confirmed_day'] == TODAY
     # A replay returns the already committed fact result, not a second inference
     # from a different receipt state or a different version of the policy.
     assert receipt(case, command_id, 'FAILED') == 'UNKNOWN'
     assert case.store.commit_analysis(OWNER, job['analysis_id'], job['lease_token'], **arguments) == saved
     assert case.quote() == before and arguments == original
-    with pytest.raises(InvalidFact, match='replay'):
+    with pytest.raises(TypeError,match='reconfirm_current_quotes'):
         case.store.commit_analysis(OWNER, job['analysis_id'], job['lease_token'],
                                    **{**arguments, 'reconfirm_current_quotes': not opt_in})
     assert case.quote() == before

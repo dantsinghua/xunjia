@@ -13,7 +13,7 @@ from server.app import create_app
 from server.auth import AuthConfig
 from server.health import contract
 from server.negotiation.schema import TABLES
-from test_production_flow import FakeFlows, FakeNative, User, OWNER
+from tests.cutover.test_production_flow import FakeFlows, FakeNative, User, OWNER
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -64,7 +64,7 @@ def test_cli_binding_is_read_by_real_me_api_and_repeat_preserves_control_and_pre
     assert cli(database, *arguments).returncode == 0
     native = FakeNative()
     app = create_app(submission_guard=lambda _owner:None, database_url='sqlite:///'+str(database),
-        auth_config=AuthConfig(sso_secret='synthetic-only', session_secret='synthetic-session-at-least-32-chars'),
+        auth_config=AuthConfig(sso_secret='synthetic-only', session_secret='synthetic-session-at-least-32-chars', state_dir=str(tmp_path / "state")),
         enable_background=False,  chatflows=FakeFlows(), transport=native)
     with TestClient(app) as client:
         client.headers['Authorization'] = 'Bearer '+app.state.auth.issue_token(User())

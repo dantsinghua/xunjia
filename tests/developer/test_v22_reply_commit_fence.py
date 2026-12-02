@@ -3,7 +3,7 @@ import pytest
 
 from server.negotiation.prices import InvalidFact, StaleDecision
 from server.negotiation.store import encoded
-from test_v22_reply_text_repair import OWNER, desk, response
+from tests.developer.test_v22_reply_text_repair import OWNER, desk, response
 from tests.negotiation_support import command_basis
 
 

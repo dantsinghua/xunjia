@@ -1,88 +1,14 @@
 """Dify 节点的解码入口，同时保留投影与校验函数的公共导出。"""
 from functools import cache
 import json
-import re
 from server.negotiation.model_feedback import (ANALYSIS_ASSOCIATION_CODE, MODEL_CONTRACT_ERRORS, OUTPUT_CONTRACT_MARKER,
                                                reply_correction_feedback, validate_analysis_association_feedback)
 from server.negotiation.reply_render import render_reply_plan
 from .slot_wire import decode_slot_observation, slot_candidate_index
 from .analysis_references import AnalysisAssociationError, analysis_reference_maps, analysis_reference_metadata
-from .context_projection import compact_context, validate_output_contract_feedback
+from .context_projection import compact_context, require_current_context, validate_output_contract_feedback
 from .result_validation import _validate_observation_batch, _validate_result_strict, validate_result
 from .output_repair import _decode_evidence_repairs, _decode_text_repair
-
-
-def _price_expression(value):
-    """Map an explicit model-selected spelling; never infer from raw evidence."""
-    if not isinstance(value, dict) or not {'basis', 'operation', 'bp'} & set(value):
-        return value
-    basis = value.get('basis')
-    if basis == '中债估值':
-        if (set(value) != {'basis', 'operation', 'bp'} or value['operation'] not in ('加', '减')
-                or not isinstance(value['bp'], str) or not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', value['bp'])):
-            raise ValueError('BP expression needs an explicit operation and unsigned decimal string')
-        return {'kind': 'YIELD', 'value': ('-' if value['operation'] == '减' else '') + value['bp'],
-                'notation': 'CHINABOND_BP'}
-    kinds = {'收益率': 'YIELD', '净价': 'NET_PRICE', '全价': 'DIRTY_PRICE', '收益率尾数': 'YIELD',
-             'NET_PRICE': 'NET_PRICE', 'DIRTY_PRICE': 'DIRTY_PRICE'}
-    if not isinstance(basis, str) or basis not in kinds:
-        raise ValueError('Unknown explicit price basis')
-    allowed = {'basis', 'value'} | ({'settlement_date'} if kinds[basis] in ('NET_PRICE', 'DIRTY_PRICE') else set())
-    if (set(value) - allowed or not isinstance(value.get('value'), str) or not value['value'].strip()
-            or ('settlement_date' in value and (not isinstance(value['settlement_date'], str) or not value['settlement_date'].strip()))):
-        raise ValueError('Price expression has mixed, missing or unsupported fields')
-    if basis == '收益率尾数' and not re.fullmatch(r'[0-9]{2}', value['value']):
-        raise ValueError('Yield suffix expression must preserve two digits')
-    result = {'kind': kinds[basis], 'value': value['value'],
-              'notation': 'YIELD_SUFFIX' if basis == '收益率尾数' else 'ABSOLUTE'}
-    if 'settlement_date' in value:
-        result['settlement_date'] = value['settlement_date']
-    return result
-
-
-def _has_price_expression(result):
-    observations = result.get('observations')
-    if not isinstance(observations, list):
-        return False
-    for observation in observations:
-        fields = observation.get('fields') if isinstance(observation, dict) else None
-        if not isinstance(fields, list):
-            continue
-        for field in fields:
-            if (isinstance(field, dict) and field.get('field') == 'price' and isinstance(field.get('value'), dict)
-                    and {'basis', 'operation', 'bp'} & set(field['value'])):
-                return True
-    return False
-
-
-class WireFieldError(ValueError):
-    def __init__(self, reason, path):
-        super().__init__(reason)
-        self.path = path
-
-
-def _paired_observation(observation):
-    if not isinstance(observation, dict) or 'fields' not in observation:
-        return observation
-    if 'changes' in observation or 'evidence' in observation:
-        raise ValueError('Paired fields cannot mix with canonical changes or evidence')
-    fields = observation['fields']
-    if not isinstance(fields, list) or not 1 <= len(fields) <= 6:
-        raise ValueError('Expected a bounded nonempty paired field list')
-    changes, evidence = {}, {}
-    for index, item in enumerate(fields):
-        if not isinstance(item, dict) or set(item) != {'field', 'value', 'evidence'}:
-            raise ValueError('Each paired field requires its own value and evidence')
-        field = item['field']
-        if not isinstance(field, str) or field not in ('price', 'volume_wan', 'assertion', 'validity', 'finality', 'confirmed_day') or field in changes:
-            raise ValueError('Paired field name is unknown or repeated')
-        try:
-            changes[field] = _price_expression(item['value']) if field == 'price' else item['value']
-        except ValueError as exc:
-            raise WireFieldError(str(exc), 'fields['+str(index)+'].value') from exc
-        evidence[field] = item['evidence']
-    return {**{key: value for key, value in observation.items() if key != 'fields'},
-            'changes': changes, 'evidence': evidence}
 
 
 def _complete_known_outbound_scopes(result, context):
@@ -113,7 +39,7 @@ def _decode_confirmation_requests(result, context, stage, *, ordinary_analysis_r
     confirmations = result.get('confirmation_requests', [])
     if not confirmations:
         return None
-    if stage != 'analysis' or ('validation_feedback' in context and not ordinary_analysis_recovery) or result.get('tool_requests') or result.get('history_requests'):
+    if stage != 'analysis' or ('validation_feedback' in context and not ordinary_analysis_recovery) or result.get('tool_requests'):
         raise ValueError('Reference confirmation requires an ordinary final analysis')
     if not isinstance(confirmations, list) or len(confirmations) > 100:
         raise ValueError('Unbounded reference confirmations')
@@ -174,19 +100,19 @@ def _decode_observation_batch(result, context, stage, *, ordinary_analysis_recov
         return slot_candidate_index(context)
 
     def decode(observation):
-        if not isinstance(observation, dict) or 'slots' not in observation:
-            return _paired_observation(observation)
+        if not isinstance(observation, dict) or 'slots' not in observation or 'meaning' not in observation:
+            raise ValueError('Analysis observation requires source-bound slots and meaning')
         if ordinary_analysis_recovery and not {'member_id', 'source_ids'} <= set(observation):
             raise ValueError('Association correction needs explicit member and source IDs')
         return decode_slot_observation(observation, context, candidate_index=candidates)
 
     def error_details(index, observation, exc):
-        if not isinstance(observation, dict) or not (isinstance(exc, WireFieldError) or 'slots' in observation):
+        if not isinstance(observation, dict):
             return {}
         mid = observation.get('member_id')
         if 'member_id' not in observation and 'meaning' in observation and len(context.get('members', [])) == 1:
             mid = context['members'][0]['member_id']
-        path = exc.path if isinstance(exc, WireFieldError) else 'slots'
+        path = 'slots'
         return {'member_id': mid, 'side': observation.get('side'), 'validation_path': f'observations[{index}].{path}'}
 
     return _validate_observation_batch(result, context, stage, decode=decode, error_details=error_details)
@@ -198,6 +124,9 @@ def decode_stage_result(result, context, stage):
         raise ValueError('Expected V2.2 result')
     if not isinstance(context, dict) or context.get('schema_version') != '2.2' or context.get('stage') != stage:
         raise ValueError('Wrong stage context')
+    require_current_context(context)
+    if 'history_requests' in result:
+        raise ValueError('Private model history requests are not supported')
     feedback = context.get('validation_feedback')
     output_correction = isinstance(feedback, dict) and feedback.get('mode') == 'OUTPUT_CONTRACT'
     ordinary_analysis_recovery = stage == 'analysis' and output_correction
@@ -209,13 +138,13 @@ def decode_stage_result(result, context, stage):
         else:
             raise ValueError('Invalid output-contract correction stage')
     ordinary_reply = stage == 'reply' and ('validation_feedback' not in context or output_correction)
-    if ordinary_analysis_recovery and not result.get('tool_requests') and not result.get('history_requests'):
+    if ordinary_analysis_recovery and not result.get('tool_requests'):
         _validate_result_strict({**result, 'observations': []}, context, stage)
         # Complete coverage is already required. Validate known native scopes
         # without adopting the helper's filled/reordered copy as a repair.
         _complete_known_outbound_scopes(result, context)
     if (stage == 'analysis' and 'validation_feedback' not in context
-            and not result.get('tool_requests') and not result.get('history_requests')):
+            and not result.get('tool_requests')):
         result = _complete_known_outbound_scopes(result, context)
     confirmed = _decode_confirmation_requests(
         result, context, stage, ordinary_analysis_recovery=ordinary_analysis_recovery,
@@ -232,13 +161,9 @@ def decode_stage_result(result, context, stage):
             output_correction=output_correction, feedback=feedback)
     if ordinary_reply and result.get('action') == 'SEND':
         raise ValueError('Current reply flow requires a source-bound reply_plan')
-    if _has_price_expression(result) and (stage != 'analysis' or ('validation_feedback' in context and not ordinary_analysis_recovery)
-            or result.get('tool_requests') or result.get('history_requests')):
-        raise ValueError('Price expressions require an ordinary final analysis response')
-    # Full repair responses retain their old path, including backend frozen-
-    # field rejection. Never extract a benign patch from an overreaching reply.
-    if (context.get('validation_feedback') and not ordinary_analysis_recovery or stage != 'analysis' or result.get('tool_requests')
-            or result.get('history_requests') or not isinstance(result.get('observations'), list)):
+    if feedback and not output_correction:
+        raise ValueError('Repair requires the requested bounded patch')
+    if stage != 'analysis' or result.get('tool_requests') or not isinstance(result.get('observations'), list):
         return validate_result(result, context, stage)
     return _decode_observation_batch(
         result, context, stage, ordinary_analysis_recovery=ordinary_analysis_recovery)

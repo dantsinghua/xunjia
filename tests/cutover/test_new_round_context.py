@@ -4,21 +4,21 @@ import json
 import pytest
 
 from server.negotiation.prices import LimitPolicy
-from test_production_flow import NOW, OWNER, confirm, desk, draft, item, raw
+from tests.cutover.test_production_flow import NOW, OWNER, confirm, desk, draft, item, raw
 from test_acceptance_contract import current, observation, setup_groups
 from test_private_history_requests import request, scope_only
 from tests.negotiation_support import store_group
 
 
-def completed_round(desk, *, archived=False):
+def completed_round(desk, *, archived=False, padding=21):
     app, client, flows, _, clock = desk
     group = setup_groups(desk, stopped=False)["SYN-A"]
     peer = group["peers"][0]
     anchor = next(m for m in app.state.repository.context(OWNER, peer["member_id"]) if m["direction"] == "out")
     flows.analyze = scope_only
     old_ids = [anchor["message_id"]]
-    for index in range(1, 22):
-        old_ids.append(raw(app, peer["thread_id"], "SYN-A 本轮实际历史交流", seq=index))
+    for index in range(1, padding + 1):
+        old_ids.append(raw(app, peer['thread_id'], 'SYN-A 本轮实际历史交流', seq=index))
     app.state.negotiation_engine.analyze_thread(OWNER, peer["thread_id"])
     final = raw(app, peer["thread_id"], "SYN-A 3.15出1000万，已是最终实价，不能再让", seq=22)
     old_ids.append(final)
@@ -108,7 +108,7 @@ def test_new_round_default_twenty_is_global_same_bond_same_peer_not_member_id(de
 
 
 @pytest.mark.parametrize("archived", [False, True])
-def test_new_round_can_fetch_old_native_anchor_and_confirm_it_without_old_round_write(desk, archived, monkeypatch):
+def test_new_round_cannot_fetch_outside_native_anchor_or_change_either_round(desk, archived, monkeypatch):
     app, _, flows, _, _ = desk
     _, old_peer, anchor, _ = completed_round(desk, archived=archived)
     old_quote = current(app, old_peer).dump()
@@ -117,29 +117,21 @@ def test_new_round_can_fetch_old_native_anchor_and_confirm_it_without_old_round_
     calls = []
     def analyze(snapshot):
         calls.append(snapshot)
-        if len(calls) == 1:
-            return request(new_peer["member_id"], [anchor["message_id"]])
-        assert [m["message_id"] for m in snapshot["history_results"][0]["messages"]] == [anchor["message_id"]]
-        msg = next(m for m in snapshot["messages"] if m["message_id"] == incoming)
-        value = observation(new_peer, msg, price="3.20", segment=msg["text"])
-        value["evidence"]["price"] = [anchor["message_id"], incoming]
-        value["segments"].append({"message_id": anchor["message_id"], "text": anchor["text"]})
-        return {"schema_version": "2.2", "scopes": {m["message_id"]: [new_peer["member_id"]] for m in snapshot["messages"]},
-                "observations": [value], "unresolved": {}}
+        return request(new_peer['member_id'], [anchor['message_id']])
     flows.analyze = analyze
     # Reproduce this historical positive without changing current-round policy.
-    monkeypatch.setattr(app.state.negotiation_engine, 'context_policy_revision',
-                        'explicit_anchors_v0')
-    saved = app.state.negotiation_engine.analyze_thread(OWNER, new_peer["thread_id"])
-    assert saved["facts_committed"] and not saved["rejected"], saved
-    assert len(calls) == 2
-    assert current(app, new_peer).price.value == "3.20" and current(app, new_peer).volume_wan == "500"
+    before = current(app,new_peer).dump()
+    saved = app.state.negotiation_engine.analyze_thread(OWNER, new_peer['thread_id'])
+    assert len(calls) == 1 and saved['facts_committed'] is False
+    assert 'Private model history requests are not supported' in saved['repair']['stage_error']
+    assert anchor['message_id'] not in {row['message_id'] for row in calls[0]['members'][0]['context']}
+    assert current(app,new_peer).dump() == before
     assert current(app, old_peer).dump() == old_quote
 
 
 def seed_cross_round_dependency(desk, *, final=False):
     app, _, flows, _, _ = desk
-    _, old_peer, anchor, _ = completed_round(desk, archived=True)
+    _, old_peer, anchor, _ = completed_round(desk, archived=True, padding=6)
     group, peer, _ = new_round(desk)
     volume = "1000" if final else "500"
     text = "SYN-A 按上一轮你那条报价出" + volume + "万"
@@ -147,26 +139,15 @@ def seed_cross_round_dependency(desk, *, final=False):
         text += "，已是最终实价，不能再让"
     incoming = raw(app, peer["thread_id"], text, seq=100)
     def analyze(snapshot):
-        if not snapshot.get("history_results"):
-            return request(peer["member_id"], [anchor["message_id"]])
-        msg = next(m for m in snapshot["messages"] if m["message_id"] == incoming)
-        value = observation(peer, msg, price="3.20", volume=volume,
-            finality="FINAL" if final else "NEGOTIABLE", segment=msg["text"])
-        value["evidence"]["price"] = [anchor["message_id"], incoming]
-        value["segments"].append({"message_id": anchor["message_id"], "text": anchor["text"]})
-        return {"schema_version": "2.2", "scopes": {m["message_id"]: [peer["member_id"]] for m in snapshot["messages"]},
-                "observations": [value], "unresolved": {}}
+        assert any((row['message_id'] == anchor['message_id'] for row in snapshot['members'][0]['context']))
+        msg = next((m for m in snapshot['messages'] if m['message_id'] == incoming))
+        value = observation(peer, msg, price='3.20', volume=volume, finality='FINAL' if final else 'NEGOTIABLE', segment=msg['text'])
+        value['evidence']['price'] = [anchor['message_id'], incoming]
+        value['segments'].append({'message_id': anchor['message_id'], 'text': anchor['text']})
+        return {'schema_version': '2.2', 'scopes': {m['message_id']: [peer['member_id']] for m in snapshot['messages']}, 'observations': [value], 'unresolved': {}}
     flows.analyze = analyze
     engine = app.state.negotiation_engine
-    policy = engine.context_policy_revision
-    assert policy == 'latest_quote_confirmation_v1'
-    try:
-        # Seed an actually committed historical dependency under its own policy.
-        engine.context_policy_revision = 'explicit_anchors_v0'
-        saved = engine.analyze_thread(OWNER, peer["thread_id"])
-    finally:
-        engine.context_policy_revision = policy
-    assert engine.context_policy_revision == 'latest_quote_confirmation_v1'
+    saved = engine.analyze_thread(OWNER,peer['thread_id'])
     assert saved["facts_committed"] and not saved["rejected"], saved
     assert current(app, peer).price.value == "3.20"
     # The anchor remains scoped to its old round. This is a real logical-history

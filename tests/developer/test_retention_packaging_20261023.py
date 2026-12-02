@@ -1,4 +1,5 @@
 """Packaging regression inputs remain current and preserve BOM source bytes."""
+from tests.release.collector_bundle_support import collector_fixture
 import ast
 import importlib.util
 import json
@@ -46,7 +47,7 @@ def test_package_builder_parses_bom_without_rewriting_source(tmp_path, monkeypat
     template.write_bytes((ROOT / 'config/xunjia.env.example').read_bytes())
     files = {'app/relay/bom.py': source, 'config/xunjia.env.example': template}
     # Include the real required modules; the runtime completeness gate stays enabled.
-    for name in ('__init__.py', 'managed_session.py', 'qb_gateway.py', 'qb_sign.py',
+    for name in ('__init__.py', 'managed_session.py', 'qb_login.py','qb_gateway.py', 'qb_sign.py',
                  'qb_ws.py', 'qb_apollo.py', 'pb_raw.py', 'store.py'):
         target = tmp_path / 'collector' / name
         target.parent.mkdir(exist_ok=True)
@@ -68,18 +69,16 @@ def test_package_builder_parses_bom_without_rewriting_source(tmp_path, monkeypat
     files.update({'frontend/dist/' + path.relative_to(dist).as_posix(): path
                   for path in dist.rglob('*') if path.is_file()})
     monkeypatch.setattr(build, 'ROOT', tmp_path)
-    monkeypatch.setattr(build, 'input_files', lambda _: dict(files))
+    monkeypatch.setattr(build, 'input_files', lambda _, *, release: dict(files))
 
     def synthetic_revision(command, *, cwd, text):
         assert command == ['git', 'rev-parse', 'HEAD'] and cwd == tmp_path and text is True
         return '1' * 40 + '\n'
 
     monkeypatch.setattr(build.subprocess, 'check_output', synthetic_revision)
-    collector = tmp_path / 'collector.whl'
-    with zipfile.ZipFile(collector, 'w'):
-        pass
-    (tmp_path / 'collector-runtime-manifest.json').write_text(json.dumps({
-        'sha256': build.sha256(collector), 'source_hashes': {}}))
+    collector=collector_fixture(tmp_path,tmp_path/'runtime-fixture')
+    from scripts.build_collector_runtime import FILES
+    files.update({'app/'+rel: tmp_path/rel for rel in FILES})
     for arch in ('x86_64', 'aarch64', 'common'):
         path = tmp_path / 'wheels' / arch
         path.mkdir(parents=True)

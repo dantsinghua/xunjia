@@ -13,7 +13,11 @@ CASES=json.loads(Path(__file__).with_name('recovery_sso_cases_20261102.json').re
 KEYS={'userId','user_id','userName','user_name','nickName','nick_name','ts','timestamp','sign','md5','sig','token','secret'}
 
 
-def recovery_page(tmp_path,row,*,fault=None):
+EXCHANGE = '/xunjia/api/auth/sso'
+RETIRE = '/xunjia/api/system/upgrade/session/logout'
+
+
+def recovery_page(tmp_path,row,*,fault=None,interrupt_exchange=False):
     # Diagnostics need operator rights; with a broken channel the job's own submitter qualifies.
     case=make_case(tmp_path,job_owner='new-owner');body=proof(age=120 if fault=='expired' else 0)
     if fault=='signature':body['sign']='0'*32
@@ -21,19 +25,26 @@ def recovery_page(tmp_path,row,*,fault=None):
     def replace(items):return {key:value.replace('$TS',body['ts']).replace('$SIGN',body.get('sign','')) for key,value in items.items()}
     query={**replace(row['query']),'keep':'1'};fragment={**replace(row['hash']),'panel':'logs'}
     url='http://recovery.invalid/xunjia/?'+urlencode(query)+'#/link?'+urlencode(fragment)
-    old=case.valid_old if fault else case.expired
+    old=case.valid_old if fault or interrupt_exchange else case.expired
     with TestClient(case.app) as client,sync_playwright() as engine:
         browser=engine.chromium.launch(headless=True);context=browser.new_context(accept_downloads=True)
-        context.add_init_script('localStorage.setItem("xj_auth_token",'+json.dumps(old)+')')
+        context.add_init_script('if (!sessionStorage.getItem("test_seeded")) { localStorage.setItem("xj_auth_token",'
+                                +json.dumps(old)+'); sessionStorage.setItem("test_seeded","1") }')
         page=context.new_page();events=[]
+        offline = interrupt_exchange
         def route(intercept):
             request=intercept.request;path=urlsplit(request.url).path
             if path=='/xunjia/':
                 intercept.fulfill(status=200,content_type='text/html',body=(ROOT/'deploy/upgrade-recovery.html').read_text());return
             if path.startswith('/xunjia/api/'):
                 event={'path':path,'method':request.method,'authorization':request.headers.get('authorization',''),'url':page.url}
+                if path in (EXCHANGE, RETIRE):
+                    event['prior_stored'] = page.evaluate('(old) => localStorage.getItem("xj_auth_token") === old', old)
                 if request.method=='POST':event['body']=request.post_data_json
                 events.append(event)
+                if offline:
+                    intercept.abort('internetdisconnected')
+                    return
                 response=client.request(request.method,path[len('/xunjia'):],
                     headers={'Authorization':request.headers.get('authorization','')},
                     **({'json':request.post_data_json} if request.method=='POST' else {}))
@@ -42,27 +53,47 @@ def recovery_page(tmp_path,row,*,fault=None):
             intercept.abort()
         page.route('**/*',route)
         try:
+            if interrupt_exchange:
+                prior_user = case.auth.verify_token(old)
+                assert prior_user is not None
+                with page.expect_event('requestfailed', predicate=lambda request: urlsplit(request.url).path == RETIRE):
+                    page.goto(url)
+                page.reload()
+                expect(page.locator('#status')).to_contain_text('门户')
+                for button in ('refresh', 'log', 'start', 'recover'):
+                    expect(page.locator('#'+button)).to_be_disabled()
+                expect(page.locator('body')).not_to_contain_text(prior_user.display_name)
+                assert page.evaluate('localStorage.getItem("xj_auth_token")') == old
+                assert case.auth.verify_token(old) == prior_user
+                assert [event['path'] for event in events] == [EXCHANGE, RETIRE]
+                assert all(event['method'] == 'POST' and event['authorization'] == 'Bearer '+old
+                           and event['prior_stored'] for event in events)
+                events.clear()
+                offline = False
             page.goto(url)
-            if fault:
+            if fault or not row['accepted']:
                 expect(page.locator('#status')).to_contain_text('登录')
                 expect(page.locator('#refresh')).to_be_disabled();expect(page.locator('#log')).to_be_disabled()
                 expect(page.locator('#start')).to_be_disabled()
                 assert page.evaluate('localStorage.getItem("xj_auth_token")') is None
-                assert all(event['authorization']!='Bearer '+old for event in events)
-                assert not any(event['path'].startswith('/xunjia/api/system/upgrade') for event in events)
-                assert len(events)==int(fault!='partial')
+                expected = [EXCHANGE] if row['accepted'] and fault != 'partial' else []
+                assert [event['path'] for event in events] == expected + [RETIRE]
+                assert all(event['method'] == 'POST' and event['authorization'] == 'Bearer '+old
+                           and event['prior_stored'] for event in events)
+                assert case.auth.verify_token(old) is None
             else:
                 expect(page.locator('#log')).to_be_enabled();expect(page.locator('#start')).to_be_disabled()
                 actual=page.evaluate('localStorage.getItem("xj_auth_token")')
                 assert actual!=old and case.auth.verify_token(actual).user_id=='new-owner'
-                sso=[event for event in events if event['path']=='/xunjia/api/auth/sso']
+                sso=[event for event in events if event['path']==EXCHANGE]
                 assert len(sso)==1 and sso[0]['method']=='POST' and sso[0]['body']==body
-                assert not sso[0]['authorization']
+                assert sso[0]['authorization'] == 'Bearer '+old and sso[0]['prior_stored']
+                assert case.auth.verify_token(old) is None
                 assert sso[0]['url']=='http://recovery.invalid/xunjia/?keep=1#/link?panel=logs'
                 with page.expect_download() as downloaded:page.locator('#log').click()
                 data=Path(downloaded.value.path()).read_text()
                 assert JOB in data
-                assert all(event['authorization']!='Bearer '+old for event in events)
+                assert all(event['authorization']=='Bearer '+actual for event in events if event['path'] != EXCHANGE)
             parsed=urlsplit(page.url)
             assert not KEYS.intersection(parse_qs(parsed.query))
             assert not KEYS.intersection(parse_qs(parsed.fragment.split('?',1)[-1]))
@@ -73,6 +104,8 @@ def recovery_page(tmp_path,row,*,fault=None):
 @pytest.mark.parametrize('row',CASES,ids=[item['name'] for item in CASES])
 def test_expired_token_fresh_proof_recovers_logs_with_url_cleanup(tmp_path,row):
     recovery_page(tmp_path,row)
+    if row['accepted']:
+        recovery_page(tmp_path/'offline',row,interrupt_exchange=True)
 
 
 @pytest.mark.parametrize('fault',['signature','expired','partial'])

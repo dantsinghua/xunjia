@@ -23,7 +23,7 @@ const canSave=computed(()=>!!selected.value?.expected_result_hash && ['sent','fa
   && evidence.value.trim().length>=8 && evidence.value.length<=1000 && confirmed.value && !busy.value && !loading.value
   && (result.value!=='sent' || (!!nativeId.value.trim() && nativeId.value.length<=160 && !nativeId.value.includes('\0'))))
 function clearDecision(){selected.value=null;result.value='';evidence.value='';nativeId.value='';confirmed.value=false;saveError.value=''}
-function choose(item:UnknownCommand){if(busy.value)return;clearDecision();selected.value=item}
+function choose(item:UnknownCommand){if(busy.value||selected.value===item)return;clearDecision();selected.value=item}
 function diagnostic(code:string|null){
   if(code==='RETIRED_COMMAND_FROZEN_WIRE_UNAVAILABLE')return '原命令缺少可用的冻结通道，无法自动核对；请核查原账号的原生记录。'
   return code || '暂无自动核对诊断；仍须查验原始记录。'
@@ -54,7 +54,7 @@ async function save(){
   finally{if(current===generation)busy.value=false}
 }
 watch([result,evidence,nativeId],()=>{confirmed.value=false},{flush:'sync'})
-watch(()=>[props.open,accountScope()],()=>{
+watch([() => props.open, accountScope],()=>{
   generation++;loadController?.abort();items.value=[];clearDecision();busy.value=false;loading.value=false;loadError.value=''
   if(props.open)void reload()
 },{immediate:true,flush:'sync'})

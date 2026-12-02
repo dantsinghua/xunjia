@@ -336,17 +336,10 @@ class _Store:
                 if row['fingerprint']!=fp or row['route']!=route:
                     raise ProtocolError('已有命令不能换正文或静默换路')
                 return result(command,row['status'],row['evidence'])
-            if op == 'query':
-                # Adopt every old bucket conservatively in the same claim transaction.
-                # Even a pre-upload crash is not proof that another query is safe.
-                legacy=db.execute("SELECT * FROM tx_outbox WHERE scope=? AND id=? AND op LIKE 'query:%' ORDER BY created",(self.scope,command['command_id'])).fetchall()
-                if legacy:
-                    if any(row['fingerprint']!=fp or row['route']!=route for row in legacy):
-                        raise ProtocolError('已有命令不能换正文或静默换路')
-                    previous=next((row for row in legacy if row['status']=='unknown'),legacy[-1])
-                    db.execute('INSERT INTO tx_outbox VALUES(?,?,?,?,?,?,?,?)',
-                        (self.scope,command['command_id'],op,route,fp,previous['status'],previous['evidence'],previous['created']))
-                    return result(command,previous['status'],previous['evidence'])
+            if op=='query' and db.execute("SELECT 1 FROM tx_outbox WHERE scope=? AND id=? AND op LIKE 'query:%' LIMIT 1",
+                                          (self.scope,command['command_id'])).fetchone():
+                # An unsupported prior attempt is evidence of uncertainty, never a new claim.
+                return result(command,'unknown','previous-query-requires-reconciliation')
             db.execute('INSERT INTO tx_outbox VALUES(?,?,?,?,?,?,?,?)',(self.scope,command['command_id'],op,route,fp,'pending','submission-claimed',now))
         return None
 

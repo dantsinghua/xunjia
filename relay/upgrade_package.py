@@ -29,7 +29,7 @@ _RELEASE_CONFIG = frozenset({
     'config/xunjia.env.example', 'config/README.md', 'config/institution-connection.example.json',
     'config/institution-auth.example.yaml', 'config/bond-dictionary.mysql.example.json',
     'config/bond-dictionary.file.example.json', 'config/qt-connection.example.json',
-    'config/qt-journal.example.json', 'config/aggregation-measurement.json',
+    'config/aggregation-measurement.json',
     'config/aggregation-profile.measured.json',
 })
 
@@ -75,8 +75,11 @@ def capsule_metadata(source: bytes) -> dict:
         _require(isinstance(bases, dict) and 1 <= len(bases) <= 100, 'UPGRADE_CAPSULE_INVALID')
         _require(all(isinstance(k, str) and _HEX.fullmatch(k) and isinstance(v, str) and _HEX.fullmatch(v)
                      for k, v in bases.items()), 'UPGRADE_CAPSULE_INVALID')
-        files = meta.get('files', {})
-        _require(isinstance(files, dict), 'UPGRADE_CAPSULE_INVALID')
+        files = meta.get('files')
+        required = {'deploy/remote_upgrade.py','deploy/upgrade_daemon.py','deploy/install_upgrade_control.py',
+                    'deploy/control_bootstrap.py','deploy/mount_bootstrap.py'}
+        _require(meta.get('independent_upgrade_control') is True and isinstance(files,dict)
+                 and required.issubset(files),'INDEPENDENT_UPGRADE_CONTROL_REQUIRED')
         # Inspect the literal file table and the actual payload keys before
         # signing or accepting the ZIP. No embedded program is executed.
         for name in files:

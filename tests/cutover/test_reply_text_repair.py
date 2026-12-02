@@ -11,9 +11,9 @@ import server.negotiation.engine as engine_module
 from server.negotiation.engine import Engine
 from server.negotiation.prices import InvalidFact
 from server.negotiation.reply_render import render_reply_plan
-from test_production_flow import OWNER, desk, raw
-from test_acceptance_contract import current, observation, parser, setup_groups
-from test_persistent_retry_http import latest_row
+from tests.cutover.test_production_flow import OWNER, desk, raw
+from tests.cutover.test_acceptance_contract import current, observation, parser, setup_groups
+from tests.cutover.test_persistent_retry_http import latest_row
 
 
 ERRORS = {
@@ -47,7 +47,7 @@ def response(failure='quantity_direction', *, context=None):
               else 'SYN-A {own_quote}，出{peer_volume}。')
         proposal=render_reply_plan(context,{'kind':'REPLY','quote_value':'3.19','text':text})['proposal']
     return {'schema_version': '2.2', 'action': 'SEND', 'proposal': proposal,
-        'trader_view': {'reason': 'synthetic frozen decision'}, 'tool_requests': [], 'history_requests': []}
+        'trader_view': {'reason': 'synthetic frozen decision'}, 'tool_requests': []}
 
 
 def install(case, *, failure='quantity_direction', transform=None, first_hook=None, repair_hook=None):

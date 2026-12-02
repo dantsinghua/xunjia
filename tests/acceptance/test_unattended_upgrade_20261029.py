@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import pytest
 
 from deploy import build_incremental as builder
+from tests.release.test_incremental_capsule import set_fixture_control
 from tests.release.test_incremental_capsule import sample, seal, write, load
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,7 +41,7 @@ def test_unattended_capsule_binds_installed_files_to_each_reviewed_version(unatt
     builder.build([old], new, script, automatic_reply_migration=True)
     capsule = load(script)
     assert capsule.CAPSULE['automatic_reply_migration'] is True
-    assert capsule.CAPSULE['optional_database_migrations'][0]['automatic'] is True
+    assert capsule.CAPSULE['database_migrations'][0]['automatic'] is True
     expected = capsule.CAPSULE['installed_files']
     assert set(expected) == {'reviewed-old', 'reviewed-new'}
     assert expected['reviewed-old']['server/app.py'] != expected['reviewed-new']['server/app.py']
@@ -174,7 +175,8 @@ class Controller:
 
 
 @pytest.mark.parametrize('damage', ['changed', 'extra', 'missing'])
-def test_installed_code_drift_blocks_before_database_or_service(unattended, damage):
+def test_installed_code_drift_blocks_before_database_or_service(unattended, damage, monkeypatch):
+    set_fixture_control(monkeypatch)
     capsule, bundle, prefix, config = installed_case(unattended)
     if damage == 'changed':
         (prefix / 'app/server/app.py').write_text('modified live code')
@@ -191,7 +193,8 @@ def test_installed_code_drift_blocks_before_database_or_service(unattended, dama
 
 
 @pytest.mark.parametrize('recovery_error', [False, True])
-def test_database_failure_recovers_original_service_without_switch(unattended, recovery_error):
+def test_database_failure_recovers_original_service_without_switch(unattended, recovery_error, monkeypatch):
+    set_fixture_control(monkeypatch)
     capsule, bundle, prefix, config = installed_case(unattended, verified_rollback=True)
     events = []
     ctl = Controller(prefix, events, recovery_error=recovery_error)
@@ -212,7 +215,8 @@ def test_database_failure_recovers_original_service_without_switch(unattended, r
     assert (prefix / 'state/history').read_text() == 'historical messages remain'
 
 
-def test_failed_stop_response_preserves_recovery_boundary_without_restart(unattended):
+def test_failed_stop_response_preserves_recovery_boundary_without_restart(unattended, monkeypatch):
+    set_fixture_control(monkeypatch)
     capsule, bundle, prefix, config = installed_case(unattended, verified_rollback=True)
     events = []
     ctl = Controller(prefix, events, stop_error=True)
@@ -229,7 +233,8 @@ def test_failed_stop_response_preserves_recovery_boundary_without_restart(unatte
     assert 'install' not in events
 
 
-def test_same_version_and_applied_database_do_not_restart_or_reinstall(unattended):
+def test_same_version_and_applied_database_do_not_restart_or_reinstall(unattended, monkeypatch):
+    set_fixture_control(monkeypatch)
     capsule, bundle, prefix, config = installed_case(unattended)
     for name in capsule.CAPSULE['installed_files']['reviewed-new']:
         source = bundle / ('app/' + name)
@@ -245,7 +250,8 @@ def test_same_version_and_applied_database_do_not_restart_or_reinstall(unattende
     assert events == []
 
 
-def test_release_metadata_disagreement_blocks_before_database(unattended):
+def test_release_metadata_disagreement_blocks_before_database(unattended, monkeypatch):
+    set_fixture_control(monkeypatch)
     capsule, bundle, prefix, config = installed_case(unattended)
     ctl = Controller(prefix, [])
     ctl.validate_release = lambda _: {'build_id': 'unreviewed-running-release'}

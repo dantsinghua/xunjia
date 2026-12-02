@@ -13,25 +13,14 @@ from dify.negotiation_v22.node_code import compact_context
 from server.negotiation.engine import Engine
 from server.negotiation.prices import InvalidFact
 from server.negotiation.reply_render import render_reply_plan, public_information
-from test_rendered_reply_plan_revision import DAY, context as sourced_context, with_public
+from tests.cutover.test_rendered_reply_plan_revision import DAY, context as sourced_context, with_public
 
 
 def canonical_analysis_view(context, projected):
-    """Restore metadata through the real Contract, without using its map helper.
-
-    Only bounded synthetic history request envelopes are decoded; no request is
-    executed. Free text, public tools, economic facts and slot IDs stay intact.
-    """
-    from dify.negotiation_v22.node_code import decode_model_output
+    """用本次快照的别名表还原结构化引用，保持消息原文和字段不变。"""
     view = deepcopy(projected)
-    message_refs, member_refs = [], []
-    def add(values, item):
-        if isinstance(item,str) and item and item not in values: values.append(item)
-    def walk(value, mapping=None):
+    def walk(value, mapping):
         def one(item, domain):
-            if mapping is None:
-                add(message_refs if domain=='m' else member_refs,item)
-                return item
             return mapping[domain][item]
         def field(row,key,domain):
             if row.get(key) is not None: row[key]=one(row[key],domain)
@@ -39,16 +28,13 @@ def canonical_analysis_view(context, projected):
             if key in row: row[key]=[one(v,domain) for v in row[key]]
         def message(row):
             field(row,'message_id','m'); field(row,'target_id','m')
-            if mapping is not None and 'original_reference_id' in row:
+            if 'original_reference_id' in row:
                 assert row.pop('original_reference_id') == row['message_id']
         for key in ('messages','correction_context','context'):
             for row in value.get(key,[]): message(row)
         for row in value.get('members',[]):
             field(row,'member_id','p')
             for msg in row.get('context',[]): message(msg)
-        for row in value.get('history_results',[]):
-            field(row,'member_id','p');items(row,'message_ids','m')
-            for msg in row.get('messages',[]):message(msg)
         for row in value.get('evidence_index',[]):
             field(row,'member_id','p');items(row,'loaded_message_ids','m')
             items(row,'unloaded_reference_ids','m');field(row,'our_quote_message_id','m')
@@ -64,18 +50,9 @@ def canonical_analysis_view(context, projected):
                     result[one(identity,'p')]=row
                 else:result[one(identity,'m')]=[one(v,'p') for v in row]
             value[key]=result
-    walk(view)
-    maps={'m':{},'p':{}}
-    current=projected['messages'][0]['message_id']
-    for member in member_refs:
-        for start in range(0,len(message_refs),20):
-            refs=list(dict.fromkeys([current]+message_refs[start:start+20]))
-            wire={'schema_version':'2.2','history_requests':[{'member_id':member,'message_ids':refs}]}
-            request=decode_model_output(wire,context,'analysis')['history_requests'][0]
-            maps['p'][member]=request['member_id']
-            for alias,canonical in zip(refs,request['message_ids']):
-                if alias in maps['m']:assert maps['m'][alias]==canonical
-                maps['m'][alias]=canonical
+    from dify.negotiation_v22.analysis_references import analysis_reference_maps
+    maps = {kind: {alias: canonical for canonical, alias in entries.items()}
+            for kind, entries in analysis_reference_maps(context).items()}
     walk(view,maps)
     return view
 
@@ -311,13 +288,13 @@ def test_latest_reply_projection_hides_only_mechanical_metadata_and_preserves_tw
     assert projected['our_quote']['verified_sent'] and projected['our_quote']['sent_at'] == 1000
 
 
-def test_analysis_and_explicit_history_keep_their_original_source_ids():
+def test_analysis_keeps_source_ids_and_reply_rejects_retired_policy():
     context = projection_context()
     explicit = {**deepcopy(context), 'context_policy_revision':'explicit_anchors_v0'}
-    projected = compact_context(explicit)
-    assert projected['context'][0]['message_id'] == explicit['context'][0]['message_id']
-    assert projected['our_quote']['native_id'] == explicit['our_quote']['native_id']
-    assert projected.get('evidence_index')
+    with pytest.raises(ValueError, match='Unsupported context policy'):
+        compact_context(explicit)
+    reply = compact_context(context)
+    assert 'native_id' not in reply['our_quote'] and 'message_id' not in reply['context'][0]
     analysis = {'schema_version':'2.2', 'stage':'analysis', 'context_policy_revision':'latest_quote_confirmation_v1',
         'messages':[deepcopy(context['context'][-1])], 'members':[deepcopy(context)]}
     projected_a = canonical_analysis_view(analysis, compact_context(analysis))
@@ -328,7 +305,7 @@ def test_analysis_and_explicit_history_keep_their_original_source_ids():
 
 def test_public_information_slot_ids_remain_available_to_the_latest_reply_model():
     context, _ = with_public('issuer_info')
-    context.update(schema_version='2.2', stage='reply', context_policy_revision='latest_quote_confirmation_v1')
+    context.update(schema_version='2.2', stage='reply', )
     projected = compact_context(context)
     assert projected['public_information_candidates'] == public_information(context)
     assert all(row['id'] for row in projected['public_information_candidates'])

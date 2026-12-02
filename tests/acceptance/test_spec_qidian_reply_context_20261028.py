@@ -529,38 +529,33 @@ def degraded_run(folder):
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
-def test_missing_column_ingest_succeeds_without_rollback_and_alerts_once(tmp_path_factory):
-    """Section 4.2: inbound continues, nothing stored, alert once, alert has no quote content."""
-    value = degraded_run(str(tmp_path_factory.mktemp('degraded')))
-    assert value['has_column'] is False
-    assert value['rows'] == 5 and all(value['ids'])
-    assert value['first'] == 1
-    assert value['leak'] is False
+def test_missing_column_ingest_rolls_back_without_writing_incomplete_facts(tmp_path_factory):
+    desk=Desk(tmp_path_factory.mktemp('current-schema')/'state.db', reply_column=False)
+    with pytest.raises(sqlite3.OperationalError, match='reply_json'):
+        desk.event(value=reply())
+    with sqlite3.connect(str(desk.path)) as db:
+        assert db.execute('SELECT COUNT(*) FROM xj2_message').fetchone()==(0,)
+    assert schema_health(desk.store)['missing_columns']==['xj2_message.reply_json']
 
 
-def test_missing_column_alert_is_once_per_process(tmp_path_factory):
-    """Section 4.2 '进程内告警一次': a second Store instance in the same process does not re-alert."""
-    value = degraded_run(str(tmp_path_factory.mktemp('degraded')))
-    assert value['total'] == 1, value
+def test_missing_column_is_not_repaired_by_application_startup(tmp_path_factory):
+    desk=Desk(tmp_path_factory.mktemp('required-column')/'state.db',reply_column=False)
+    for _ in range(2):
+        assert schema_health(desk.store)['ready'] is False
+        assert schema_health(desk.store)['warnings']==[]
 
 
-def test_missing_column_reads_as_no_reply_and_projection_has_no_reply(tmp_path):
+def test_incomplete_schema_refuses_an_unquoted_message_too(tmp_path):
     desk = Desk(tmp_path / 'noreply.sqlite', reply_column=False)
-    mid = desk.event('SYN-Q 3.10出500万', value=reply())
-    assert 'reply_json' not in desk.row(mid)
-    desk.analyze([])
-    snapshot = desk.snapshots[-1]
-    rows = [m for m in snapshot['messages'] if m['message_id'] == mid]
-    assert rows and rows[0].get('reply') is None and 'reply_json' not in rows[0]
-    view = node_code.compact_context({**snapshot, 'schema_version': '2.2', 'stage': 'analysis',
-                                      'context_policy_revision': 'latest_quote_confirmation_v1'})
-    assert 'reply' not in all_keys(view)
+    with pytest.raises(sqlite3.OperationalError, match='reply_json'):
+        desk.event()
+    assert schema_health(desk.store)['code']=='SCHEMA_INCOMPLETE'
 
 
-def test_adding_column_then_new_process_store_starts_saving(tmp_path):
-    """README/section 4.2: manual SQLite ADD COLUMN TEXT, then restart (new Store) saves quotes."""
+def test_provisioning_required_column_restores_authorized_insert(tmp_path):
     desk = Desk(tmp_path / 'late.sqlite', reply_column=False)
-    desk.event(value=reply())
+    with pytest.raises(sqlite3.OperationalError,match='reply_json'):
+        desk.event(value=reply())
     with sqlite3.connect(str(desk.path)) as con:
         con.execute('ALTER TABLE xj2_message ADD COLUMN reply_json TEXT;')
     desk.store = ApplicationStore(desk.url, clock=lambda: desk.now, initialize=False)
@@ -589,15 +584,13 @@ def test_full_schema_is_ok_and_warnings_key_is_always_present(tmp_path):
     assert 'reply_json' not in json.dumps(report['warnings'])
 
 
-def test_missing_reply_column_is_only_a_warning(tmp_path):
+def test_reply_column_is_a_required_schema_element(tmp_path):
     """T1: warning only, not missing_columns, not SCHEMA_INCOMPLETE."""
     repo = fresh_repo(tmp_path / 'missing.db')
     drop_reply_column(tmp_path / 'missing.db')
     report = schema_health(repo)
-    assert report['ready'] is True and report['code'] == 'SCHEMA_OK'
-    assert 'xj2_message.reply_json' not in report['missing_columns']
-    assert report['missing_columns'] == [] and report['invalid_columns'] == []
-    assert 'xj2_message.reply_json' in json.dumps(report['warnings'])
+    assert report['ready'] is False and report['code']=='SCHEMA_INCOMPLETE'
+    assert 'xj2_message.reply_json' in report['missing_columns'] and report['warnings']==[]
 
 
 @pytest.mark.parametrize('column_type', ['INTEGER', 'LONGTEXT', 'VARCHAR(64)'])
@@ -624,30 +617,27 @@ def test_other_missing_column_is_still_incomplete(tmp_path, also_drop_reply):
     report = schema_health(repo)
     assert report['ready'] is False and report['code'] == 'SCHEMA_INCOMPLETE'
     assert 'xj2_message.received_at' in report['missing_columns']
-    assert 'xj2_message.reply_json' not in report['missing_columns']
+    assert ('xj2_message.reply_json' in report['missing_columns']) is also_drop_reply
 
 
-def test_http_ready_is_200_and_warning_not_in_reasons(tmp_path):
+def test_http_ready_is_503_with_required_column_missing(tmp_path):
     """T1 + N3."""
     from fastapi.testclient import TestClient
     from server.app import create_app
     from server.auth import AuthConfig
     app = create_app(database_url='sqlite:///' + str(tmp_path / 'ready.db'), enable_background=False,
                      auth_config=AuthConfig(sso_secret='synthetic-portal',
-                                            session_secret='synthetic-session-secret-at-least-32-bytes'))
+                                            session_secret='synthetic-session-secret-at-least-32-bytes', state_dir=str(tmp_path / "state")))
     with app.state.repository.db.transaction() as tx:
         tx.execute('ALTER TABLE xj2_message DROP COLUMN reply_json')
     from server.auth import AuthUser
-    # Schema details in health responses are returned to signed-in callers only.
     headers = {'Authorization': 'Bearer ' + app.state.auth.issue_token(AuthUser('ops', 'ops'))}
     with TestClient(app) as client:
         response = client.get('/api/health/ready', headers=headers)
-    assert response.status_code == 200, response.text
     data = response.json()['data']
-    assert data['ready'] and data['database_ready']
-    assert 'xj2_message.reply_json' in json.dumps(data['schema']['warnings'])
-    assert 'reply_json' not in json.dumps(data['reasons'])
-    assert data['reasons'] == []
+    assert response.status_code==503
+    assert data['ready'] is False and 'SCHEMA_INCOMPLETE' in data['reasons']
+    assert 'xj2_message.reply_json' in data['schema']['missing_columns']
 
 
 def manage_check(path):
@@ -657,12 +647,12 @@ def manage_check(path):
                           capture_output=True, text=True, timeout=120)
 
 
-def test_manage_check_passes_without_reply_column_and_fails_on_other_gap(tmp_path):
+def test_manage_check_fails_without_reply_column_and_on_other_gap(tmp_path):
     path = tmp_path / 'manage.db'
     fresh_repo(path)
     drop_reply_column(path)
     ok = manage_check(path)
-    assert ok.returncode == 0, ok.stderr[-2000:]
+    assert ok.returncode != 0, ok.stderr[-2000:]
     with sqlite3.connect(str(path)) as con:
         con.execute('ALTER TABLE xj2_message RENAME COLUMN received_at TO obsolete_received_at')
     bad = manage_check(path)
@@ -850,7 +840,7 @@ def a_context(current_reply=MISSING, members_rows=None, history=None, correction
            'members': [{'member_id': 'syn-member', 'context': members_rows if members_rows is not None else
                         [row('syn-hit', 'SYN-Q 3.05出800万', direction='out', native='qd:100001', revision=1)]}]}
     if history is not None:
-        ctx['history_results'] = history
+        ctx['members'][0]['context'].extend(m for r in history for m in r['messages'])
     if correction is not None:
         ctx['correction_context'] = correction
     return ctx
@@ -858,7 +848,7 @@ def a_context(current_reply=MISSING, members_rows=None, history=None, correction
 
 def b_context(policy, current_reply=MISSING, unresolved=None, history=None, extra=None):
     ctx = {'schema_version': '2.2', 'stage': 'reply', 'member_id': 'syn-member', 'our_side': 'BUY', 'quotes': {},
-           'context_policy_revision': policy, 'tool_results': [], 'history_results': history or [],
+           'context_policy_revision': policy, 'tool_results': [],
            'context': [row('syn-hit', 'SYN-Q 3.05出800万', direction='out', native='qd:100001', revision=1)] +
                       (extra or []) +
                       [row('syn-cur', 'SYN-Q 按这个再谈', native='qd:500009', revision=9, value=current_reply)],
@@ -878,7 +868,7 @@ def view_row(view, path_rows, index):
     ('SYN-Q 3.05出800万', None, 'SYN-Q 3.05出800万', False),
     (None, 'SYN-Q 摘要', 'SYN-Q 摘要', True),
     (None, None, None, False)])
-@pytest.mark.parametrize('stage', ['analysis', 'reply-prod', 'reply-legacy'])
+@pytest.mark.parametrize('stage', ['analysis', 'reply-prod'])
 def test_projection_text_precedence_and_summary_flag(stage, source_text, summary, want_text, want_summary):
     value = reply(source_text=source_text, text=summary)
     ctx = a_context(value) if stage == 'analysis' else b_context(PROD if stage == 'reply-prod' else LEGACY, value)
@@ -902,7 +892,7 @@ def test_projection_from_and_ts(stage, direction):
     assert all(r['reply']['ts'] is None for r in projected_rows(node_code.compact_context(ctx)))
 
 
-@pytest.mark.parametrize('stage', ['analysis', 'reply-prod', 'reply-legacy'])
+@pytest.mark.parametrize('stage', ['analysis', 'reply-prod'])
 def test_unparsed_projection(stage):
     ctx = a_context(UNPARSED) if stage == 'analysis' else b_context(PROD if stage == 'reply-prod' else LEGACY, UNPARSED)
     rows = projected_rows(node_code.compact_context(ctx))
@@ -958,7 +948,7 @@ def test_a_alias_same_message_in_two_places_is_one_hit_and_history_is_covered():
     view = node_code.compact_context(a_context(reply(), history=history))
     alias = view['members'][0]['context'][0]['message_id']
     assert view['messages'][0]['reply']['message_id'] == alias
-    projected_history = view['history_results'][1]['messages'][0]
+    projected_history = view['members'][0]['context'][-1]
     assert projected_history['reply']['message_id'] == alias
     assert_model_view_clean(view)
 
@@ -968,7 +958,7 @@ def test_a_alias_hit_in_history_only_and_correction_context():
     view = node_code.compact_context(a_context(reply(source_ext_msg_id='qd:100555'),
                                                history=[{'member_id': 'syn-member', 'message_ids': ['syn-old'],
                                                          'messages': [history_hit]}]))
-    assert view['messages'][0]['reply']['message_id'] == view['history_results'][0]['messages'][0]['message_id']
+    assert view['messages'][0]['reply']['message_id'] == view['members'][0]['context'][-1]['message_id']
     corr = row('syn-corr', 'SYN-Q 被纠正的', native='qd:100666', revision=3, value=reply())
     ctx = a_context(reply(source_ext_msg_id='qd:100666'), correction=[corr])
     view = node_code.compact_context(ctx)
@@ -994,12 +984,11 @@ def test_production_b_has_no_message_ids_and_legacy_b_has_canonical_id():
     assert rows and all('message_id' not in r['reply'] for r in rows)
     assert all('message_id' not in r and 'native_id' not in r for r in prod['context'])
     assert_model_view_clean(prod)
-    legacy = node_code.compact_context(b_context(LEGACY, reply()))
-    assert projected_rows(legacy)[0]['reply']['message_id'] == 'syn-hit'
-    assert_model_view_clean(legacy)
+    with pytest.raises(ValueError,match='Unsupported context policy'):
+        node_code.compact_context(b_context(LEGACY,reply()))
 
 
-@pytest.mark.parametrize('policy', [PROD, LEGACY])
+@pytest.mark.parametrize('policy', [PROD])
 def test_b_projection_covers_unresolved_current_inbound_and_history(policy):
     anchor = row('syn-anchor', 'SYN-Q 老原文', native='qd:100777', revision=0, value=reply(), historical=True)
     unresolved = [row('syn-unres', 'SYN-Q 哪只？', native='qd:500010', revision=10, value=reply(source_direction='in'))]
@@ -1010,14 +999,14 @@ def test_b_projection_covers_unresolved_current_inbound_and_history(policy):
     assert view['current_inbound_message'] is not None
     assert view['current_inbound_message']['reply']['from'] == 'in'
     assert view['unresolved_messages'][0]['reply']['text'] == reply()['source_text']
-    assert view['history_results'][0]['messages'][0]['reply']['text'] == reply()['source_text']
+    assert view['context'][-1]['reply']['text'] == reply()['source_text']
     if policy == LEGACY:
-        assert view['history_results'][0]['messages'][0]['reply']['message_id'] == 'syn-hit'
+        assert view['context'][-1]['reply']['message_id'] == 'syn-hit'
     else:
         assert all('message_id' not in r['reply'] for r in projected_rows(view))
 
 
-@pytest.mark.parametrize('stage', ['analysis', PROD, LEGACY])
+@pytest.mark.parametrize('stage', ['analysis', PROD])
 def test_no_reply_or_null_reply_view_is_byte_identical_to_head(stage):
     """N5 + section 12: reply None/absent -> no reply key, identical to the pre-change projection."""
     ctx = a_context(None) if stage == 'analysis' else b_context(stage, None)
@@ -1030,13 +1019,18 @@ def test_no_reply_or_null_reply_view_is_byte_identical_to_head(stage):
 
 
 def test_existing_samples_without_reply_are_unchanged_from_head():
-    from test_model_wire_adapter import sample
-    from test_rendered_reply_plan_revision import context as reply_sample
+    from tests.cutover.test_model_wire_adapter import sample
+    from tests.cutover.test_rendered_reply_plan_revision import context as reply_sample
     for ctx in (sample()[0], {**reply_sample(), 'schema_version': '2.2', 'stage': 'reply'}):
-        assert node_code.compact_context(deepcopy(ctx)) == head_node_code().compact_context(deepcopy(ctx))
+        baseline = deepcopy(ctx)
+        baseline['context_policy_revision'] = PROD
+        prior = head_node_code().compact_context(baseline)
+        if 'context_policy_revision' not in ctx:
+            prior.pop('context_policy_revision', None)
+        assert node_code.compact_context(deepcopy(ctx)) == prior
 
 
-@pytest.mark.parametrize('stage', ['analysis', PROD, LEGACY])
+@pytest.mark.parametrize('stage', ['analysis', PROD])
 def test_projection_equals_head_view_once_reply_removed(stage):
     ctx = a_context(reply()) if stage == 'analysis' else b_context(
         stage, reply(), unresolved=[row('syn-unres', 'SYN-Q 哪只？', native='qd:500010', revision=10, value=reply())])
@@ -1058,11 +1052,12 @@ def test_raw_reply_json_string_in_a_row_never_reaches_the_model_view():
     """C1 second line of defence: a stray reply_json string is not passed to the model."""
     stray = row('syn-cur', 'SYN-Q 按这个再谈', native='qd:500009', revision=9)
     stray['reply_json'] = encoded(reply())
-    for ctx in ({**a_context(), 'messages': [stray]}, {**b_context(PROD), 'context': [stray]},
-                {**b_context(LEGACY), 'context': [stray]}):
+    for ctx in ({**a_context(), 'messages': [stray]}, {**b_context(PROD), 'context': [stray]}):
         view = node_code.compact_context(deepcopy(ctx))
         assert 'reply_json' not in all_keys(view)
         assert SENDER_MARK not in json.dumps(view, ensure_ascii=False)
+    with pytest.raises(ValueError):
+        node_code.compact_context({**b_context(LEGACY),'context':[stray]})
 
 
 def test_end_to_end_inbox_snapshot_to_generated_a_and_b_views(quoted):
@@ -1150,7 +1145,7 @@ def test_system_routes_carry_rules_except_ack_and_repair():
 
 @pytest.mark.parametrize('version,folder', VERSIONS)
 def test_generated_and_saved_dsl_select_rules_per_route(version, folder):
-    from test_prompt_modes import ordinary, repairing
+    from tests.cutover.test_prompt_modes import ordinary, repairing
     for stage, rule, other in (('analysis', A_RULE, B_RULE), ('reply', B_RULE, A_RULE)):
         document = yaml.safe_load((ROOT / 'dify' / folder / ('v22-' + stage + '.yml')).read_text(encoding='utf8'))
         nodes = {n['id']: n['data'] for n in document['workflow']['graph']['nodes']}
@@ -1175,13 +1170,21 @@ def rejected(call):
 
 @pytest.mark.parametrize('version', [v for v, _ in VERSIONS])
 def test_dify_contract_rejects_segment_found_only_in_reply(version):
-    from test_model_wire_adapter import sample
+    from tests.cutover.test_model_wire_adapter import sample
     context, canonical = sample()
     context['messages'][0]['reply'] = reply(source_text='SYN-C 2.95出900万', text='SYN-C 2.95出900万')
     _, contract = generated('analysis', version)
     decode = lambda value: json.loads(contract(json.dumps(value, ensure_ascii=False),
                                                json.dumps(context, ensure_ascii=False))['result'])
-    assert decode(canonical) == canonical  # control: own-text evidence still passes with a reply present
+    from tests.model_wire_support import current_slots
+    assert rejected(lambda: decode(canonical))
+    current = decode(current_slots(context, canonical))
+    accepted_price = current['observations'][0]['changes']['price']
+    expected_price = canonical['observations'][0]['changes']['price']
+    assert {key: accepted_price[key] for key in expected_price} == expected_price
+    selected = current_slots(context, canonical)
+    selected['observations'][0]['slots']['price']['candidate_id'] = 'only-present-in-the-quoted-message'
+    assert rejected(lambda: decode(selected))
     bad = deepcopy(canonical)
     bad['observations'][0]['segments'] = [{'message_id': 'in', 'text': 'SYN-C 2.95出900万'}]
     bad['observations'][0]['changes']['price'] = {'kind': 'YIELD', 'value': '2.95'}
@@ -1191,7 +1194,7 @@ def test_dify_contract_rejects_segment_found_only_in_reply(version):
 
 def test_dify_contract_evidence_on_quoted_original_follows_its_own_direction():
     """Section 8: citing the quoted original (an out row) grants no extra permission."""
-    from test_model_wire_adapter import sample
+    from tests.cutover.test_model_wire_adapter import sample
     context, canonical = sample()
     context['messages'][0]['reply'] = reply(source_ext_msg_id='synthetic-native', source_text='SYN-A 3.10%收')
     bad = deepcopy(canonical)
@@ -1234,20 +1237,12 @@ def test_saved_yml_equals_build_and_executes_reply_projection(version, folder, s
 def test_readme_and_contract_carry_operator_steps():
     readme = (ROOT / 'dify' / 'negotiation_v22' / 'README.md').read_text(encoding='utf8')
     contract = (ROOT / 'docs' / 'implementation' / '2026-10-28-qidian-reply-context.md').read_text(encoding='utf8')
-    statement = 'ALTER TABLE xj2_message ADD COLUMN reply_json TEXT;'
-    assert statement in readme and statement in contract  # T2 / N7 (voided)
-    clear = 'UPDATE xj2_message SET reply_json = NULL WHERE reply_json IS NOT NULL;'
-    assert clear in readme  # T13
-    # T12 / N5: import new A/B before upgrading the server (004 either side).
-    rollout = next(line for line in readme.splitlines() if '上线顺序' in line)
-    assert rollout.index('A/B 导入') < rollout.index('升级询价端服务端')
-    # N4: stop service -> DBA clear -> deploy old server -> roll back Dify.
-    back = readme[readme.index('回退（'):]
-    steps = [back.index('停询价端服务'), back.index(clear), back.index('部署旧服务端代码'), back.index('再回退 Dify')]
-    assert steps == sorted(steps), steps
-    assert "build(stage, version=version, provider='CONFIGURE_MODEL_PROVIDER', model='CONFIGURE_MODEL_NAME')" in readme
-    assert 'build_dify0153_dsl.py' not in readme  # T4
-    assert '004_message_reply.sql' in readme and '重启询价端' in readme
+    install = (ROOT / 'deploy/INSTALL.md').read_text(encoding='utf-8')
+    migration = (ROOT / 'sql/oceanbase/004_message_reply.sql').read_text(encoding='utf-8')
+    assert 'xj2_message.reply_json' in readme and '完成迁移检查后' in readme
+    assert 'sql/oceanbase/004_message_reply.sql' in install and '核对列类型' in install
+    assert 'ALTER TABLE' in migration.upper() and 'REPLY_JSON' in migration.upper()
+    assert 'reply_json' in contract and 'reply_json' in install
 
 
 def wheel_files():
@@ -1261,25 +1256,25 @@ def wheel_files():
 # Independent atomic-v4 wheel (2.2.26), SHA-256
 # 885372086ab4cd643c56f7cf397aa955e107be3bf6049fb70bb2e807cbeec508.
 # Transcribed from its verified collector-runtime-manifest.json.
-FROZEN_WHEEL_SOURCES_231 = {
-    'relay/__init__.py': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-    'relay/protocol.py': '7186d0654c8dbb0ad2a5522d20d19690b291a5be52d0b566571c459ea93683c8',
-    'relay/collector_bridge.py': '5613ba3a84f5fb2372a5c7902fc7d26997c9eaf3a53c19035781dae8bd195067',
-    'relay/site_egress.py': '739a41f8c5f688efa90943b6a49569844d2cc4d620caf487c3168eb0291b780c',
-    'relay/qtrade_native_port.py': 'c2bac762c3e8b6f660eb9409d676eb5a58d36602e6d47994d1b20881575b4d79',
-    'server/__init__.py': '511397f2dd426c5b5e90c38faafa1c2bd431edcdf1ed352fe104f5d1edde5bec',
-    'server/receiver_ledger.py': 'd0ca7b8980dd691ed4ff4def0ac7732d6a8e4d82216f1184ab830bbcc42cecfb',
-    'server/transports.py': '152551711db473dacbe3e8b58a6a7a221070633a75737d031fed1a1cc90ab0ff',
-    'relay/file_gateway.py': 'f54968527ce7e7745cb316c475266b8380acfebd05c10407f4934a9fa0bd3118',
-    'server/file_gateway_transport.py': '77c84e2bb3a5431b27b8cd593a81dc2cd6a47f0fecbd9b38fe8e2881aef46add',
-    'relay/file_gateway_connection.py': '5addf0c1454c5c9079af73604c24d91feb2e399acc24dc48e59c74ca387c8ead',
-    'relay/gateway_paths.py': 'e69a4c5175129f3cd139639e2a26b124ddaaf173ea0cf343b2740898621daef7',
-    'relay/institution_codec.py': 'b87bbe9c68db6e220ed91d8ecfb93d582025b266550dbbe7635e455fafc959d3',
-    'relay/institution_directory.py': '22d31c7f5f1d3aac75397f9dc65b47386e8f63576d1d683cb33cff09f43f57e1',
-    'relay/institution_archive.py': 'acc2d9cb37c5f99af4384a82d83c9f2c032c3ba79336098c7b6e5914b6592a7a',
-    'server/institution_transport.py': '0448c2569bd72b46220c3f1abd8b036310ff8db66422469e0353476acc81018c',
-    'relay/wechat_capture.py': '61adf113fe520fa6366fc854533213ff0ccdf2f4b79c643a5c52387abac2bf76',
-    'server/wechat_capture_transport.py': '4a81cce6ffc2edc39aad566b0f806ffd726a82907795c1c2c8ff49f2ab8c1050',
+FROZEN_WHEEL_SOURCES_232 = {
+    "relay/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "relay/collector_bridge.py": "03c7108e6f810037643fb9cf6f7a25d0ee82351508817bc3242d538bdb365462",
+    "relay/file_gateway.py": "f54968527ce7e7745cb316c475266b8380acfebd05c10407f4934a9fa0bd3118",
+    "relay/file_gateway_connection.py": "5addf0c1454c5c9079af73604c24d91feb2e399acc24dc48e59c74ca387c8ead",
+    "relay/gateway_paths.py": "e69a4c5175129f3cd139639e2a26b124ddaaf173ea0cf343b2740898621daef7",
+    "relay/institution_archive.py": "acc2d9cb37c5f99af4384a82d83c9f2c032c3ba79336098c7b6e5914b6592a7a",
+    "relay/institution_codec.py": "b87bbe9c68db6e220ed91d8ecfb93d582025b266550dbbe7635e455fafc959d3",
+    "relay/institution_directory.py": "7f28fd820c2ae5f6a736fa9f75e95faf364bd54e8d774710ced13cd6334e70e5",
+    "relay/protocol.py": "31f4f7c58ec49b9cbddc123d146f6525f990082bd266e5dee79f71b0f6039534",
+    "relay/qtrade_native_port.py": "d7292788a41248fcf3bc5fd0afdb028810dcae98b6063ec42f31a78e2290b230",
+    "relay/site_egress.py": "739a41f8c5f688efa90943b6a49569844d2cc4d620caf487c3168eb0291b780c",
+    "relay/wechat_capture.py": "61adf113fe520fa6366fc854533213ff0ccdf2f4b79c643a5c52387abac2bf76",
+    "server/__init__.py": "511397f2dd426c5b5e90c38faafa1c2bd431edcdf1ed352fe104f5d1edde5bec",
+    "server/file_gateway_transport.py": "609a82560464dfa36649cfdbb589a65686d311e24b8aeeedc3443b03f480d56c",
+    "server/institution_transport.py": "a7c6cff3991e9ece67eae15f595b1648a24892d88e2ee0f51779b29f350f5a88",
+    "server/receiver_ledger.py": "d0ca7b8980dd691ed4ff4def0ac7732d6a8e4d82216f1184ab830bbcc42cecfb",
+    "server/transports.py": "8bd4c4777c0fe4ad7e2da8e9a6791b8f0bb2c6a51a89d415b476e76f9e29c64f",
+    "server/wechat_capture_transport.py": "4a81cce6ffc2edc39aad566b0f806ffd726a82907795c1c2c8ff49f2ab8c1050"
 }
 
 
@@ -1305,27 +1300,27 @@ def test_current_collector_wheel_matches_reviewed_sources(tmp_path):
                "--output", str(output), "--wheelhouse", str(wheelhouse)]
     subprocess.run(command, env=env, check=True, capture_output=True, timeout=180)
     metadata = json.loads((output / "collector-runtime-manifest.json").read_bytes())
-    assert metadata["wheel"] == 'xunjia_collector_runtime-2.2.31-py3-none-any.whl'
+    assert metadata["wheel"] == 'xunjia_collector_runtime-2.2.32-py3-none-any.whl'
     archive = output / metadata["wheel"]
     assert hashlib.sha256(archive.read_bytes()).hexdigest() == metadata["sha256"]
-    assert metadata["source_hashes"] == FROZEN_WHEEL_SOURCES_231
+    assert metadata["source_hashes"] == FROZEN_WHEEL_SOURCES_232
     with ZipFile(archive) as wheel:
-        record = BytesParser().parsebytes(wheel.read('xunjia_collector_runtime-2.2.31.dist-info/METADATA'))
-        assert record["Version"] == '2.2.31'
+        record = BytesParser().parsebytes(wheel.read('xunjia_collector_runtime-2.2.32.dist-info/METADATA'))
+        assert record["Version"] == '2.2.32'
         parsed = ast.parse(wheel.read("server/_collector_build.py"))
         built = {n.targets[0].id: ast.literal_eval(n.value) for n in parsed.body if isinstance(n, ast.Assign)}
-        assert built["VERSION"] == '2.2.31' and built["SOURCE_HASHES"] == FROZEN_WHEEL_SOURCES_231
-        assert {n for n in wheel.namelist() if n.endswith(".py")} == set(FROZEN_WHEEL_SOURCES_231) | {"server/_collector_build.py"}
-        for name, expected in FROZEN_WHEEL_SOURCES_231.items():
+        assert built["VERSION"] == '2.2.32' and built["SOURCE_HASHES"] == FROZEN_WHEEL_SOURCES_232
+        assert {n for n in wheel.namelist() if n.endswith(".py")} == set(FROZEN_WHEEL_SOURCES_232) | {"server/_collector_build.py"}
+        for name, expected in FROZEN_WHEEL_SOURCES_232.items():
             assert hashlib.sha256(wheel.read(name)).hexdigest() == expected
 
 def test_current_collector_sources_match_independently_verified_wheel():
     from scripts.build_collector_runtime import VERSION
-    assert VERSION == '2.2.31'
+    assert VERSION == '2.2.32'
     files = wheel_files()
-    assert len(files) == len(FROZEN_WHEEL_SOURCES_231) == 18
-    assert set(files) == set(FROZEN_WHEEL_SOURCES_231)
-    for name, expected in FROZEN_WHEEL_SOURCES_231.items():
+    assert len(files) == len(FROZEN_WHEEL_SOURCES_232) == 18
+    assert set(files) == set(FROZEN_WHEEL_SOURCES_232)
+    for name, expected in FROZEN_WHEEL_SOURCES_232.items():
         path = ROOT / name
         assert path.is_file() and not path.is_symlink(), name
         assert hashlib.sha256(path.read_bytes()).hexdigest() == expected, name

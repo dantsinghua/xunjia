@@ -1,6 +1,7 @@
 """Tests enter server.app and observe only new xj2_* business writes.
 All messages, tools, clocks and native sends below are explicitly synthetic.
 """
+from tests.negotiation_support import bound_watermark_adapters
 from copy import deepcopy
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -46,8 +47,7 @@ class FakeFlows:
             proposal['text']='3.99%收，500万'
         return {'schema_version':'2.2','action':'SEND','proposal':proposal,'trader_view':{'reason':'synthetic fixture'}}
 class FakeNative:
-    supports_v22=True
-    def __init__(self):self.sent=[];self.cancelled=[];self.adapters={}
+    def __init__(self):self.sent=[];self.cancelled=[];self.adapters=bound_watermark_adapters(OWNER,'synthetic-account','synthetic-wb')
     def send(self,command):
         self.sent.append(dict(command))
         return {**{k:command[k] for k in ('command_id','account_uid','peer_id','content_hash')},'status':'sent','evidence':'synthetic native','native_id':'native-'+command['command_id']}
@@ -58,7 +58,7 @@ class FakeNative:
 @pytest.fixture
 def desk(tmp_path):
     clock=Clock();flows=FakeFlows();transport=FakeNative()
-    app=create_app(submission_guard=lambda _owner: None, database_url='sqlite:///'+str(tmp_path/'current.db'),auth_config=AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-session-at-least-32-characters',clock=clock),
+    app=create_app(submission_guard=lambda _owner: None, database_url='sqlite:///'+str(tmp_path/'current.db'),auth_config=AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-session-at-least-32-characters',clock=clock, state_dir=str(tmp_path / "state")),
                    enable_background=False,chatflows=flows,transport=transport,
                    # This is a TEST policy, not a measured production profile.
                    aggregation=Aggregation(0,0,1000,'synthetic-fixture-only'))
@@ -182,7 +182,7 @@ def test_parallel_confirm_is_one_batch_with_no_duplicate_groups_or_commands(desk
 def test_no_measured_profile_disables_auto_analysis_without_fake_window(tmp_path):
     from server.auth import AuthUser
     app=create_app(submission_guard=lambda _owner: None, database_url='sqlite:///'+str(tmp_path/'p.db'),enable_background=False,chatflows=FakeFlows(),
-                   auth_config=AuthConfig(sso_secret='synthetic-flow',session_secret='synthetic-flow-session-key-over-32-bytes'))
+                   auth_config=AuthConfig(sso_secret='synthetic-flow',session_secret='synthetic-flow-session-key-over-32-bytes', state_dir=str(tmp_path / "state")))
     with TestClient(app) as c:
         # Readiness blockers are details for signed-in callers.
         data=c.get('/api/health',headers={'Authorization':'Bearer '+app.state.auth.issue_token(AuthUser('ops','ops'))}).json()['data']

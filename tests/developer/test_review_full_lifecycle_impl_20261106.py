@@ -12,21 +12,21 @@ ROOT=Path(__file__).resolve().parents[2]
 BUILD='a'*64
 
 
-def activation_case(tmp_path,monkeypatch,*,legacy=True,entry_code=502,business_active=False):
+def activation_case(tmp_path,monkeypatch,*,mounted=True,entry_code=502,business_active=False):
     prefix=tmp_path/'site';root=prefix/'control';runtime=root/'releases'/BUILD
     (runtime/'deploy').mkdir(parents=True)
     (runtime/'deploy/upgrade-recovery.html').write_bytes(b'recovery-page')
     (root/'activation.json').write_text(json.dumps(dict(phase='PREPARED',config_dir=str(tmp_path/'nginx'))))
     bundle=tmp_path/'bundle';(bundle/'deploy').mkdir(parents=True)
-    for name in ('nginx-xunjia-map.conf','nginx-xunjia-locations.conf','nginx-xunjia-locations.legacy.conf'):
+    for name in ('nginx-xunjia-map.conf','nginx-xunjia-locations.conf'):
         (bundle/'deploy'/name).write_bytes((ROOT/'deploy'/name).read_bytes())
     nginx=tmp_path/'nginx';(nginx/'conf.d').mkdir(parents=True)
     (nginx/'nginx.conf').write_text(f'events {{}}\nhttp {{ include {nginx}/conf.d/*.conf;\n}}\n')
     # Keep the existing parser's standalone include contract.
     (nginx/'nginx.conf').write_text(f'events {{}}\nhttp {{\n include {nginx}/conf.d/*.conf;\n}}\n')
-    include=f' include {nginx}/xunjia-locations.conf;\n' if legacy else ''
+    include=f' include {nginx}/xunjia-locations.conf;\n' if mounted else ''
     (nginx/'conf.d/njcb.conf').write_text('server {\n listen 80;\n'+include+' location /api/ { proxy_pass http://127.0.0.1:8000; }\n}\n')
-    if legacy:(nginx/'xunjia-locations.conf').write_bytes((ROOT/'deploy/nginx-xunjia-locations.legacy.conf').read_bytes())
+    if mounted:(nginx/'xunjia-locations.conf').write_bytes((ROOT/'deploy/nginx-xunjia-locations.conf').read_bytes())
     units=tmp_path/'units';units.mkdir();events=[]
     def run(args,**kwargs):
         events.append(args[1])
@@ -56,7 +56,7 @@ def activation_case(tmp_path,monkeypatch,*,legacy=True,entry_code=502,business_a
 
 
 @pytest.mark.parametrize('code',[404,502,503,504])
-def test_full_stopped_legacy_route_can_mount_recovery_without_live_business(tmp_path,monkeypatch,code):
+def test_full_stopped_mounted_route_can_mount_recovery_without_live_business(tmp_path,monkeypatch,code):
     case=activation_case(tmp_path,monkeypatch,entry_code=code)
     result=control.activate(case.bundle,case.prefix,case.root,case.runtime,BUILD,case.nginx,case.units,
                             mode='full',business_service='xunjia-agent.service')
@@ -74,7 +74,7 @@ def test_default_running_mode_still_rejects_unavailable_entry(tmp_path,monkeypat
     assert 'nginx-reload' not in case.events
 
 
-def test_full_mode_does_not_ignore_legacy_entry_error_while_business_runs(tmp_path,monkeypatch):
+def test_full_mode_does_not_ignore_mounted_entry_error_while_business_runs(tmp_path,monkeypatch):
     case=activation_case(tmp_path,monkeypatch,business_active=True)
     with pytest.raises(urllib.error.HTTPError):
         control.activate(case.bundle,case.prefix,case.root,case.runtime,BUILD,case.nginx,case.units,
@@ -83,7 +83,7 @@ def test_full_mode_does_not_ignore_legacy_entry_error_while_business_runs(tmp_pa
 
 
 def test_full_new_site_accepts_missing_route_and_verifies_root_and_recovery(tmp_path,monkeypatch):
-    case=activation_case(tmp_path,monkeypatch,legacy=False,entry_code=404,business_active=True)
+    case=activation_case(tmp_path,monkeypatch,mounted=False,entry_code=404,business_active=True)
     result=control.activate(case.bundle,case.prefix,case.root,case.runtime,BUILD,case.nginx,case.units,
                             mode='full',business_service='xunjia-agent.service')
     assert result['status']=='CONTROL_READY' and 'GET /xunjia/upgrade-recovery' in case.events

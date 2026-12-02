@@ -92,6 +92,8 @@ def test_preflight_rejects_unrecognized_target_before_ddl(database, monkeypatch,
 
 def test_automatic_builder_requires_runtime_and_embeds_exact_baseline_files(change):
     old, new, output = change
+    (new / 'deploy/incremental_database.py').unlink()
+    seal(new, 'target-release')
     with pytest.raises(builder.runtime.IncrementalError, match='IMPLEMENTATION_REQUIRED'):
         builder.build([old], new, output, automatic_reply_migration=True)
     write(new, 'deploy/incremental_database.py', Path(db.__file__).read_bytes())
@@ -99,7 +101,7 @@ def test_automatic_builder_requires_runtime_and_embeds_exact_baseline_files(chan
     builder.build([old], new, output, automatic_reply_migration=True)
     capsule = load(output)
     assert capsule.CAPSULE['automatic_reply_migration'] is True
-    assert capsule.CAPSULE['optional_database_migrations'][0]['automatic'] is True
+    assert capsule.CAPSULE['database_migrations'][0]['automatic'] is True
     expected = capsule.CAPSULE['installed_files']['base-one']
     assert expected['server/app.py'] == builder.inspect(old)[1]['app/server/app.py']
     prefix = output.parent / 'installed'
@@ -114,7 +116,9 @@ def test_automatic_builder_requires_runtime_and_embeds_exact_baseline_files(chan
 
 @pytest.mark.parametrize('failure', [False, True])
 @pytest.mark.parametrize('recovery_failure', [False, True])
-def test_database_gate_precedes_install_and_service_is_restored_on_failure(change, failure, recovery_failure):
+def test_database_gate_precedes_install_and_service_is_restored_on_failure(change, failure, recovery_failure, monkeypatch):
+    from tests.release.test_incremental_capsule import set_fixture_control
+    set_fixture_control(monkeypatch)
     old, new, output = change
     write(new, 'deploy/incremental_database.py', Path(db.__file__).read_bytes())
     seal(new, 'target-release')
@@ -186,7 +190,7 @@ def test_database_gate_precedes_install_and_service_is_restored_on_failure(chang
 
 def test_discovery_prefers_running_version_and_accepts_identical_duplicate_bundles(change, monkeypatch):
     old, new, output = change
-    builder.build([old], new, output, allow_optional_reply_migration=True)
+    builder.build([old], new, output, automatic_reply_migration=True)
     capsule = load(output)
     prefix = output.parent / 'installed'
     write(prefix, 'app/VERSION.json', json.dumps({'build_id': 'base-one'}))

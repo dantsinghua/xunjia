@@ -1,3 +1,4 @@
+from tests.market_source_support import public_book
 import json
 
 import pytest
@@ -23,7 +24,7 @@ def market_sql(tmp_path, monkeypatch):
     source.db = db
     repo = ApplicationStore('sqlite:///' + str(tmp_path / 'business.db'), initialize=True)
     repo.bind_account('a', 'a1', 'wb')
-    service = MarketService(repo, rows_provider=source.rows)
+    service = MarketService(repo, public_source=public_book(source))
     statements = []
     connection.set_trace_callback(statements.append)
     # Page/select reads run on this thread's read-only snapshot connection.
@@ -36,7 +37,7 @@ def market_sql(tmp_path, monkeypatch):
 
 def test_sql_filters_count_and_limit_before_hydration(market_sql, monkeypatch):
     service, source, connection, statements = market_sql
-    monkeypatch.setattr(source, 'rows', lambda *_: pytest.fail('Production must not materialize all rows'))
+    monkeypatch.setattr(source, 'rows', lambda *_: pytest.fail('Production must not materialize all rows'), raising=False)
     # The service retained the bound provider object; its query capability is used.
     page = service.page('a', filter_spec={'prices': {'Bid': {'lo': '2.35'}}}, limit=50)
     assert page['total'] == 1026
@@ -109,7 +110,7 @@ def test_full_filters_match_injected_reference_including_missing_and_unicode(mar
     from tests.market_cache_support import latest_by_groups
     raw, _ = latest_by_groups(['bond-all'])
     public = [public_row(row['latest'], row['static']) for row in raw]
-    reference = MarketService(service.repo, rows_provider=lambda *_: public)
+    reference = MarketService(service.repo, public_source=public_book(lambda *_: public))
     cases = [{'keyword': 'ä'}, {'keyword': '发行人ä'}, {'keyword': '%'}, {'groups': []},
              {'groups': ['bond-all', 'bond-clearing_bad']},
              {'groups': ['bond-type_中票', 'bond-type_政金债', 'bond-prov_广东']},

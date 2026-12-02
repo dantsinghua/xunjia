@@ -16,10 +16,7 @@ def sample(text='SYN-A 20 出 2000'):
     def ref(token, role):
         return {'candidate_id':next(s['id'] for s in candidates if s['token']==token), 'role':role}
     result = {'schema_version':'2.2','scopes':{'in':['a']},'unresolved':{},'observations':[
-        {'member_id':'a','side':'ofr','source_ids':['in'],
-         'slots':{'price':ref('20','YIELD_SUFFIX'),'volume_wan':ref('2000','QUANTITY')},
-         'status':{'assertion':'QUOTE','validity':'ACTIVE','finality':'NEGOTIABLE'},
-         'interpretation':{'quote_owner':'COUNTERPARTY','intent':'QUOTE','negotiation_space':'NEGOTIABLE','reason':'本对手报出价量'}}]}
+        {'member_id': 'a', 'side': 'ofr', 'source_ids': ['in'], 'slots': {'price': ref('20', 'YIELD_SUFFIX'), 'volume_wan': ref('2000', 'QUANTITY')}, 'meaning': {'intent': 'QUOTE', 'reason': '本对手报出价量', 'validity': 'ACTIVE', 'negotiation_space': 'NEGOTIABLE'}}]}
     return context,result
 
 
@@ -69,7 +66,7 @@ def test_quantity_or_state_alone_cannot_reconfirm_a_price_for_a_new_day():
 @pytest.mark.parametrize('space', ['UNKNOWN','NEGOTIABLE','FINAL'])
 def test_meaning_states_finality_once_without_a_second_conflicting_copy(space):
     ctx,result=sample();row=result['observations'][0]
-    row.pop('status');row.pop('interpretation')
+    row.pop('meaning')
     row['meaning']={'intent':'QUOTE','validity':'ACTIVE','negotiation_space':space,'reason':'本轮本人明确报价'}
     row.pop('member_id');row.pop('source_ids')
     row['slots']={field:value['candidate_id'] for field,value in row['slots'].items()}
@@ -83,7 +80,7 @@ def test_meaning_states_finality_once_without_a_second_conflicting_copy(space):
 
 def test_compact_meaning_cannot_choose_between_multiple_members_or_current_sources():
     ctx,result=sample();row=result['observations'][0]
-    row.pop('status');row.pop('interpretation');row.pop('member_id')
+    row.pop('meaning');row.pop('member_id')
     row['meaning']={'intent':'QUOTE','validity':'ACTIVE','negotiation_space':'UNKNOWN','reason':'本人报盘'}
     ctx['members'].append({'member_id':'b','bond_code':'SYN-B','context':[]})
     assert node_code.decode_stage_result(result,ctx,'analysis')['observations'][0].get('validation_error')
@@ -92,4 +89,5 @@ def test_compact_meaning_cannot_choose_between_multiple_members_or_current_sourc
 def test_meaning_cannot_silently_override_the_legacy_duplicate_state():
     ctx,result=sample();row=result['observations'][0]
     row['meaning']={'intent':'QUOTE','validity':'ACTIVE','negotiation_space':'FINAL','reason':'最终盘'}
+    row['status']={'finality':'NEGOTIABLE'}
     assert node_code.decode_stage_result(result,ctx,'analysis')['observations'][0].get('validation_error')

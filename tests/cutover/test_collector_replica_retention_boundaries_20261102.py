@@ -3,6 +3,7 @@
 The original frozen 15 gates remain untouched. SQL triggers inject storage
 failure; no erasure algorithm or ledger state machine is replaced by a fake.
 """
+from tests.tls_material import ready_collector
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import base64
@@ -72,9 +73,9 @@ def remaining(path):
 
 
 def reopened(local):
-    return InstitutionTransport(local.binding, local.gateway.client("down"), local.gateway.client("up"),
+    return ready_collector(InstitutionTransport(local.binding, local.gateway.client("down"), local.gateway.client("up"),
         local.port.store.path, role="collector", institution_owner=local.keys.owner_id,
-        clock=lambda: local.now[0])
+        clock=lambda: local.now[0]))
 
 
 def receiver(local, binding=None):
@@ -272,8 +273,8 @@ def _stale_process(path, binding, owner, pipe):
     """Fresh Python process, real second instance, only a synthetic gateway."""
     try:
         gateway = Gateway()
-        port = InstitutionTransport(binding, gateway.client("down"), gateway.client("up"),
-            path, role="collector", institution_owner=owner, clock=lambda: START + 31 * DAY)
+        port = ready_collector(InstitutionTransport(binding, gateway.client("down"), gateway.client("up"),
+            path, role="collector", institution_owner=owner, clock=lambda: START + 31 * DAY))
         with port.store.db() as db:
             old = json.loads(db.execute("SELECT data FROM tx_event").fetchone()[0])
         pipe.send("snapshot-read")

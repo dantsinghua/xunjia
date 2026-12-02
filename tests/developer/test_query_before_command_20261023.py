@@ -1,4 +1,5 @@
 """Queries observe delivery; only execute may establish a durable native claim."""
+from tests.tls_material import ready_collector
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,7 @@ B = Binding('synthetic-query-owner', 'synthetic-account', 'synthetic-workbench',
 
 
 def command(**changes):
-    return {'command_id': 'synthetic-query-command', 'owner_user_id': B.owner_user_id,
+    return {'kind': 'send_text', 'op': 'send_text', 'account_epoch': 0, 'command_id': 'synthetic-query-command', 'owner_user_id': B.owner_user_id,
         'account_uid': B.account_uid, 'workbench_id': B.workbench_id, 'peer_id': 'synthetic-peer',
         'content_hash': 'a' * 64, 'control_version': 1, 'expires_at': NOW + 120,
         'text': 'synthetic authorized text', 'transport': 'oss', 'context_id': 'active-context',
@@ -37,15 +38,15 @@ def wire(tmp_path):
     gateway = Gateway()
     service = FileGatewayTransport(B, gateway.client('up'), gateway.client('down'), tmp_path / 'service.db',
         role='service', clock=lambda: NOW)
-    collector = FileGatewayTransport(B, gateway.client('down'), gateway.client('up'), tmp_path / 'collector.db',
-        role='collector', clock=lambda: NOW)
+    collector = ready_collector(FileGatewayTransport(B, gateway.client('down'), gateway.client('up'), tmp_path / 'collector.db',
+        role='collector', clock=lambda: NOW))
     ledger = receiver(tmp_path)
     sends, queries = [], []
     def send(value):
         sends.append(value['command_id'])
         return {'status': 'sent', 'evidence': 'synthetic exact native receipt', 'native_id': 'native-once'}
-    bridge = CollectorBridge(ledger=ledger, adapters={'oss': collector}, native_send=send,
-        native_reconcile=lambda value: queries.append(value['command_id']))
+    bridge = ready_collector(CollectorBridge(ledger=ledger, adapters={'oss': collector}, native_send=send,
+        native_reconcile=lambda value: queries.append(value['command_id'])))
     return SimpleNamespace(service=service, collector=collector, ledger=ledger, bridge=bridge,
         sends=sends, queries=queries, gateway=gateway)
 

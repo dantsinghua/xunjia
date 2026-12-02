@@ -6,8 +6,8 @@ import pytest
 
 from server.negotiation.prices import InvalidFact
 from server.negotiation.engine import Engine
-from test_verified_literal_fact_binding import quantity_context,reply,assert_same_macro,validated,cash_context,settlement
-from test_reply_output_repair_projection import generated
+from tests.cutover.test_verified_literal_fact_binding import quantity_context,reply,assert_same_macro,validated,cash_context,settlement
+from tests.cutover.test_reply_output_repair_projection import generated
 
 
 @pytest.mark.parametrize('ending',['为参考。','，目前先看看。','。'])

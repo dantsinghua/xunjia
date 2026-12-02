@@ -7,9 +7,9 @@ import pytest
 from server.negotiation.chatflow import FlowUnavailable, _output_contract_failure
 from server.negotiation.prices import InvalidFact
 from server.negotiation.reply_render import render_reply_plan
-from test_verified_literal_fact_binding import cash_context, settlement, validated
-from test_prompt_mode_responsibilities import generated
-from test_dify_output_contract_recovery import (
+from tests.cutover.test_verified_literal_fact_binding import cash_context, settlement, validated
+from tests.cutover.test_prompt_mode_responsibilities import generated
+from tests.cutover.test_dify_output_contract_recovery import (
     generated_error_carrier, make_client, http_error, sent_context)
 
 

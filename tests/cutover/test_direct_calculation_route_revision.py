@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from test_verified_literal_fact_binding import canonical_analysis_view
+from tests.cutover.test_verified_literal_fact_binding import canonical_analysis_view
 
 from dify.negotiation_v22 import node_code, prompts
 from dify.negotiation_v22.build import build
@@ -30,7 +30,7 @@ def context(text=DIRECT):
                       'historical': False, 'text': text, 'trade_day': '2026-10-17'}],
         'members': [{'member_id': 'a', 'bond_code': 'SYN-A', 'our_side': 'BUY',
                      'context': history, 'quotes': {'bid': Quote('bid').dump(), 'ofr': Quote('ofr').dump()}}],
-        'tool_results': [], 'history_results': []}
+        'tool_results': []}
 
 
 def eligible(value):
@@ -208,8 +208,11 @@ def test_direct_route_does_not_silently_strip_mixed_model_requests_or_expand_req
     request = {'name': 'bond_calc', 'arguments': {'schema_version': '1', 'operation': 'yield_gap'}}
     raw['tool_requests'] = [request]
     before = deepcopy(raw)
-    assert json.loads(decode(json.dumps(raw), json.dumps(value))['result']) == raw
+    with pytest.raises(ValueError, match='Tool requests cannot include final result fields'):
+        decode(json.dumps(raw), json.dumps(value))
+    requests_only = {'schema_version':'2.2','tool_requests':[request] * 6}
+    assert json.loads(decode(json.dumps(requests_only), json.dumps(value))['result']) == requests_only
     assert raw == before
-    raw['tool_requests'] = [request for _ in range(7)]
+    raw = {**requests_only, 'tool_requests':[request] * 7}
     with pytest.raises(ValueError, match='bounded tool requests|budget'):
         decode(json.dumps(raw), json.dumps(value))

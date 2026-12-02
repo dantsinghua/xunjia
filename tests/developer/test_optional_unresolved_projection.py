@@ -4,7 +4,7 @@ from copy import deepcopy
 import pytest
 
 from dify.negotiation_v22.node_code import decode_stage_result
-from test_dify_slot_wire import sample
+from tests.developer.test_dify_slot_wire import sample
 
 
 def test_unused_unresolved_mapping_can_be_omitted_without_changing_any_fact():

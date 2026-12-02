@@ -41,13 +41,6 @@ class QBMarket:
 
     MAX_BROKER_BOOK = 100000
 
-    def rows(self,channel,broker):
-        # Compatibility for callers that explicitly need an export-sized set.
-        from .market import parse_filter
-        rows,total=self.query(parse_filter({'channel':channel,'broker':broker}),{},limit=100001)
-        if total>100000:raise ValueError('行情超过10万行，请缩小范围')
-        return rows
-
     def query_private(self,f,statuses,*,windcodes,before=0,before_uni=0,limit=50,
                       codes=None,excluded=(),exclude_public=False):
         rows,total=self.db.query_private_static(f,statuses,windcodes=windcodes,before=before,

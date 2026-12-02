@@ -135,17 +135,21 @@ def test_transaction_boundary_recovers_whole_old_or_whole_new_identity(tmp_path,
 
 
 @pytest.mark.parametrize('operation',['snapshot','save','deployment-recovery'])
-def test_conflicting_unreleased_candidate_json_is_preserved_and_refused(tmp_path,operation):
+def test_retired_candidate_json_is_inert_and_preserved(tmp_path,operation):
     credentials.save_quote(identity('synthetic-old'),tmp_path)
     candidate=tmp_path/'credentials.json'
     candidate.write_text(json.dumps({'values':identity('synthetic-foreign'),'revision':'f'*32}))
     candidate.chmod(0o600)
     before={p.name:p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
-    with pytest.raises(ValueError,match='RECOVERY_REQUIRED'):
-        if operation=='snapshot':credentials.snapshot(tmp_path)
-        elif operation=='save':credentials.save_quote(identity('synthetic-new'),tmp_path)
-        else:credentials.recover_for_deployment(tmp_path)
-    assert {p.name:p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}==before
+    orphan=candidate.read_bytes()
+    if operation=='snapshot':credentials.snapshot(tmp_path)
+    elif operation=='save':credentials.save_quote(identity('synthetic-new'),tmp_path)
+    else:credentials.recover_for_deployment(tmp_path)
+    if operation == "save":
+        assert credentials.snapshot(tmp_path)==identity('synthetic-new')
+    else:
+        assert {p.name:p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}==before
+    assert candidate.read_bytes()==orphan
 
 
 @pytest.mark.parametrize('tamper',['third-value','journal-directory','permissions','symlink'])
@@ -172,7 +176,7 @@ def test_pending_transaction_cannot_overwrite_foreign_value_or_unsafe_path(tmp_p
 
 
 @pytest.mark.parametrize('candidate_identity',['synthetic-old','synthetic-new'])
-def test_pending_transaction_plus_candidate_json_refuses_before_any_recovery_write(tmp_path,candidate_identity):
+def test_pending_transaction_recovers_atomically_with_inert_candidate_json(tmp_path,candidate_identity):
     credentials.save_quote(identity('synthetic-old'),tmp_path)
     revision=credentials.public_view(tmp_path)['revision']
     process=multiprocessing.get_context('spawn').Process(target=publication_child,
@@ -181,11 +185,16 @@ def test_pending_transaction_plus_candidate_json_refuses_before_any_recovery_wri
     candidate=tmp_path/'credentials.json'
     candidate.write_text(json.dumps({'values':identity(candidate_identity),'revision':'a'*32}));candidate.chmod(0o600)
     runtime=credentials.resolve_runtime_directory(tmp_path)
-    before={p.name:p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
-    journal=(runtime/'credential-transaction.json').read_bytes()
-    with pytest.raises(ValueError,match='RECOVERY_REQUIRED'):credentials.recover_for_deployment(tmp_path)
-    assert {p.name:p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}==before
-    assert (runtime/'credential-transaction.json').read_bytes()==journal
+    orphan = candidate.read_bytes()
+    journal = runtime / 'credential-transaction.json'
+    assert json.loads(journal.read_bytes())['phase'] == 'PREPARED'
+    with pytest.raises(ValueError, match='QUOTE_CREDENTIAL_RECOVERY_REQUIRED'):
+        credentials.snapshot(tmp_path)
+    recovery = credentials.recover_for_deployment(tmp_path)
+    assert recovery['recovered'] and recovery['phase'] == 'PREPARED'
+    assert credentials.snapshot(tmp_path) == identity('synthetic-old') and credentials.public_view(tmp_path)['revision'] == revision
+    assert candidate.read_bytes() == orphan and not journal.exists()
+    assert credentials.recover_for_deployment(tmp_path)['recovered'] is False
 
 
 def test_large_valid_credential_transaction_remains_recoverable_after_process_exit(tmp_path):
@@ -197,7 +206,12 @@ def test_large_valid_credential_transaction_remains_recoverable_after_process_ex
     process.start();join_owned(process);assert process.exitcode==81
     runtime=credentials.resolve_runtime_directory(tmp_path)
     assert (runtime/'credential-transaction.json').stat().st_size>65536
+    # An unrelated retired file cannot block recovery of a current authenticated transaction.
+    orphan=tmp_path/'credentials.json'
+    orphan.write_bytes(b'{"retired":true}')
+    orphan.chmod(0o600)
     credentials.recover_for_deployment(tmp_path)
+    assert orphan.read_bytes()==b'{"retired":true}'
     assert credentials.snapshot(tmp_path)==old
     assert credentials.public_view(tmp_path)['revision']==revision
 

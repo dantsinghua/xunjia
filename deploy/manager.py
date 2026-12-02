@@ -14,6 +14,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import urllib.error
@@ -115,23 +116,31 @@ class SystemService:
     def exists(self):
         result = subprocess.run(['systemctl', 'show', self.name, '--property=LoadState', '--value'],
                                 capture_output=True, text=True)
-        return result.returncode == 0 and result.stdout.strip() == 'loaded'
+        load=result.stdout.strip()
+        if result.returncode==0 and load=='loaded':return True
+        if result.returncode in (0,4) and load=='not-found':return False
+        raise DeployError('SERVICE_LOAD_STATE_UNPROVEN')
     def active(self):
         # systemctl may return zero after ignoring a request inside a chroot.
         # Only an explicitly loaded unit can be considered active.
         if not shutil.which('systemctl') or not self.exists(): return False
         return subprocess.run(['systemctl','is-active','--quiet',self.name],
                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode == 0
-    def validate(self):
-        if not shutil.which('systemctl') or not self.exists(): return
+    def validate(self, *, required=False):
+        if not shutil.which('systemctl') or not self.exists():
+            if required:raise DeployError('BUSINESS_SERVICE_NOT_INSTALLED')
+            return
+        from business_access import ACCOUNT
+        user=run(['systemctl','show',self.name,'--property=User','--value'],timeout=10)
+        if user!=ACCOUNT:
+            raise DeployError('BUSINESS_SERVICE_USER_UNSUPPORTED','the loaded unit must run as '+ACCOUNT)
         state=run(['systemctl','show',self.name,'--property=ActiveState','--value'],timeout=10)
         if state not in ('active','inactive','failed'):
             raise DeployError('SERVICE_TRANSITION_IN_PROGRESS')
         result = run(['systemctl','show',self.name,'--property=ExecStart','--value'], timeout=15)
         # The stable app path, not an obsolete release path, must own the entrypoint.
         script = str(self.prefix/'app/deploy/start.sh')
-        old_entry = str(self.prefix/'venv/bin')
-        if script not in result and not (old_entry in result and 'server.app:create_app' in result):
+        if not re.search(r'(?<![^\s=])'+re.escape(script)+r'(?=[\s;}]|$)',result):
             raise DeployError('SERVICE_ENTRYPOINT_MISMATCH', 'review the dedicated xunjia unit before switching')
         if 'njcb' in result.lower() or 'nanyin' in result.lower():
             raise DeployError('OTHER_SERVICE_FORBIDDEN')
@@ -160,7 +169,9 @@ class SystemService:
                 raise DeployError('SERVICE_STOP_NOT_CONFIRMED')
         except InstallerNotStopped:
             raise DeployError('SERVICE_STOP_NOT_CONFIRMED') from None
-    def start(self): run(['systemctl','start',self.name], timeout=120)
+    def start(self):
+        self.validate(required=True)
+        run(['systemctl','start',self.name], timeout=120)
     def assert_quiescent(self):
         from upgrade_supervisor import unit_status, unit_quiescent, InstallerNotStopped
         try:
@@ -236,7 +247,11 @@ class Manager:
     def validate_release(self, release: Path):
         if not release.resolve().is_relative_to(self.prefix) or not release.is_dir():
             raise DeployError('ROLLBACK_TARGET_INVALID')
+        if release.resolve()!=release or release.parent!=self.prefix/'releases':
+            raise DeployError('UNSUPPORTED_DEPLOYMENT_LAYOUT')
         meta = load_json(release/'RELEASE.json')
+        if meta.get('legacy') or not meta.get('release_id') or not meta.get('build_id'):
+            raise DeployError('UNSUPPORTED_RELEASE_IDENTITY')
         verify_payload(release/'app', meta['payload'])
         py = release/'venv/bin/python'
         if not py.is_file(): raise DeployError('ROLLBACK_VENV_MISSING')
@@ -247,20 +262,25 @@ class Manager:
         run([str(py),'-m','pip','check'], env=env)
         return meta
     def config_sources(self):
-        candidates = [self.prefix/'config']
-        old = self.prefix/'app/config'
-        if old.is_dir() and old.resolve() != candidates[0].resolve(): candidates.append(old)
-        return [p for p in candidates if p.is_dir()]
+        config = self.prefix/'config'
+        if config.is_symlink():
+            raise DeployError('SHARED_CONFIG_SYMLINK_FORBIDDEN')
+        return [config] if config.is_dir() else []
     def candidate_config(self):
-        paths = self.config_sources()
-        values = {}
-        for folder in paths:
-            for name, content in config_fingerprint(folder).items():
-                if name in values and values[name] != content:
-                    raise DeployError('CONFIG_CONFLICT', name)
-                values[name] = content
-        envfile = next((p/'xunjia.env' for p in paths if (p/'xunjia.env').is_file()), self.bundle/'config/xunjia.env')
+        saved=self.prefix/'config/xunjia.env'
+        if saved.parent.is_symlink() or saved.is_symlink():
+            raise DeployError('SHARED_CONFIG_SYMLINK_FORBIDDEN')
+        if saved.is_file():
+            envfile=saved
+        else:
+            markers=('current','app','venv','control/installed.json')
+            if (os.path.lexists(saved) or any(os.path.lexists(self.prefix/n) for n in markers)
+                    or any((self.prefix/'releases').glob('*/RELEASE.json'))):
+                raise DeployError('EXISTING_SITE_CONFIG_MISSING')
+            envfile=self.bundle/'config/xunjia.env'
         cfg = read_env(envfile)
+        from runtime import require_managed_login
+        require_managed_login(cfg)
         validate_config(cfg,config_dir=envfile.parent)
         return envfile, cfg
     def platform_check(self):
@@ -271,7 +291,7 @@ class Manager:
         if libc < (2,28): raise DeployError('GLIBC_TOO_OLD', 'requires glibc 2.28 or newer')
         if not (self.bundle/'wheels'/arch).is_dir(): raise DeployError('WHEELHOUSE_MISSING', arch)
         return arch
-    def preflight(self, *, check_business=True):
+    def preflight(self):
         version = verified_once(self.bundle, verify_bundle)
         try:signature = check_bundle(self.bundle, self.prefix)
         except SignatureError as exc:raise DeployError(str(exc)) from None
@@ -283,58 +303,47 @@ class Manager:
         existing = self.current()
         if existing:
             self.validate_release(existing)
-            if check_business and isinstance(self.service,SystemService):
-                from business_access import transition_required
-                transition_required(self,version)
-        elif (self.prefix/'app').exists():
-            self.validate_legacy()
+        elif any(os.path.lexists(self.prefix/name) for name in ('app','venv')):
+            raise DeployError('UNSUPPORTED_DEPLOYMENT_LAYOUT', 'unmanaged application paths are left untouched')
         return {'integrity':'verified','signature':signature['signature'],'build_id':version['build_id'],'architecture':arch,
                 'config_source':str(envfile),'configuration_missing':validate_config(cfg,config_dir=envfile.parent),
                 'service_active':self.service.active(),'database_changes':False}
-    def validate_legacy(self):
-        app, venv = self.prefix/'app', self.prefix/'venv'
-        if not app.is_dir() or not (app/'server/app.py').is_file() or not (venv/'bin/python').is_file():
-            raise DeployError('LEGACY_LAYOUT_INCOMPLETE', 'both previous app and venv are required')
-        if not app.resolve().is_relative_to(self.prefix) or not venv.resolve().is_relative_to(self.prefix):
-            raise DeployError('LEGACY_LAYOUT_OUTSIDE_PREFIX')
-        text = (app/'server/app.py').read_text(encoding='utf8')
-        if 'XUNJIA_DATABASE_URL' not in text: raise DeployError('NOT_XUNJIA_APPLICATION')
-        snapshot_payload(app)
-    def commit_config(self, txn):
-        """Migrate the WHOLE config directory once; never overwrite a real file."""
-        sources = self.config_sources()
-        fingerprints = {str(p):config_fingerprint(p) for p in sources}
-        dest = self.prefix/'config'
-        dest.mkdir(mode=0o700, exist_ok=True)
-        if dest.is_symlink(): raise DeployError('SHARED_CONFIG_SYMLINK_FORBIDDEN')
-        for folder in sources:
-            if folder.resolve() == dest.resolve(): continue
-            if config_fingerprint(folder) != fingerprints[str(folder)]: raise DeployError('CONFIG_CHANGED_DURING_PREPARATION')
-            for p in sorted(folder.rglob('*')):
-                rel = p.relative_to(folder); q = dest/rel
-                if q.exists() or q.is_symlink():
-                    if p.is_dir() and not p.is_symlink() and q.is_dir(): continue
-                    a = config_fingerprint(folder).get(str(rel))
-                    b = config_fingerprint(dest).get(str(rel))
-                    if a != b: raise DeployError('CONFIG_CONFLICT', str(rel))
-                    continue
-                q.parent.mkdir(parents=True, exist_ok=True)
-                if p.is_symlink(): q.symlink_to(os.readlink(p))
-                elif p.is_dir(): q.mkdir(exist_ok=True)
-                elif p.is_file(): shutil.copy2(p,q)
-                else: raise DeployError('CONFIG_SPECIAL_FILE', str(rel))
-        if not (dest/'xunjia.env').exists():
-            # On first installation, only this editable operator config is imported.
-            shutil.copy2(self.bundle/'config/xunjia.env', dest/'xunjia.env')
-            for p in sorted((self.bundle/'config').rglob('*')):
-                rel = p.relative_to(self.bundle/'config'); q = dest/rel
-                if rel.as_posix() == 'release-signing.pub':
-                    continue  # The install media cannot supply its own independent site trust anchor.
-                if p.is_file() and not q.exists() and not p.is_symlink():
-                    q.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(p,q)
-        os.chmod(dest,0o700)
-        read_env(dest/'xunjia.env')
-        txn['config_path']=str(dest/'xunjia.env')
+    def commit_config(self, txn, *, initialize=False):
+        """Only the preflight-approved first installation may initialize a site configuration."""
+        dest=self.prefix/'config'
+        env=dest/'xunjia.env'
+        if dest.is_symlink() or env.is_symlink():raise DeployError('SHARED_CONFIG_SYMLINK_FORBIDDEN')
+        if not initialize:
+            if not env.is_file():raise DeployError('EXISTING_SITE_CONFIG_MISSING')
+            read_env(env)
+            txn['config_path']=str(env)
+            return
+        if txn.get('previous') or os.path.lexists(self.prefix/'current') or os.path.lexists(env):
+            raise DeployError('CONFIG_CHANGED_DURING_PREPARATION')
+        dest.mkdir(mode=0o700,exist_ok=True)
+        source=self.bundle/'config'
+        # Publish the environment last. A partial initialization is safe to retry.
+        assets=sorted(p for p in source.rglob('*') if p.is_file() and not p.is_symlink()
+                      and p.relative_to(source).as_posix() not in ('xunjia.env','release-signing.pub'))
+        for path in [*assets,source/'xunjia.env']:
+            target=dest/path.relative_to(source)
+            if target!=env and os.path.lexists(target):continue
+            target.parent.mkdir(parents=True,exist_ok=True)
+            if target.parent.resolve()!=target.parent:raise DeployError('SHARED_CONFIG_SYMLINK_FORBIDDEN')
+            fd,temp=tempfile.mkstemp(dir=target.parent)
+            try:
+                with os.fdopen(fd,'wb') as output, path.open('rb') as original:
+                    shutil.copyfileobj(original,output)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.link(temp,target,follow_symlinks=False)
+                fsync_dir(target.parent)
+            except FileExistsError:
+                raise DeployError('CONFIG_CHANGED_DURING_PREPARATION') from None
+            finally:
+                os.unlink(temp)
+        read_env(env)
+        txn['config_path']=str(env)
     def python_base(self):
         for candidate in (self.prefix/'python/bin/python3.12', Path(shutil.which('python3.12') or '/nonexistent')):
             if candidate.is_file():
@@ -421,33 +430,10 @@ class Manager:
         temporary=self.prefix/('.current-'+uuid.uuid4().hex)
         temporary.symlink_to(target,target_is_directory=True)
         os.replace(temporary,p); fsync_dir(self.prefix)
-    def migrate_layout(self, txn):
-        """One-time old-layout migration, with a durable record for each move."""
+    def ensure_layout(self, txn):
         if self.current():
-            self.phase(txn,'LAYOUT_READY');return
-        legacy_app=self.prefix/'app'
-        if legacy_app.exists():
-            self.validate_legacy()
-            holder=self.prefix/'backups'/txn['id']
-            holder.mkdir(parents=True,mode=0o700)
-            # Record destinations before moves so interrupted migration can be recovered.
-            txn['legacy_backup']=str(holder)
-            txn['previous']=str(holder/'legacy-release')
-            self.phase(txn,'MIGRATING')
-            old_fingerprint=snapshot_payload(legacy_app)
-            for name in ('app','venv'):
-                os.replace(self.prefix/name,holder/('previous-'+name))
-            previous_app=holder/'previous-app'
-            cfg=previous_app/'config'
-            if cfg.exists() or cfg.is_symlink():
-                os.replace(cfg,holder/'original-config')
-            cfg.symlink_to(self.prefix/'config',target_is_directory=True)
-            legacy=holder/'legacy-release';legacy.mkdir()
-            (legacy/'app').symlink_to(previous_app,target_is_directory=True)
-            (legacy/'venv').symlink_to(holder/'previous-venv',target_is_directory=True)
-            atomic_json(legacy/'RELEASE.json',{'legacy':True,'build_id':None,'release_id':None,
-                        'previous':None,'payload':old_fingerprint})
-            self.set_current(legacy)
+            self.phase(txn,'LAYOUT_READY')
+            return
         for name in ('app','venv'):
             p=self.prefix/name
             if p.exists() or p.is_symlink(): raise DeployError('LAYOUT_ALIAS_OCCUPIED',name)
@@ -455,8 +441,7 @@ class Manager:
         self.phase(txn,'LAYOUT_READY')
     def check_health(self, release: Path, cfg: dict, *, old_boot=None):
         meta=load_json(release/'RELEASE.json')
-        legacy=meta.get('legacy',False)
-        url=health_url(cfg,'/api/health' if legacy else '/api/health/ready')
+        url=health_url(cfg,'/api/health/ready')
         end=time.monotonic()+self.timeout
         last='HEALTH_UNAVAILABLE'
         while True:
@@ -464,22 +449,18 @@ class Manager:
                 data=read_health(url)
                 if data.get('service')!='xunjia' or data.get('ready') is not True:
                     raise DeployError('HEALTH_NOT_READY')
-                if isinstance(self.service,SystemService):
-                    if legacy:
-                        if not self.service.owns_listener(cfg.get('XUNJIA_PORT','18770')):
-                            raise DeployError('HEALTH_WRONG_PROCESS')
-                    elif data.get('pid')!=self.service.main_pid():raise DeployError('HEALTH_WRONG_PROCESS')
-                if not legacy:
-                    if data.get('build_id')!=meta['build_id'] or data.get('release_id')!=meta['release_id']:
-                        raise DeployError('HEALTH_WRONG_RELEASE')
-                    if not data.get('boot_id') or old_boot and data['boot_id']==old_boot:
-                        raise DeployError('HEALTH_OLD_PROCESS')
+                if isinstance(self.service,SystemService) and data.get('pid')!=self.service.main_pid():
+                    raise DeployError('HEALTH_WRONG_PROCESS')
+                if data.get('build_id')!=meta['build_id'] or data.get('release_id')!=meta['release_id']:
+                    raise DeployError('HEALTH_WRONG_RELEASE')
+                if not data.get('boot_id') or old_boot and data['boot_id']==old_boot:
+                    raise DeployError('HEALTH_OLD_PROCESS')
                 return data
             except DeployError as exc: last=exc.code
             if time.monotonic()>=end: raise DeployError(last)
             time.sleep(self.poll)
     def old_boot(self,cfg):
-        try: return read_health(health_url(cfg,'/api/health')).get('boot_id')
+        try: return read_health(health_url(cfg,'/api/health/ready')).get('boot_id')
         except DeployError: return None
     def stop_for_switch(self, txn, active, *, pristine_without_systemd=False):
         if active:
@@ -494,19 +475,29 @@ class Manager:
 
     def recover_quote_credentials(self):
         """Deployment EX is held; repair credentials before any old-code start."""
-        if self.service.active():raise DeployError('SERVICE_STOP_NOT_CONFIRMED')
-        root=Path(__file__).resolve().parents[1]
-        code=root/'app' if (root/'app/server/quote_credentials.py').is_file() else root
-        if str(code) not in sys.path:sys.path.insert(0,str(code))
+        if self.service.active():
+            raise DeployError('SERVICE_STOP_NOT_CONFIRMED')
         try:
+            cfg = effective_env(read_env(self.prefix/'config/xunjia.env'), self.prefix, self.prefix/'app')
+            folder = Path(cfg.get('QB_CONFIG_DIR') or self.prefix/'config/innodealing')
+            state = Path(cfg.get('XUNJIA_STATE_DIR') or self.prefix/'state')
+            if (self.prefix / '.business').is_dir():
+                from business_access import recover_business_quote
+                release = self.current()
+                if release is None:
+                    raise DeployError('QUOTE_RECOVERY_RELEASE_UNAVAILABLE')
+                return recover_business_quote(self.prefix, release, folder, state)
+            root = Path(__file__).resolve().parents[1]
+            code = root/'app' if (root/'app/server/quote_credentials.py').is_file() else root
+            if str(code) not in sys.path:
+                sys.path.insert(0, str(code))
             from server import quote_credentials, quote_deployment
             for module in (quote_credentials,quote_deployment):
                 if Path(module.__file__).resolve()!=code/'server'/Path(module.__file__).name:
                     raise ValueError('QUOTE_RECOVERY_CODE_IDENTITY_MISMATCH')
-            cfg=effective_env(read_env(self.prefix/'config/xunjia.env'),self.prefix,self.prefix/'app')
-            return quote_credentials.recover_for_deployment(
-                Path(cfg.get('QB_CONFIG_DIR') or self.prefix/'config/innodealing'),
-                state_directory=Path(cfg.get('XUNJIA_STATE_DIR') or self.prefix/'state'))
+            return quote_credentials.recover_for_deployment(folder,state_directory=state)
+        except DeployError:
+            raise
         except Exception as exc:
             raise DeployError('QUOTE_CREDENTIAL_RECOVERY_REQUIRED', type(exc).__name__) from exc
     def restoration_receipt(self,txn,release,before,health):
@@ -544,7 +535,7 @@ class Manager:
         if self.current()!=previous:raise DeployError('CURRENT_CHANGED_DURING_PREPARATION')
         self.service.validate()
         if self.service.active()!=txn['active_before']:raise DeployError('SERVICE_STATE_CHANGED_DURING_PREPARATION')
-        self.commit_config(txn)
+        self.commit_config(txn,initialize=envfile==self.bundle/'config/xunjia.env')
         return release
     def install(self, *, on_stopped=None):
         """`on_stopped` runs once after the old service is proven stopped and before the switch."""
@@ -552,8 +543,6 @@ class Manager:
             pristine_without_systemd = self.pristine_without_systemd()
             self.preflight()
             version=load_json(self.bundle/'VERSION.json')
-            from business_access import transition_required
-            transition = isinstance(self.service, SystemService) and transition_required(self,version)
             previous=self.current()
             rid=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:10]
             txn={'id':rid,'operation':'install','previous':str(previous) if previous else None,
@@ -563,24 +552,12 @@ class Manager:
             self.phase(txn,'PREPARING')
             try:
                 release=self.prepare_candidate(txn,version,previous)
-                if not transition and (self.prefix/'.business').is_dir() and isinstance(self.service, SystemService):
+                if (self.prefix/'.business').is_dir() and isinstance(self.service, SystemService):
                     self.service.prepare_business_release(release)
                 (self.prefix/'state').mkdir(mode=0o700,exist_ok=True)
                 cfg=effective_env(read_env(self.prefix/'config/xunjia.env'),self.prefix,release/'app')
                 oldboot=self.old_boot(cfg) if txn['active_before'] else None
                 self.stop_for_switch(txn, txn['active_before'], pristine_without_systemd=pristine_without_systemd)
-                if transition:
-                    from fresh_install import install_unit, verify_service
-                    from business_access import verify_launch_access
-                    verify_service(self)
-                    if self.service.active() or not transition_required(self,version):
-                        raise DeployError('BUSINESS_MIGRATION_SOURCE_CHANGED')
-                    txn['business_user_transition']=True
-                    self.phase(txn,'SERVICE_PRIVILEGE_MIGRATING')
-                    # Disable the old root launch path before transferring any state ownership.
-                    install_unit(self)
-                    self.service.prepare_business_release(release,fresh=True)
-                    verify_launch_access(self.prefix,release)
                 if on_stopped is not None:
                     # A schema change outlives the process. Record rollback authority
                     # before entering any migration, including a callback interrupted by power loss.
@@ -590,9 +567,9 @@ class Manager:
                                                'rollback_verified': bool(base and isinstance(allowed, list) and base in allowed)}
                     self.phase(txn, 'DATABASE_MIGRATING')
                     on_stopped()
-                self.migrate_layout(txn)
-                atomic_json(release/'RELEASE.json',{'legacy':False,'build_id':version['build_id'],
-                    'release_id':rid,'previous':txn['previous'],'schema_migration':txn.get('schema_migration'),'business_user_transition':txn.get('business_user_transition',False),'payload':snapshot_payload(release/'app')})
+                self.ensure_layout(txn)
+                atomic_json(release/'RELEASE.json',{'build_id':version['build_id'],
+                    'release_id':rid,'previous':txn['previous'],'schema_migration':txn.get('schema_migration'),'payload':snapshot_payload(release/'app')})
                 # Journal is durable BEFORE the single atomic current-pointer operation.
                 txn['switched']=True; self.phase(txn,'SWITCHING')
                 self.set_current(release)
@@ -616,6 +593,10 @@ class Manager:
     def restore(self, txn):
         """Used by failed install, failed rollback, and explicit crash recovery."""
         try:
+            if txn.get('legacy_backup'):
+                raise DeployError('UNSUPPORTED_DEPLOYMENT_JOURNAL')
+            if txn.get('business_user_transition'):
+                raise DeployError('LEGACY_ROOT_RESTART_FORBIDDEN')
             # Preparation failure has not touched the running service/current pointer.
             # Do not silently overwrite an externally changed pointer during abort.
             if (not txn.get('service_touched') and not txn.get('quiescence_required')
@@ -624,8 +605,6 @@ class Manager:
             # Inactive MainPID does not prove the unit's descendants stopped.
             # Recovery must pass the same unit/cgroup gate as forward cutover.
             self.service.stop()
-            if txn.get('business_user_transition'):
-                raise DeployError('LEGACY_ROOT_RESTART_FORBIDDEN')
             proof = txn.get('schema_migration')
             if proof is not None:
                 previous_version = Path(txn['previous'])/'RELEASE.json' if txn.get('previous') else None
@@ -635,22 +614,7 @@ class Manager:
             self.recover_quote_credentials()
             txn.pop('restoration',None)
             previous=Path(txn['previous']) if txn.get('previous') else None
-            holder=Path(txn['legacy_backup']) if txn.get('legacy_backup') else None
-            if holder and not (holder/'legacy-release/RELEASE.json').is_file():
-                # Migration interrupted before both prior artifacts became a managed release.
-                for name in ('app','venv'):
-                    saved=holder/('previous-'+name); live=self.prefix/name
-                    if saved.exists() or saved.is_symlink():
-                        if live.is_symlink() and os.readlink(live)=='current/'+name: live.unlink()
-                        if live.exists() or live.is_symlink(): raise DeployError('RECOVERY_PATH_CONFLICT',name)
-                        os.replace(saved,live)
-                cfg=self.prefix/'app/config'
-                original=holder/'original-config'
-                if original.exists() and not cfg.exists() and not cfg.is_symlink():
-                    os.replace(original,cfg)
-                previous=None
-                self.set_current(None)
-            elif previous:
+            if previous:
                 self.validate_release(previous)
                 for name in ('app','venv'):
                     p=self.prefix/name

@@ -69,8 +69,8 @@ def test_two_instances_delayed_success_advances_data_without_clearing_error(iden
     assert stored(first) == (19, None)
 
 
-def test_legacy_snapshot_and_error_keep_success_until_newer_recovery(identity):
-    legacy = InstitutionDirectory(*identity)
+def test_persisted_success_and_error_keep_order_across_reopen_until_newer_recovery(identity):
+    legacy = RetainedDirectory(*identity)
     legacy.put(publication(3, "ready"))
     legacy.put(publication(4, "error", stamp=101))
     current = RetainedDirectory(*identity)
@@ -84,16 +84,15 @@ def test_legacy_snapshot_and_error_keep_success_until_newer_recovery(identity):
 
 
 @pytest.mark.parametrize("same_time", [False, True])
-def test_restore_archived_error_before_first_new_success(identity, same_time):
+def test_current_order_survives_restart_with_older_success_and_untrusted_archive(identity, same_time):
     import json
 
-    legacy = InstitutionDirectory(*identity)
+    legacy = RetainedDirectory(*identity)
     prior = publication(16, "ready", stamp=100 if same_time else 98)
     error = publication(18, "error")
     legacy.put(prior)
     legacy.put(error)
     with legacy.db() as db:
-        db.execute("CREATE TABLE ip_input_data(seq INTEGER PRIMARY KEY,body TEXT NOT NULL)")
         for state, path, message in [
             ("APPLIED", "xj_org_v1", prior),
             ("APPLIED", "xj_org_v1", error),
@@ -126,5 +125,8 @@ def test_missing_latest_archive_never_seeds_order_from_older_error(identity):
                    (json.dumps(publication(80, "error", stamp=180)),))
     upgraded = RetainedDirectory(*identity)
     assert stored(upgraded) == (1, "ORG_READ_FAILED")
+
+    with upgraded.db() as db:
+        assert upgraded._organization_rows(db) == (None, None)
     upgraded.put(publication(3, "ready", stamp=100))
     assert stored(upgraded) == (3, None)

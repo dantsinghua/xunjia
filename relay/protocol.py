@@ -1,8 +1,4 @@
-"""Portable authenticated xunjia envelopes; compatible nonce/ciphertext/tag AES-GCM wire.
-
-The collector must opt in to this version. Legacy unsigned acknowledgements are
-not execution evidence for this protocol. Secrets never appear in repr/errors.
-"""
+"""Authenticated xunjia envelopes. Secrets never appear in repr/errors."""
 from __future__ import annotations
 
 import base64
@@ -193,7 +189,7 @@ def validate_command(command: dict, binding: Binding) -> None:
     for name in ("owner_user_id", "account_uid", "workbench_id"):
         if command.get(name) != getattr(binding, name):
             raise EnvelopeRejected("命令身份与固定绑定不符")
-    if command.get('kind','send_text') not in ('send_text','manual_send') or command.get('op','send_text')!='send_text':
+    if command.get('kind') not in ('send_text','manual_send') or command.get('op')!='send_text':
         raise EnvelopeRejected('协议只允许已授权文本发送')
     if 'context_id' in command:token(command['context_id'])
     for name in ("command_id", "peer_id"):
@@ -208,11 +204,10 @@ def validate_command(command: dict, binding: Binding) -> None:
         raise EnvelopeRejected("命令有效期无效")
     if command.get("transport") not in TRANSPORTS:
         raise EnvelopeRejected("命令主通道无效")
-    if type(command.get('account_epoch', 0)) is not int or command.get('account_epoch', 0) < 0:
+    if type(command.get('account_epoch')) is not int or command['account_epoch'] < 0:
         raise EnvelopeRejected('COMMAND_ACCOUNT_EPOCH_INVALID')
-    if 'business_version' in command:
-        if command['business_version']!='2.2' or type(command.get('source_watermark')) is not int or command['source_watermark']<0:
-            raise EnvelopeRejected('Unsupported business version or missing source watermark')
+    if command.get('business_version')!='2.2' or type(command.get('source_watermark')) is not int or command['source_watermark']<0:
+        raise EnvelopeRejected('Unsupported business version or missing source watermark')
     validate_fence(command, 'receiver_fence_id', 'receiver_fence_version', allow_empty=True)
 
 

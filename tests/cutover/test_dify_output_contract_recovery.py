@@ -17,7 +17,7 @@ from server.negotiation.chatflow import ChatflowClient, FlowUnavailable
 from server.negotiation.engine import Engine
 from server.negotiation.reply_render import render_reply_plan
 from dify.negotiation_v22.build import build
-from test_dynamic_negotiation_acceptance import dynamic_context
+from tests.cutover.test_dynamic_negotiation_acceptance import dynamic_context
 
 
 REASONS = [

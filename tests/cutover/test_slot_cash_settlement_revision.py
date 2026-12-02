@@ -154,7 +154,7 @@ def test_missing_cash_settlement_preserves_raw_price_and_requires_settlement_que
 
 @pytest.mark.parametrize('label,kind', [('净价', 'NET_PRICE'), ('全价', 'DIRTY_PRICE')])
 def test_existing_canonical_iso_price_still_uses_the_same_verified_fixture(label, kind):
-    context, _ = fixture(label, NEXT_SETTLEMENT)
+    context, current = fixture(label, NEXT_SETTLEMENT)
     text = context['messages'][0]['text']
     result = {'schema_version': '2.2', 'scopes': {'current': ['a']}, 'observations': [{
         'member_id': 'a', 'side': 'ofr',
@@ -164,7 +164,9 @@ def test_existing_canonical_iso_price_still_uses_the_same_verified_fixture(label
         'segments': [{'message_id': 'current', 'text': text}],
         'interpretation': {'quote_owner': 'COUNTERPARTY', 'intent': 'QUOTE',
                            'negotiation_space': 'UNKNOWN', 'reason': '明确原文结算'}}]}
-    _, observations, tools, _ = normalize(context, result)
+    old, rejected, unused_tools, _ = normalize(context, result)
+    assert old['observations'][0]['validation_error'] and not unused_tools.calls
+    _, observations, tools, _ = normalize(context, current)
     quote = accepted(observations)
     assert quote.price.settlement_date == NEXT_SETTLEMENT
     assert quote.price.computed_yield == '3.0928' and quote.price.calculation_ref.startswith('calc-')

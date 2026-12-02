@@ -3,55 +3,21 @@ import json
 from .analysis_references import AnalysisAssociationError
 
 
-def _validate_request_budget(result, context, stage):
-    history = result.get('history_requests', [])
-    previous_history = context.get('history_results', [])
-    previous_tools = context.get('tool_results', [])
-    if not isinstance(history, list) or len(history) > 6:
-        raise ValueError('Invalid bounded history requests')
-    if not isinstance(previous_history, list) or not isinstance(previous_tools, list):
-        raise ValueError('Invalid completed request context')
-    requests = result.get('tool_requests', [])
-    if not isinstance(requests, list) or len(requests) > 6:
-        raise ValueError('Invalid bounded tool requests')
+def _validate_request_budget(result, context):
+    if 'history_requests' in result:
+        raise ValueError('Private model history requests are not supported')
+    previous=context.get('tool_results', [])
+    requests=result.get('tool_requests', [])
+    if not isinstance(previous,list) or not isinstance(requests,list) or len(previous)+len(requests)>6:
+        raise ValueError('Invalid public tool budget')
+    if requests and set(result)!={'schema_version','tool_requests'}:
+        raise ValueError('Tool requests cannot include final result fields')
     for request in requests:
-        if not isinstance(request, dict) or set(request) != {'name', 'arguments'}:
+        if not isinstance(request,dict) or set(request)!={'name','arguments'}:
             raise ValueError('Invalid tool request')
-        if request['name'] not in ('bond_info', 'similar_bonds', 'issuer_info', 'bond_calc') or not isinstance(request['arguments'], dict):
+        if request['name'] not in ('bond_info','similar_bonds','issuer_info','bond_calc') or not isinstance(request['arguments'],dict):
             raise ValueError('Only public bond tools are available')
-    if history and requests:
-        raise ValueError('History and public tools require separate intermediate rounds')
-    if len(history) + len(requests) + len(previous_history) + len(previous_tools) > 6:
-        raise ValueError('Shared history/public-tool request budget exceeded')
-    completed = set()
-    anchors = {}
-    for previous in previous_history:
-        mid, ids = previous['member_id'], previous['message_ids']
-        completed.add((mid, tuple(sorted(ids))))
-        anchors.setdefault(mid, set()).update(ids)
-    if history:
-        members = ({m['member_id'] for m in context.get('members', [])}
-                   if stage == 'analysis' else {context.get('member_id')})
-        for request in history:
-            if not isinstance(request, dict) or set(request) != {'member_id', 'message_ids'}:
-                raise ValueError('Invalid private history request fields')
-            mid, ids = request['member_id'], request['message_ids']
-            if not isinstance(mid, str) or not mid or mid not in members:
-                raise ValueError('History member is outside the current stage')
-            if not isinstance(ids, list) or not 1 <= len(ids) <= 30:
-                raise ValueError('History request needs one to thirty explicit anchor IDs')
-            if any(not isinstance(value, str) or not value.strip() or len(value) > 160 for value in ids):
-                raise ValueError('Invalid explicit history anchor ID')
-            if len(set(ids)) != len(ids):
-                raise ValueError('History anchor IDs must be unique')
-            signature = (mid, tuple(sorted(ids)))
-            if signature in completed:
-                raise ValueError('Repeated private history request')
-            completed.add(signature)
-            anchors.setdefault(mid, set()).update(ids)
-            if len(anchors[mid]) > 30:
-                raise ValueError('Per-member stage history budget exceeded')
-    return requests, history
+    return requests
 
 
 def _check_observation_fields(changes, evidence, messages, known, fields):
@@ -179,8 +145,7 @@ def _validate_result_strict(result, context, stage, *, observation_batch=None):
         raise ValueError('Expected V2.2 result')
     if not isinstance(context, dict) or context.get('schema_version') != '2.2' or context.get('stage') != stage:
         raise ValueError('Wrong stage context')
-    requests, history = _validate_request_budget(result, context, stage)
-    if requests or history:
+    if _validate_request_budget(result, context):
         return result
     if stage == 'analysis':
         return _validate_analysis_result(result, context, observation_batch=observation_batch)
@@ -192,7 +157,7 @@ def _validate_result_strict(result, context, stage, *, observation_batch=None):
 
 def validate_result(result, context, stage):
     if (stage != 'analysis' or not isinstance(result, dict)
-            or result.get('tool_requests') or result.get('history_requests') or not isinstance(result.get('observations'), list)):
+            or result.get('tool_requests') or not isinstance(result.get('observations'), list)):
         return _validate_result_strict(result, context, stage)
     return _validate_observation_batch(result, context, stage)
 

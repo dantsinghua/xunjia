@@ -6,9 +6,9 @@ import pytest
 
 from server.negotiation.engine import Engine
 from server.negotiation.reply_render import render_reply_plan
-from test_requested_quantity_offer import asked_case,offer
-from test_reply_output_repair_projection import generated
-from test_reference_window_policy import Desk,OWNER
+from tests.cutover.test_requested_quantity_offer import asked_case,offer
+from tests.cutover.test_reply_output_repair_projection import generated
+from tests.cutover.test_reference_window_policy import Desk,OWNER
 
 REQUEST='按您询问的{requested_volume}，这边{own_quote}，请再看看？'
 FIRM='这边{own_quote}{peer_volume}，请再看看？'

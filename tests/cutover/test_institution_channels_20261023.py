@@ -1,4 +1,5 @@
 """Shared current protocol separates native platforms without changing peer identity."""
+from tests.tls_material import ready_collector
 import hashlib
 import json
 
@@ -72,9 +73,9 @@ def test_transport_same_account_platforms_have_separate_durable_scopes(tmp_path)
     for channel in ['qidian', 'wechat']:
         binding = keys.binding('wb', 'same-uid', channel=channel)
         paths = account_paths('wb', 'same-uid', channel=channel)
-        transport = InstitutionTransport(binding, wire.client(paths['downlink_path']),
+        transport = ready_collector(InstitutionTransport(binding, wire.client(paths['downlink_path']),
             wire.client(paths['uplink_path']), tmp_path / 'same-file.db', role='collector',
-            institution_owner=keys.owner_id, channel=channel, clock=lambda: NOW)
+            institution_owner=keys.owner_id, channel=channel, clock=lambda: NOW))
         scopes.append(transport.store.scope)
     assert len(set(scopes)) == 2
 
@@ -86,8 +87,8 @@ def test_wechat_event_roundtrip_keeps_native_group_and_requires_commit_before_ac
     native = keys.binding('wb', 'wxid', channel='wechat')
     s = InstitutionTransport(local, wire.client(paths['uplink_path']), wire.client(paths['downlink_path']),
         tmp_path / 's.db', role='service', institution_owner=keys.owner_id, channel='wechat', clock=lambda: NOW)
-    c = InstitutionTransport(native, wire.client(paths['downlink_path']), wire.client(paths['uplink_path']),
-        tmp_path / 'c.db', role='collector', institution_owner=keys.owner_id, channel='wechat', clock=lambda: NOW)
+    c = ready_collector(InstitutionTransport(native, wire.client(paths['downlink_path']), wire.client(paths['uplink_path']),
+        tmp_path / 'c.db', role='collector', institution_owner=keys.owner_id, channel='wechat', clock=lambda: NOW))
     c.publish_event({'event_id': 'wx-event', 'peer_id': 'wxpeer-c3ludGhldGljQGNoYXRyb29t', 'channel': 'wechat',
         'session': {'kind': 'group', 'native_id': 'synthetic@chatroom'}, 'text': 'synthetic original',
         'direction': 'in', 'occurred_at': NOW, 'ext_msg_id': 'native-wx-event'})
@@ -104,8 +105,8 @@ def test_pending_image_does_not_block_later_authenticated_media_manifest(tmp_pat
     binding = keys.binding('wb', 'wxid', channel='wechat')
     s = InstitutionTransport(binding, wire.client(paths['uplink_path']), wire.client(paths['downlink_path']),
         tmp_path / 'media-s.db', role='service', institution_owner=keys.owner_id, channel='wechat', clock=lambda: NOW)
-    c = InstitutionTransport(binding, wire.client(paths['downlink_path']), wire.client(paths['uplink_path']),
-        tmp_path / 'media-c.db', role='collector', institution_owner=keys.owner_id, channel='wechat', clock=lambda: NOW)
+    c = ready_collector(InstitutionTransport(binding, wire.client(paths['downlink_path']), wire.client(paths['uplink_path']),
+        tmp_path / 'media-c.db', role='collector', institution_owner=keys.owner_id, channel='wechat', clock=lambda: NOW))
     c.publish_event({'event_id': 'image-event', 'peer_id': 'wxpeer-c3ludGhldGlj', 'channel': 'wechat',
         'text': '', 'kind': 'image', 'direction': 'in', 'occurred_at': NOW, 'ext_msg_id': 'native-image'})
     assert len(s.poll()) == 1
@@ -142,8 +143,8 @@ def test_full_pending_image_batch_still_processes_later_media_control(tmp_path):
     paths = account_paths('wb', 'wxid', channel='wechat'); binding = keys.binding('wb', 'wxid', channel='wechat')
     s = InstitutionTransport(binding, wire.client(paths['uplink_path']), wire.client(paths['downlink_path']),
         tmp_path / 'batch-s.db', role='service', institution_owner=keys.owner_id, channel='wechat', clock=lambda: NOW)
-    c = InstitutionTransport(binding, wire.client(paths['downlink_path']), wire.client(paths['uplink_path']),
-        tmp_path / 'batch-c.db', role='collector', institution_owner=keys.owner_id, channel='wechat', clock=lambda: NOW)
+    c = ready_collector(InstitutionTransport(binding, wire.client(paths['downlink_path']), wire.client(paths['uplink_path']),
+        tmp_path / 'batch-c.db', role='collector', institution_owner=keys.owner_id, channel='wechat', clock=lambda: NOW))
     for i in range(31):
         c.publish_event({'event_id': 'pending-image-'+str(i), 'peer_id': 'wxpeer-c3ludGhldGlj', 'channel': 'wechat',
             'text': '', 'kind': 'message', 'type': 'image', 'direction': 'in', 'occurred_at': NOW, 'ext_msg_id': 'image-'+str(i)})

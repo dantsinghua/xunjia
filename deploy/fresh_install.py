@@ -264,6 +264,8 @@ def plan(manager, *, control_unit_dir=None):
     version = verify_bundle(bundle)
     verified_site_anchor(bundle, prefix)
     values = effective_env(read_env(bundle / 'config/xunjia.env'), prefix, prefix / 'app')
+    from runtime import require_managed_login
+    require_managed_login(values)
     validate_config(values, ready=True,config_dir=prefix/"config")
     if urlsplit(values['XUNJIA_DATABASE_URL']).path != '/' + DATABASE:
         raise DeployError('FRESH_DATABASE_MUST_BE_XUNJIA_BUSINESS')
@@ -458,7 +460,16 @@ def enable_service(manager):
 def run_fresh_install(manager, *, apply=False, control_unit_dir=None, confirm_drop=None, backup_proof=None):
     options = {'control_unit_dir': control_unit_dir} if control_unit_dir is not None else {}
     version, values, original, fingerprint = plan(manager, **options)
+    def check_previous_auth(original):
+        if original is None or not hasattr(manager.service,'prepare_business_release'):return False
+        # An operator may pre-create an otherwise empty new prefix.
+        if not any(manager.prefix.iterdir()):return False
+        from business_access import previous_auth_files
+        previous_auth_files(manager.prefix)
+        return True
+
     if not apply:
+        check_previous_auth(original)
         return {'mode': 'check', 'status': 'fresh_plan_valid', 'build_id': version['build_id'],
                 'database': DATABASE, 'prefix': str(manager.prefix),
                 'service': manager.service.name, 'old_prefix_present': original is not None,
@@ -468,6 +479,7 @@ def run_fresh_install(manager, *, apply=False, control_unit_dir=None, confirm_dr
     with fresh_lock(manager.prefix), fresh_upgrade_guard(manager.prefix):
         # Re-read all mutable site input and ownership immediately before stopping.
         version, values, original, fingerprint = plan(manager, **options)
+        carry_auth=check_previous_auth(original)
         consent = require_consent(manager, values, original, confirm_drop, backup_proof)
         if hasattr(manager.service, 'prepare_business_account'):
             manager.service.prepare_business_account()
@@ -529,8 +541,9 @@ def run_fresh_install(manager, *, apply=False, control_unit_dir=None, confirm_dr
                     raise DeployError('FRESH_INSTALLED_CONFIG_CHANGED')
                 if hasattr(manager.service, 'prepare_business_release'):
                     manager.service.prepare_business_release(manager.current(), fresh=True)
-                    from business_access import verify_launch_access
-                    verify_launch_access(manager.prefix,manager.current())
+                    from business_access import carry_fresh_auth,verify_launch_access
+                    if carry_auth:carry_fresh_auth(isolated,manager.prefix)
+                    verify_launch_access(manager.prefix,manager.current(),new_site=not carry_auth)
                 runtime_check(manager, evidence)
                 database_step(manager, evidence, False)
                 phase('DATABASE_CHECKED')

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { api, type CollectorCatalog, type CollectorContacts, type CollectorSelection } from '../api'
+import { api, type CollectorAccount, type CollectorCatalog, type CollectorContacts, type CollectorSelection } from '../api'
 import { applyCollectorSelection, clearImAccount, buildOrgTree, imBoundAccount, imTarget, orgReadNotice, selectImTarget } from '../lib/imLink'
 import OrgTree from './OrgTree.vue'
 import { shanghaiStamp } from '../lib/format'
@@ -21,15 +21,45 @@ const institutional = ref(false), now = ref(Date.now() / 1000), syncPending = re
 let syncDeadline = 0, syncBaseline = { friends: 0, org: 0 }, syncReading = false
 function expired(value?: number | null) { return institutional.value && (value == null || now.value - value >= 60 || value > now.value + 60) }
 const workbench = computed(() => catalog.value?.workbenches.find(w => w.workbench_id === workbenchId.value))
-const account = computed(() => workbench.value?.accounts.find(a => a.account_uid === accountUid.value))
+function foreignClaim(item: CollectorAccount) {
+  return item.occupancy === 'other' && !!(item.claim || item.claim_state)
+}
+const visibleAccounts = computed(() => workbench.value?.accounts.filter(item => !foreignClaim(item)
+  && (!catalog.value?.directory_pending || samePair(saved.value, {workbench_id:workbenchId.value,account_uid:item.account_uid}))) || [])
+const account = computed(() => visibleAccounts.value.find(a => a.account_uid === accountUid.value))
+const sameSelection = computed(() => samePair(saved.value, {workbench_id:workbenchId.value, account_uid:accountUid.value}))
+function claimState(item: CollectorAccount) {
+  if (item.claim_state === 'conflict') return 'conflict'
+  const selected = saved.value
+  if (selected && selected.workbench_id === workbenchId.value && selected.account_uid === item.account_uid) {
+    return selected.claim_state ?? item.claim_state
+  }
+  return item.claim_state
+}
+function cannotSelect(item: CollectorAccount) {
+  return item.select_blocked === 'claim_upgrade_required' || item.occupancy === 'other' || claimState(item) === 'conflict'
+}
+const draftBlocked = computed(() => !!account.value && cannotSelect(account.value))
+function occupancyLabel(item: CollectorAccount) {
+  if (item.select_blocked === 'claim_upgrade_required') return '采集端升级后可选'
+  const claim = claimState(item)
+  if (claim === 'claim_pending') return '采集授权确认中'
+  if (claim === 'conflict') return '采集授权冲突'
+  if (claim === 'claimed') return item.occupancy === 'self' ? '本人使用中 · 采集授权已确认' : '采集授权已确认'
+  if (item.occupancy === 'self') return '本人使用中'
+  if (item.occupancy === 'other') return item.occupied_by ? `已被 ${item.occupied_by} 占用` : '已被其他用户占用'
+  return item.occupancy === 'free' ? '未占用' : ''
+}
 const directorySaved = computed(() => {
   const wb = catalog.value?.workbenches.find(w => w.workbench_id === saved.value?.workbench_id)
   return { wb, account: wb?.accounts.find(a => a.account_uid === saved.value?.account_uid) }
 })
-const savedAvailable = computed(() => !!directorySaved.value.account)
+const savedAvailable = computed(() => !!directorySaved.value.account && !foreignClaim(directorySaved.value.account))
 const savedStale = computed(() => !!directorySaved.value.wb?.stale || !!directorySaved.value.account?.stale || directorySaved.value.account?.available === false || expired(directorySaved.value.account?.updated_at || directorySaved.value.wb?.updated_at))
+const savedNeedsUpgrade = computed(() => directorySaved.value.account?.select_blocked === 'claim_upgrade_required')
+const awaitingClaim = computed(() => savedNeedsUpgrade.value || saved.value?.claim_state === 'claim_pending' || saved.value?.claim_state === 'conflict')
 const draftStale = computed(() => !!workbench.value && (!!workbench.value.stale || !!account.value?.stale || account.value?.available === false || expired(account.value?.updated_at || workbench.value.updated_at)))
-watch([savedAvailable, savedStale, institutional], () => { emit('availability', savedAvailable.value && !savedStale.value); emit('institution', institutional.value) })
+watch([savedAvailable, savedStale, institutional, awaitingClaim], () => { emit('availability', savedAvailable.value && !savedStale.value && !awaitingClaim.value); emit('institution', institutional.value) })
 const orgTree = computed(() => buildOrgTree(preview.value?.org))
 function samePair(a: { workbench_id: string; account_uid: string } | null | undefined, b: typeof a): boolean {
   return !!a && !!b && a.workbench_id === b.workbench_id && a.account_uid === b.account_uid
@@ -52,24 +82,33 @@ async function load(refresh = false, silent = false) {
       || (selected.version === previous.version && !samePair(previous, selected)))) return
     const editing = !!workbenchId.value && !samePair(previous, {workbench_id:workbenchId.value, account_uid:accountUid.value})
     catalog.value = response.data
-    if (response.data.contract === 'its-relay-path-v1') institutional.value = true
-    saved.value = selected
+    if (response.data.contract === 'its-relay-path-v1' || response.data.directory_pending) institutional.value = true
+    const listed = selected && response.data.workbenches.find(w => w.workbench_id === selected.workbench_id)?.accounts.find(a => a.account_uid === selected.account_uid)
+    // A legacy-shaped poll for the same binding is not proof that the collector granted it.
+    const previousClaim = selected && samePair(selected, previous) ? previous?.claim_state : undefined
+    const sameBinding = selected?.version === previous?.version && (selected?.context_id == null || selected.context_id === previous?.context_id)
+    const prior = previousClaim && !sameBinding ? 'claim_pending' : previousClaim
+    const claim = listed && (foreignClaim(listed) || listed.claim_state === 'conflict') ? 'conflict'
+      : selected?.claim_state ?? listed?.claim_state ?? prior ?? (listed?.claim && listed.claim.state !== 'legacy' ? 'claim_pending' : undefined)
+    saved.value = selected && { ...selected, claim_state: claim }
     const changed = !samePair(previous, saved.value)
     if (saved.value) {
       const { wb: entry, account: item } = directorySaved.value
-      if (item) savedNickname.value = item.account_nick || ''
+      if (item && !foreignClaim(item)) savedNickname.value = item.account_nick || ''
       else if (changed) savedNickname.value = ''
       if (!samePair(saved.value, imBoundAccount.value) || saved.value.version !== imBoundAccount.value?.version || (saved.value.context_id != null && saved.value.context_id !== imBoundAccount.value?.context_id)) {
         applyCollectorSelection(saved.value, { contacts: [], source: '', org: { departments: [], members: [] } })
       }
       if (!silent || (changed && !editing)) {
         workbenchId.value = entry ? saved.value.workbench_id : ''
-        accountUid.value = item ? saved.value.account_uid : ''
+        accountUid.value = item && !foreignClaim(item) ? saved.value.account_uid : ''
       }
     } else {
       if (!silent || previous) { workbenchId.value = ''; accountUid.value = '' }
       savedNickname.value = ''; clearImAccount()
     }
+    if (workbench.value?.accounts.some(a => a.account_uid === accountUid.value && foreignClaim(a))) accountUid.value = ''
+    if (previous && changed) notice.value = ''
     if (!silent || changed) preview.value = null
     if (response.data.refresh_error) error.value = response.data.refresh_error
     if (refresh) notice.value = '采集端目录已重新读取，请核对工作台、企点号及更新时间。'
@@ -81,7 +120,9 @@ async function load(refresh = false, silent = false) {
   } finally { if (request === catalogRequest) { loading.value = false; catalogInFlight = false } }
 }
 async function connect() {
-  if (busy.value || loading.value || !workbench.value || !account.value || (institutional.value && draftStale.value)) return
+  if (busy.value || loading.value || !workbench.value || !account.value || draftBlocked.value || (institutional.value && draftStale.value)) return
+  const original = saved.value
+  const usesClaim = !!(account.value.claim_state || (account.value.claim && account.value.claim.state !== 'legacy') || (sameSelection.value && original?.claim_state))
   const pair = { workbench_id: workbenchId.value, account_uid: accountUid.value, version: saved.value?.version || 0 }
   const nickname = account.value.account_nick || ''
   const request = ++actionRequest
@@ -92,13 +133,30 @@ async function connect() {
     const response = await api.selectImBinding(pair)
     if (!response.ok || !response.data) throw Error(response.hint || '连接所选企点号失败')
     if (disposed || request !== actionRequest) return
-    if (!samePair(pair, response.data.binding) || !samePair(pair, response.data.contacts)) throw Error('返回的账号或通讯录不属于所选工作台与企点号，请刷新目录重试')
-    saved.value = response.data.binding; savedNickname.value = nickname
+    const binding = response.data.binding
+    const claim = response.data.claim_state ?? binding.claim_state ?? (usesClaim ? 'claim_pending' : undefined)
+    if (!samePair(pair, binding)) {
+      // A switch can wait on release of the original account. Never install a proposed account's contacts.
+      if (!original || !samePair(original, binding) || binding.version < original.version || (claim !== 'claim_pending' && claim !== 'conflict')) {
+        throw Error('返回的账号或通讯录不属于所选工作台与企点号，请刷新目录重试')
+      }
+      saved.value = { ...binding, claim_state:binding.claim_state ?? claim }
+      if (binding.version !== original.version || (binding.context_id != null && binding.context_id !== original.context_id)) {
+        const contacts = samePair(binding, response.data.contacts) ? response.data.contacts : {contacts:[], source:'', org:{departments:[], members:[]}}
+        applyCollectorSelection(binding, contacts)
+        emit('saved')
+      }
+      notice.value = claim === 'conflict' ? `所选企点号未获采集授权，当前仍绑定 ${binding.account_uid}。`
+        : `正在等待采集端确认换号，当前仍绑定 ${binding.account_uid}。`
+      return
+    }
+    if (!samePair(binding, response.data.contacts)) throw Error('返回的账号或通讯录不属于所选工作台与企点号，请刷新目录重试')
+    saved.value = { ...binding, claim_state:claim }; savedNickname.value = nickname
     preview.value = response.data.contacts
     applyCollectorSelection(response.data.binding, response.data.contacts)
-    notice.value = response.data.reset ? '已切换并清空旧业务状态，通讯录和历史仅属于当前账号；不会重发旧消息。' : response.data.connected === false
-      ? '已保存工作台和企点号，已读取缓存通讯录；目录过期，尚未确认实时连接。'
-      : '已保存选择并读取对应通讯录，发送仍须单独授权。'
+    if (response.data.reset) notice.value = '已切换账号，旧工作区已归档，历史和待核对记录保留。'
+    else if (claim) notice.value = response.data.send_ready === false ? '已登记所选工作台和企点号，保存时尚未收到发送会话确认。' : '已登记所选工作台和企点号。'
+    else notice.value = response.data.connected === false ? '已保存工作台和企点号，已读取缓存通讯录；目录过期，尚未确认实时连接。' : '已保存选择并读取对应通讯录，发送仍须单独授权。'
     emit('saved')
   } catch (e) { if (!disposed && request === actionRequest) error.value = e instanceof Error ? e.message : '连接所选企点号失败' }
   finally {
@@ -177,16 +235,22 @@ onBeforeUnmount(() => { disposed = true; catalogRequest++; actionRequest++; sync
     <div v-if="saved" class="summary" data-testid="collector-current">
       <span>当前已选工作台：<b>{{ saved.workbench_id }}</b></span>
       <span>企点账号：<b>{{ savedNickname ? savedNickname + ' · ' : '' }}{{ saved.account_uid }}</b></span>
-      <span v-if="!savedAvailable" class="warning">已保存，目录暂不可用</span>
+      <span v-if="savedNeedsUpgrade" class="warning">采集端升级后可选，当前绑定已保留，暂不可发送。</span>
+      <span v-else-if="saved.claim_state === 'claim_pending'" class="warning">采集授权确认中，暂不可发送。</span>
+      <span v-else-if="saved.claim_state === 'conflict'" class="warning">采集授权冲突，暂不可发送。</span>
+      <span v-else-if="catalog?.directory_pending">当前绑定已保留，正在核对目录。</span>
+      <span v-else-if="!savedAvailable" class="warning">已保存，目录暂不可用</span>
       <span v-else-if="savedStale" class="warning" data-testid="collector-offline">{{ institutional ? '采集通道心跳过期或未就绪，请检查文件中转连接' : '已保存，目录已过期' }}</span>
+      <span v-else-if="saved.claim_state === 'claimed'">采集授权已确认，发送仍须单独授权。</span>
       <span v-else>目录有效 · {{ when(directorySaved.account?.updated_at || directorySaved.wb?.updated_at) }}</span>
     </div>
-    <p v-else>尚未选择采集账号。选择目录中的工作台与企点号后连接。</p>
+    <p v-else-if="!catalog?.directory_pending">尚未选择采集账号。选择目录中的工作台与企点号后连接。</p>
     <p v-if="error" role="alert" class="error">{{ error }}</p>
     <p v-if="notice" role="status">{{ notice }}</p>
-    <p v-if="catalog?.note">{{ catalog.note }}</p>
-    <p v-if="catalog && !catalog.workbenches.length" class="warning">采集端尚未上报可用工作台目录，请确认采集端连接并刷新目录。已保存选择不会因此被清除。</p>
-    <p>更换工作台或企点号会清空旧询价、待发送、暂停及结果未知记录，不迁移、不补发；原样保存和读取通讯录不会清空。</p>
+    <p v-if="catalog?.directory_pending" role="status">正在读取采集端最新占用…</p>
+    <p v-else-if="catalog?.note">{{ catalog.note }}</p>
+    <p v-if="catalog && !catalog.directory_pending && !catalog.workbenches.length" class="warning">采集端尚未上报可用工作台目录，请确认采集端连接并刷新目录。已保存选择不会因此被清除。</p>
+    <p>改选其他企点号后会释放原账号。切换工作区会归档旧询价，保留历史和待核对记录。</p>
     <form @submit.prevent="connect">
       <fieldset :disabled="loading || busy">
         <label>工作台<select v-model="workbenchId" name="collector-workbench" data-testid="collector-workbench" @change="changedWorkbench">
@@ -195,13 +259,15 @@ onBeforeUnmount(() => { disposed = true; catalogRequest++; actionRequest++; sync
         </select></label>
         <label>台内企点号<select v-model="accountUid" name="collector-account" data-testid="collector-account" :disabled="!workbench" @change="changedAccount">
           <option value="" disabled>{{ workbench ? '请选择该工作台内的企点号' : '请先选择工作台' }}</option>
-          <option v-for="item in workbench?.accounts || []" :key="item.account_uid" :value="item.account_uid">{{ item.account_nick || '未提供昵称' }} · {{ item.account_uid }} · {{ workbench?.stale || item.stale ? '目录过期' : '目录有效' }} · {{ when(item.updated_at) }}</option>
+          <option v-for="item in visibleAccounts" :key="item.account_uid" :value="item.account_uid" :disabled="cannotSelect(item)">{{ item.account_nick || '未提供昵称' }} · {{ item.account_uid }}{{ occupancyLabel(item) ? ' · ' + occupancyLabel(item) : '' }} · {{ workbench?.stale || item.stale ? '目录过期' : '目录有效' }} · {{ when(item.updated_at) }}</option>
         </select></label>
       </fieldset>
-      <p v-if="workbench && !workbench.accounts.length" class="warning">此工作台尚未上报企点账号，请刷新采集端目录。</p>
+      <p v-if="workbench && !catalog?.directory_pending && !workbench.accounts.length" class="warning">此工作台尚未上报企点账号，请刷新采集端目录。</p>
+      <p v-else-if="workbench && !catalog?.directory_pending && !visibleAccounts.length" class="warning">此工作台暂无可选择的企点账号，请刷新采集端目录。</p>
+      <p v-if="draftBlocked && account" class="warning" role="status">{{ occupancyLabel(account) }}，请选择其他企点号。</p>
       <p v-if="draftStale" class="warning">{{ institutional ? '采集端当前收发状态未确认；请检查文件中转和原生登录状态，暂不能启用发送。' : '目录已过期，可保存选择并读取缓存；尚未确认采集端当前在线，不会因此启用发送。' }}</p>
       <div class="controls settings-actions">
-        <button class="btn-primary" type="submit" data-testid="collector-connect" :disabled="loading || busy || !account || (institutional && draftStale)">保存选择并读取对应通讯录</button>
+        <button class="btn-primary" type="submit" data-testid="collector-connect" :disabled="loading || busy || !account || draftBlocked || (institutional && draftStale)">{{ saved?.claim_state && sameSelection ? '刷新当前账号发送会话' : '保存选择并读取对应通讯录' }}</button>
         <button class="btn-ghost" type="button" data-testid="collector-refresh" :disabled="loading || busy" @click="load(true)">刷新采集端目录</button>
         <button v-if="saved" class="btn-ghost" type="button" data-testid="collector-read-saved" :disabled="loading || busy" @click="readSaved">读取当前已选通讯录</button>
         <button v-if="institutional && saved" class="btn-ghost" type="button" data-testid="collector-sync-contacts" :disabled="busy || syncPending || savedStale || !savedAvailable" @click="refreshContacts">{{ syncPending ? '正在等待最新通讯录…' : '同步最新通讯录' }}</button>

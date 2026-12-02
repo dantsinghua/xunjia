@@ -70,7 +70,7 @@ test('通道fill刷新保留测试诊断步骤',()=>{
 })
 test('历史页逐页追加到第2050行，保留选择和虚拟窗口',async()=>{
  const {vm,scope}=setup(Quote);const base=buildBonds()[0]
- const page=(offset:number)=>({ok:true,data:Array.from({length:50},(_,i)=>({...base,code:`${offset+i}.IB`,name:`券${offset+i}`})),total:2100,hasMore:true,nextBefore:offset+50,nextUni:0})
+ const page=(offset:number)=>({source:'public',ok:true,data:Array.from({length:50},(_,i)=>({...base,code:`${offset+i}.IB`,name:`券${offset+i}`})),total:2100,hasMore:true,nextBefore:offset+50,nextUni:0})
  vm.takePage(page(0),'replace');vm.toggle('0.IB')
  for(let n=50;n<=2000;n+=50)vm.takePage(page(n),'more')
  assert.equal(vm.bonds.value.length,2050);assert.equal(vm.bonds.value[2000].code,'2000.IB');assert.ok(vm.visRows.value.length<50);assert.equal(vm.isPicked('0.IB'),true);scope.stop()
@@ -85,8 +85,8 @@ test('反转首屏请求响应只保留最新筛选',async()=>{
  globalThis.fetch=async()=>new Promise(r=>pending.push(r))
  const {vm,scope}=setup(Quote);const base=buildBonds()[0]
  const first=vm.loadFirst();vm.appliedKeyword.value='新';const second=vm.reloadByFilter()
- pending[1](response({ok:true,data:[{...base,name:'新',code:'NEW.IB'}],total:1}));await second
- pending[0](response({ok:true,data:[{...base,name:'旧',code:'OLD.IB'}],total:1}));await first
+ pending[1](response({source:'public',ok:true,data:[{...base,name:'新',code:'NEW.IB'}],total:1}));await second
+ pending[0](response({source:'public',ok:true,data:[{...base,name:'旧',code:'OLD.IB'}],total:1}));await first
  assert.equal(vm.bonds.value[0].code,'NEW.IB');scope.stop()
 })
 test('发送回执期间切对手不清新输入，不拼第二份聊天',async()=>{
@@ -99,8 +99,8 @@ test('发送回执期间切对手不清新输入，不拼第二份聊天',async(
 })
 test('单经纪商定时刷新使用本人选定broker并替换价格',async()=>{
  const {vm,scope}=setup(Quote);vm.chanTab.value=2;vm.brokerPick.value='9';const base=buildBonds()[0];const calls:Array<{url:string;init?:RequestInit}>=[]
- vm.takePage({ok:true,data:[base],total:1,hasMore:false,nextBefore:10,nextUni:'1'},'replace')
- globalThis.fetch=async(u,init)=>{calls.push({url:String(u),init});return response(String(u).startsWith('/api/bonds?')?{ok:true,data:[{...base,ob:3.1}]}:{ok:true,data:{items:[]}})}
+ vm.takePage({source:'public',ok:true,data:[base],total:1,hasMore:false,nextBefore:10,nextUni:'1'},'replace')
+ globalThis.fetch=async(u,init)=>{calls.push({url:String(u),init});return response(String(u).startsWith('/api/bonds?')?{source:'public',ok:true,data:[{...base,ob:3.1}]}:{ok:true,data:{items:[]}})}
  try {
   await vm.headSync()
   const pages=calls.filter(call=>call.url.startsWith('/api/bonds?'))
@@ -116,10 +116,10 @@ test('单经纪商定时刷新使用本人选定broker并替换价格',async()=>
 test('QT后台刷新按对话身份区分同券并携带完整筛选',async()=>{
  const {vm,scope}=setup(Quote);vm.chanTab.value=1;vm.appliedKeyword.value='合成'
  const base=buildBonds()[0];const rows=[{...base,rowId:'dialogue-a'},{...base,rowId:'dialogue-b'}]
- vm.takePage({ok:true,data:rows,total:2,hasMore:true,nextBefore:10,nextUni:'2'},'replace')
+ vm.takePage({source:'qt_private',ok:true,data:rows,total:2,hasMore:true,nextBefore:10,nextUni:'2'},'replace')
  let selection:any
  globalThis.fetch=async(u,init)=>{
-  if(String(u).startsWith('/api/bonds?')) {selection=JSON.parse(new URL(String(u),'http://local').searchParams.get('filter')!);return response({ok:true,data:[{...rows[1],ob:3.2},{...rows[0],ob:3.1}]})}
+  if(String(u).startsWith('/api/bonds?')) {selection=JSON.parse(new URL(String(u),'http://local').searchParams.get('filter')!);return response({source:'qt_private',ok:true,data:[{...rows[1],ob:3.2},{...rows[0],ob:3.1}]})}
   return response({ok:true,data:{items:[]}})
  }
  try {
@@ -141,6 +141,12 @@ test('人工发送未决回执在轮询送达后收敛，不生成本地聊天�
  await vm.sendChat();assert.equal(vm.chatInput.value,'awaiting');delivered=true
  await vm.pollReceipts();assert.equal(vm.sendPhase.value,'delivered');assert.equal(vm.chatInput.value,'');assert.equal(vm.chatMsgs.value.length,0);scope.stop()
 })
+test('已有结果未知指令时人工发送仍可独立提交',async()=>{
+ let sends=0
+ globalThis.fetch=async(url)=>String(url).includes('/monitor/send')?(sends++,response({ok:true,data:{cmd_id:'manual-2',status:'submitted'}})):response({ok:true,data:{messages:[]}})
+ const {vm,scope}=setup(Monitor);vm.cps.value=[{id:'A',name:'A',bonds:[{commandState:'UNKNOWN'}]}];vm.selCpId.value='A';vm.chatInput.value='follow-up'
+ await vm.sendChat();assert.equal(sends,1);assert.equal(vm.sendPhase.value,'submitted');scope.stop()
+})
 test('生产sent回执使人工发送状态收敛',async()=>{
  globalThis.fetch=async(url)=>response(String(url).includes('/receipts/')?{ok:true,data:{status:'sent',cmd_id:'production-1'}}:String(url).includes('/monitor/send')?{ok:true,data:{cmd_id:'production-1',status:'pending'}}:{ok:true,data:{messages:[]}})
  const {vm,scope}=setup(Monitor);vm.cps.value=[{id:'A',name:'A',bonds:[]}];vm.selCpId.value='A';vm.chatInput.value='message';await vm.sendChat();assert.equal(vm.sendPhase.value,'delivered');scope.stop()
@@ -154,12 +160,12 @@ test('已有券收到静态变更即更新券种期限并移出旧筛选',()=>{
 
 // Private-only REST and public WebSocket ordering; real Quote SFC.
 const privateProjectionSeed=()=>({...buildBonds()[0],code:'000200.IB',bondUniCode:'200',flowId:5,ib:'1.2345',ibv:'111',io:'3.4567',iov:'222',ob:'8.1000',obv:'9000',oo:'8.2000',oov:'8000',hasActiveIntent:true})
-function privateProjectionSetup(){const {scope,vm}=setup(Quote);const row=privateProjectionSeed();vm.takePage({ok:true,data:[row],total:1,hasMore:false},'replace');return {scope,vm,row}}
+function privateProjectionSetup(){const {scope,vm}=setup(Quote);const row=privateProjectionSeed();vm.takePage({source:'public',ok:true,data:[row],total:1,hasMore:false},'replace');return {scope,vm,row}}
 const privateProjectionRow=(row:any)=>({...row,flowId:-1,privateOnly:true,ob:null,obv:null,oo:null,oov:null,obs:null,oos:null,issueTime:null})
 
 test('完成的private-only REST清空旧公开价量，保留本人的四内部值',async()=>{
  const {scope,vm,row}=privateProjectionSetup()
- globalThis.fetch=async()=>response({ok:true,data:[privateProjectionRow(row)]})
+ globalThis.fetch=async()=>response({source:'public',ok:true,data:[privateProjectionRow(row)]})
  try {
   await vm.headSync()
   assert.equal(vm.bonds.value.length,1)
@@ -176,7 +182,7 @@ test('private-only REST在途期间收到较新WS，完成时不得删掉新公�
  try {
   const pending=vm.headSync();assert.equal(typeof complete,'function')
   vm.onBatch(new Map([['bond-all',[{u:'200',f:6,t:1800000000000,bb:9.1,bo:9.2,bbv:901,bov:902}]]]))
-  complete(response({ok:true,data:[privateProjectionRow(row)]}));await pending
+  complete(response({source:'public',ok:true,data:[privateProjectionRow(row)]}));await pending
   const result=vm.bonds.value[0]
   assert.equal(vm.bonds.value.length,1)
   assert.deepEqual([result.ib,result.ibv,result.io,result.iov],['1.2345','111','3.4567','222'])
@@ -192,7 +198,7 @@ test('滚动补读跨越三页，在途上移的未读券可补齐，历史双�
  const fresh=Array.from({length:150},(_,i)=>bond(2149-i))
  const data=[...fresh,...original]
  const calls:Array<[number,string]>=[]
- vm.takePage({ok:true,data:original,total:50,hasMore:false,nextBefore:1950,nextUni:'uid-1950'},'replace')
+ vm.takePage({source:'public',ok:true,data:original,total:50,hasMore:false,nextBefore:1950,nextUni:'uid-1950'},'replace')
  const el={scrollTop:420+7,clientHeight:420,scrollHeight:10000}
  vm.scroller.value=el;vm.syncViewport()
  const anchor=vm.rows.value[10].code
@@ -208,7 +214,7 @@ test('滚动补读跨越三页，在途上移的未读券可补齐，历史双�
   const rest=data.filter(row=>!before || row.flowId<before || (row.flowId===before && row.bondUniCode<uni))
    .sort((a,b)=>b.flowId-a.flowId)
   const page=rest.slice(0,50),last=page.at(-1)!
-  return response({ok:true,data:page,total:data.length,hasMore:rest.length>50,nextBefore:last.flowId,nextUni:last.bondUniCode})
+  return response({source:'public',ok:true,data:page,total:data.length,hasMore:rest.length>50,nextBefore:last.flowId,nextUni:last.bondUniCode})
  }
  try {
   for(let i=0;i<4;i++){
@@ -256,7 +262,7 @@ nodeTest('用例结束会取消手工setup遗留的真实报价筛选防抖',asy
  const seen:string[]=[]
  globalThis.fetch=async url=>{
   seen.push(new URL(String(url),'http://local').searchParams.get('filter')!)
-  return response({ok:true,data:[],total:0,hasMore:false})
+  return response({source:'public',ok:true,data:[],total:0,hasMore:false})
  }
  await withFixtureTimers(t,()=>{
   const {vm}=setup(Quote)
@@ -274,7 +280,7 @@ nodeTest('用例结束会取消手工setup遗留的真实报价筛选防抖',asy
 
 test('追加只推进服务端双键，翻回顶部丢弃迟到历史并保留选择',async()=>{
  const {vm,scope}=setup(Quote);const base=buildBonds()[0]
- const page=(id:string,flow:number,next:number,uni:string)=>({ok:true,data:[{...base,code:id+'.IB',bondUniCode:id,flowId:flow}],total:4,hasMore:true,nextBefore:next,nextUni:uni})
+ const page=(id:string,flow:number,next:number,uni:string)=>({source:'public',ok:true,data:[{...base,code:id+'.IB',bondUniCode:id,flowId:flow}],total:4,hasMore:true,nextBefore:next,nextUni:uni})
  vm.takePage(page('a',100,100,'broker:09/z'),'replace');vm.toggle('a.IB')
  const el={scrollTop:90,clientHeight:42,scrollHeight:300}
  vm.scroller.value=el;vm.syncViewport()
@@ -301,9 +307,9 @@ test('追加只推进服务端双键，翻回顶部丢弃迟到历史并保留�
 
 test('顶部QT配置换版即使返回空也清除本人旧勾选',async()=>{
  const {vm,scope}=setup(Quote);const base=buildBonds()[0]
- vm.takePage({ok:true,data:[base],total:1,hasMore:false,privateCombined:true,quoteConfigRevision:'r1'},'replace')
+ vm.takePage({source:'public_with_private_qt',ok:true,data:[base],total:1,hasMore:false,privateCombined:true,quoteConfigRevision:'r1'},'replace')
  vm.toggle(base.code)
- globalThis.fetch=async()=>response({ok:true,data:[],total:0,privateCombined:true,quoteConfigRevision:'r2',emptyReason:'权限已变化'})
+ globalThis.fetch=async()=>response({source:'public_with_private_qt',ok:true,data:[],total:0,privateCombined:true,quoteConfigRevision:'r2',emptyReason:'权限已变化'})
  try{await vm.headSync();assert.equal(vm.checkedCount.value,0);assert.equal(vm.bonds.value.length,0)}finally{scope.stop()}
 })
 
@@ -349,7 +355,7 @@ test('默认全部报价的显式三券只带windcodes，应用筛选后携带fi
 test('历史页同域换版分批重验；旧字段立即清空，撤权身份移除，保留历史双键和锚点',async()=>{
  const {vm,scope}=setup(Quote),base=buildBonds()[0]
  const originals=Array.from({length:64},(_,i)=>({...base,code:i+'.IB',name:'券'+i,ib:'8.8888',flowId:200-i}))
- const meta={ok:true,privateCombined:true,quoteConfigRevision:'old',total:100,hasMore:true}
+ const meta={source:'public_with_private_qt',ok:true,privateCombined:true,quoteConfigRevision:'old',total:100,hasMore:true}
  vm.takePage({...meta,data:originals.slice(0,50),nextBefore:151,nextUni:'old:first'},'replace')
  vm.takePage({...meta,data:originals.slice(50),nextBefore:137,nextUni:'opaque:tail'},'more')
  vm.pageIndex.value=1;vm.toggle('2.IB');vm.modalBond.value=originals[2]
@@ -393,17 +399,17 @@ test('同域顶部迟到空页仅保留版本前进的公开券，下一次无�
  const originalWindow=globalThis.window;(globalThis as any).window={}
  const {vm,scope,row}=privateProjectionSetup()
  const other={...row,code:'000201.IB',bondUniCode:'201'}
- vm.takePage({ok:true,data:[row,other],total:2,nextBefore:5,nextUni:'201'},'replace')
+ vm.takePage({source:'public',ok:true,data:[row,other],total:2,nextBefore:5,nextUni:'201'},'replace')
  let finish!:(r:Response)=>void
  globalThis.fetch=async()=>new Promise(resolve=>{finish=resolve})
  try{
   const pending=vm.headSync()
   vm.onBatch(new Map([['bond-all',[{u:'200',f:6,t:2,bb:9.1},{u:'201',f:5,t:1,bb:8.1}]]]))
-  finish(response({ok:true,data:[],total:0,nextBefore:0,nextUni:0}))
+  finish(response({source:'public',ok:true,data:[],total:0,nextBefore:0,nextUni:0}))
   await pending
   assert.deepEqual(vm.bonds.value.map((v:any)=>[v.code,v.ob,v.ib]),[[row.code,'9.1000','—']])
   assert.equal(vm.total.value,1)
-  globalThis.fetch=async()=>response({ok:true,data:[],total:0})
+  globalThis.fetch=async()=>response({source:'public',ok:true,data:[],total:0})
   await vm.headSync();assert.equal(vm.bonds.value.length,0);assert.equal(vm.total.value,0)
  }finally{scope.stop();globalThis.window=originalWindow}
 })
@@ -411,7 +417,7 @@ test('同域顶部迟到空页仅保留版本前进的公开券，下一次无�
 test('部分缺行的顶部竞态仍取服务端双键、排序和50行上限，权限换版不继承缺行',async()=>{
  const originalWindow=globalThis.window;(globalThis as any).window={}
  const {vm,scope,row}=privateProjectionSetup()
- const page=(revision:string)=>({ok:true,privateCombined:false,quoteConfigRevision:revision,total:90,hasMore:true,nextBefore:10,nextUni:'opaque:tie',
+ const page=(revision:string)=>({source:'public',ok:true,privateCombined:false,quoteConfigRevision:revision,total:90,hasMore:true,nextBefore:10,nextUni:'opaque:tie',
   data:Array.from({length:50},(_,i)=>({...row,code:'other'+i+'.IB',bondUniCode:String(i),flowId:59-i}))})
  let finish!:(r:Response)=>void
  globalThis.fetch=async()=>new Promise(resolve=>{finish=resolve})

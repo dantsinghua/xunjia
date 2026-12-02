@@ -1,9 +1,10 @@
 /** 2026-11-30 前端评审整改:二次确认、轮询节流、退避、IME、格式化、隔离键、调试门控与认证边角。 */
 import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { effectScope, nextTick, reactive } from 'vue'
+import { createRenderer, effectScope, nextTick, reactive } from 'vue'
 import { api } from '../../src/api'
-import { authFetch, revokeAuthToken, setAuthUserId } from '../../src/lib/http'
+import { AUTH_TOKEN_KEY, authFetch, setAuthUserId } from '../../src/lib/http'
+import { createSsoProof } from '../../src/lib/sso'
 import { formatBp, formatNumber, formatSignedBp, formatVolume, formatYield, shanghaiDate, shanghaiDateTime, shanghaiTimeOfDay } from '../../src/lib/format'
 import { backoffDelay, DeterministicError, isDeterministicFailure, pollDelay, useVisiblePoll } from '../../src/lib/polling'
 import {
@@ -31,8 +32,8 @@ import { buildBonds } from './fixtures'
 
 const response = (data: unknown, init?: ResponseInit) => new Response(JSON.stringify(data), init)
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
-const scopes: ReturnType<typeof effectScope>[] = []
-const globalsBefore = new Map(['fetch', 'localStorage', 'document', 'window', 'location', 'URL'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]))
+const scopes: { stop(): void }[] = []
+const globalsBefore = new Map(['fetch', 'localStorage', 'sessionStorage', 'document', 'window', 'location', 'history', 'URL'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]))
 afterEach(() => {
   for (const scope of scopes.splice(0)) scope.stop()
   for (const [name, descriptor] of globalsBefore) {
@@ -51,7 +52,7 @@ function setup(component: any, props: any = {}) {
 function define(name: string, value: unknown) { Object.defineProperty(globalThis, name, { value, configurable: true, writable: true }) }
 function storage(entries: Record<string, string> = {}) {
   const values = new Map(Object.entries(entries))
-  return { getItem: (k: string) => values.get(k) ?? null, setItem: (k: string, v: string) => { values.set(k, v) }, removeItem: (k: string) => { values.delete(k) } }
+  return { getItem: (k: string) => values.get(k) ?? null, setItem: (k: string, v: string) => { values.set(k, v) }, removeItem: (k: string) => { values.delete(k) }, clear: () => values.clear() }
 }
 /** 记录确认框;decide 决定点确定还是取消。 */
 function confirmations(decide: boolean) {
@@ -81,7 +82,7 @@ test('时间一律按北京时间显示，与运行环境时区无关', () => {
   assert.equal(shanghaiTimeOfDay(null), '—')
 })
 test('REST 行情收益率字符串与推送行统一 4 位，浮点尾差不外露', async () => {
-  recordFetch(() => response({ ok: true, data: [{ ...buildBonds()[0], code: 'A.IB', ob: '2.1', oo: 2.25, dur: 0.1 + 0.2 }], total: 1, hasMore: false }))
+  recordFetch(() => response({source:'public', ok: true, data: [{ ...buildBonds()[0], code: 'A.IB', ob: '2.1', oo: 2.25, dur: 0.1 + 0.2 }], total: 1, hasMore: false }))
   const page = await api.bonds(0, 50)
   assert.equal(page.data[0].ob, '2.1000'); assert.equal(page.data[0].oo, '2.2500'); assert.equal(page.data[0].dur, '0.3')
 })
@@ -205,34 +206,86 @@ test('业务请求只发 Authorization，不再重复 X-Auth-Token', async () =>
   const headers = new Headers(calls[0].init?.headers)
   assert.equal(headers.get('Authorization'), 'Bearer tok'); assert.equal(headers.get('X-Auth-Token'), null)
 })
-test('登出先尽力注销服务端令牌，失败不阻塞本地清除', async () => {
-  define('localStorage', storage({ xj_auth_token: 'tok' }))
-  const calls = recordFetch(() => { throw new TypeError('offline') })
-  await revokeAuthToken()
-  assert.equal(calls[0].url, '/api/auth/logout'); assert.equal(calls[0].init?.method, 'POST')
-  assert.equal(new Headers(calls[0].init?.headers).get('Authorization'), 'Bearer tok')
-  const local = storage({ xj_auth_token: 'tok' }); define('localStorage', local)
-  const appCalls = recordFetch(() => response({ ok: true }))
-  const vm = setup(App)
-  vm.logout()
-  assert.equal(local.getItem('xj_auth_token'), null, 'local token is cleared without waiting for the server')
+function sessionPage(token: string) {
+  const local = storage({ [AUTH_TOKEN_KEY]: token })
+  const page = new URL('http://localhost/#/quote')
+  const events = Object.assign(new EventTarget(), { setInterval: () => 0 })
+  define('window', events)
+  define('document', Object.assign(new EventTarget(), { hidden: false }))
+  define('localStorage', local)
+  define('sessionStorage', storage())
+  define('location', page)
+  define('history', { replaceState(_state: unknown, _title: string, path: string) { page.href = new URL(path, page).href } })
+  // Mount the real auth lifecycle and browser listeners without rendering unrelated screens.
+  let vm: any
+  const app = createRenderer<object, object>({
+    insert() {}, remove() {}, patchProp() {}, setText() {}, setElementText() {},
+    createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
+    parentNode: () => null, nextSibling: () => null,
+  }).createApp({ setup(props, ctx) { vm = (App as any).setup(props, ctx); return () => null } })
+  app.mount({})
+  scopes.push({ stop: () => app.unmount() })
+  return { local, page, events, vm }
+}
+const bearer = (init?: RequestInit) => new Headers(init?.headers).get('Authorization')
+const me = (user_id: string) => response({ ok: true, data: { user_id, display_name: user_id, account_uid: null, binding: null } })
+
+test('登出只注销当前显示身份；迟到的 401 不清除另一标签的新登录，网络失败仍可退出', async t => {
+  const oldLogout = Promise.withResolvers<Response>()
+  const calls = recordFetch((url, init) => {
+    if (url === '/api/auth/me' && bearer(init) === 'Bearer old') return me('A')
+    if (url === '/api/auth/me' && bearer(init) === 'Bearer new') return me('B')
+    if (url === '/api/auth/logout' && bearer(init) === 'Bearer old') return oldLogout.promise
+    throw new TypeError('offline')
+  })
+  const { local, vm } = sessionPage('old')
+  await t.waitFor(() => assert.equal(vm.identity.value?.user_id, 'A'))
+  // The other tab stored B, but this tab still displays A when the user clicks logout.
+  local.setItem(AUTH_TOKEN_KEY, 'new')
+  const leavingA = vm.logout()
+  await t.waitFor(() => assert.equal(vm.identity.value?.user_id, 'B'))
+  assert.equal(local.getItem(AUTH_TOKEN_KEY), 'new')
+  oldLogout.resolve(response({}, { status: 401 }))
+  await leavingA
   await tick()
-  assert.equal(appCalls[0].url, '/api/auth/logout')
+  assert.equal(local.getItem(AUTH_TOKEN_KEY), 'new')
+  assert.equal(vm.identity.value?.user_id, 'B')
+  await vm.logout()
+  assert.equal(local.getItem(AUTH_TOKEN_KEY), null)
+  assert.equal(vm.authReady.value, false)
+  assert.deepEqual(calls.filter(call => call.url === '/api/auth/logout').map(({ init }) => [init?.method, bearer(init)]),
+    [['POST', 'Bearer old'], ['POST', 'Bearer new']])
 })
-test('登录进行中的再次认证排队执行，不被丢弃；storage 清空同样触发', async () => {
-  define('localStorage', storage())
-  define('location', { pathname: '/', search: '', hash: '#/quote' })
-  define('history', { replaceState() {} })
-  ;(globalThis as any).__xjRouterReady = 0
-  const vm = setup(App)
-  const first = vm.authenticate()
-  assert.equal(vm.authBusy.value, true)
-  await vm.authenticate()
-  await first; await tick()
-  assert.equal((globalThis as any).__xjRouterReady, 2, 'queued authenticate runs after the first finishes')
-  vm.storageChanged({ key: null } as StorageEvent)
+test('身份核验途中到达的有效门户登录可用；旧核验迟到和跨标签清空都不能复活旧身份', async t => {
+  const oldMe = Promise.withResolvers<Response>()
+  const proof = createSsoProof('B', '门户用户', 'test-only')
+  const calls = recordFetch((url, init) => {
+    if (url === '/api/auth/me' && bearer(init) === 'Bearer old') return oldMe.promise
+    if (url === '/api/auth/me' && bearer(init) === 'Bearer new') return me('B')
+    if (url === '/api/auth/business-sso') return response({ ok: true, token: 'new' })
+    if (url === '/api/auth/logout') return response({ ok: true })
+    throw new Error('Unexpected request')
+  })
+  const { local, page, events, vm } = sessionPage('old')
+  await t.waitFor(() => assert.ok(calls.some(({ url, init }) => url === '/api/auth/me' && bearer(init) === 'Bearer old')))
+  page.hash = '/quote?' + new URLSearchParams({ ...proof }).toString()
+  events.dispatchEvent(new Event('hashchange'))
+  await t.waitFor(() => assert.equal(vm.identity.value?.user_id, 'B'))
+  const exchanges = calls.filter(call => call.url === '/api/auth/business-sso')
+  assert.equal(exchanges.length, 1)
+  assert.deepEqual(JSON.parse(String(exchanges[0].init?.body)), proof)
+  assert.equal(bearer(exchanges[0].init), 'Bearer old', 'the exchange replaces the captured prior session')
+  assert.equal(page.hash, '#/quote')
+  oldMe.resolve(response({}, { status: 401 }))
   await tick()
-  assert.equal((globalThis as any).__xjRouterReady, 3)
+  assert.equal(local.getItem(AUTH_TOKEN_KEY), 'new')
+  assert.equal(vm.identity.value?.user_id, 'B')
+  local.clear()
+  events.dispatchEvent(Object.assign(new Event('storage'), { key: null }))
+  await tick()
+  assert.equal(vm.authReady.value, false)
+  assert.equal(vm.identity.value, null)
+  assert.equal(local.getItem(AUTH_TOKEN_KEY), null)
 })
 test('网关以 4401 拒绝令牌时广播 AUTH_FAILED 且不再带同一令牌重连；换令牌后恢复', async () => {
   class Socket {
@@ -291,7 +344,7 @@ test('推送触发的行情补拉防抖 1 秒且距上次补拉至少 3 秒', as
   const idle = setup(Quote)
   capture(() => idle.scheduleHeadSync())
   assert.equal(delays.at(-1), 1000, 'first pushed batch waits for the debounce only')
-  recordFetch(() => response({ ok: true, data: [], total: 0, hasMore: false }))
+  recordFetch(() => response({source:'public', ok: true, data: [], total: 0, hasMore: false }))
   const busy = setup(Quote)
   await busy.headSync()
   capture(() => busy.scheduleHeadSync())
@@ -415,7 +468,9 @@ test('共享连接配置 can_manage=false 时只读，缺字段的旧后端按�
   for (const [component, read] of [[QTradeSettings, 'qtSource'], [InnodealingSettings, 'quoteSource'], [MqSettings, 'mqConfig']] as const) {
     const vm = setup(component, reactive({ active: true }))
     vm.state.value = { revision: 'r', configured: true, credentials_set: true, collector_active: false, stats: {}, qt_account_ids: [] }
-    assert.equal(vm.canManage.value, true, read + ' legacy backend')
+    assert.equal(vm.canManage.value, false, read + ' legacy backend')
+    vm.state.value = { ...vm.state.value, can_manage: true }
+    assert.equal(vm.canManage.value, true)
     vm.state.value = { ...vm.state.value, can_manage: false }
     assert.equal(vm.canManage.value, false, read)
     const calls = recordFetch(() => response({ ok: true, data: vm.state.value }))

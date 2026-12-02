@@ -55,7 +55,7 @@ def control_bundle(tmp_path,signing):
     return SimpleNamespace(source=source,prefix=prefix,nginx=nginx,units=units)
 
 
-def test_materialized_control_runtime_serves_legacy_auth_api_without_business_app(control_bundle,tmp_path):
+def test_materialized_control_serves_current_sso_without_business_app(control_bundle,tmp_path):
     case=control_bundle;root,runtime=installer.prepare_runtime(case.source,case.prefix,BUILD)
     private_file(root/'installed.json',json.dumps({'build_id':BUILD}))
     script=tmp_path/'exercise.py'
@@ -72,10 +72,13 @@ from server.upgrade_control import UpgradeStore
 from fastapi.testclient import TestClient
 store=UpgradeStore(prefix/'state/upgrade')
 with store.db() as db:db.execute('INSERT INTO job(id,state,owner,created_at,updated_at) VALUES(?,?,?,?,?)',('1'*32,'unknown','operator',1,1))
-auth=AuthService(AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-session-secret-at-least-32'))
+auth=AuthService(AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-session-secret-at-least-32', state_dir=str(prefix / "state")))
 token=auth.issue_token(AuthUser('operator','Synthetic operator'))
 for headers in ({'Authorization':'Bearer '+token},{'X-Auth-Token':token}):
  with TestClient(create_app(prefix,background=False)) as client:
+  if 'X-Auth-Token' in headers:
+   assert client.get('/api/system/upgrade',headers=headers).status_code==401
+   continue
   assert client.get('/health').json()['build_id']=='b'*64
   assert client.get('/api/system/upgrade').status_code==401
   assert client.get('/api/system/upgrade',headers=headers).json()['data']['job']['state']=='unknown'
@@ -199,7 +202,7 @@ else:
 
 
 @pytest.mark.parametrize('path',['','/'+JOB+'/diagnostics','/'+JOB+'/log'])
-def test_valid_login_keeps_failed_job_evidence_readable_with_broken_channel(control_bundle,path):
+def test_valid_login_keeps_failed_job_evidence_readable_with_broken_channel(control_bundle,path, tmp_path):
     from deploy.upgrade_daemon import create_app
     from server.auth import AuthConfig,AuthService,AuthUser
     from fastapi.testclient import TestClient
@@ -207,7 +210,7 @@ def test_valid_login_keeps_failed_job_evidence_readable_with_broken_channel(cont
     with store.db() as db:
         db.execute('INSERT INTO job(id,state,owner,created_at,updated_at) VALUES(?,?,?,?,?)',(JOB,'unknown','operator',1,1))
     private_file(case.prefix/'config/upgrade-channel.json','{ malformed channel')
-    auth=AuthService(AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-session-secret-at-least-32'))
+    auth=AuthService(AuthConfig(sso_secret='synthetic-sso',session_secret='synthetic-session-secret-at-least-32', state_dir=str(tmp_path / "state")))
     token=auth.issue_token(AuthUser('operator','Synthetic operator'))
     with TestClient(create_app(case.prefix,background=False)) as client:
         response=client.get('/api/system/upgrade'+path,headers={'Authorization':'Bearer '+token})
@@ -231,7 +234,7 @@ def test_committed_marker_failure_restores_nginx_routes_before_stopping_new_cont
         private_file(root/'installed.json',json.dumps(previous))
         private_file(case.units/installer.UNIT,installer.unit_text(case.prefix))
     location=case.nginx/'xunjia-locations.conf';mapping=case.nginx/'conf.d/xunjia-map.conf'
-    location.write_bytes((ROOT/'deploy/nginx-xunjia-locations.legacy.conf').read_bytes())
+    location.write_bytes((ROOT/'deploy/nginx-xunjia-locations.conf').read_bytes())
     mapping.write_bytes((ROOT/'deploy/nginx-xunjia-map.conf').read_bytes())
     before={path:path.read_bytes() for path in (location,mapping,case.nginx/'conf.d/njcb.conf')}
     def status(unit):

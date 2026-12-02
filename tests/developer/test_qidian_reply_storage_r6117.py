@@ -71,9 +71,6 @@ def nulls(**changes):
     return value
 
 
-@pytest.fixture(autouse=True)
-def fresh_warning_flag(monkeypatch):
-    monkeypatch.setattr(store_module, '_reply_column_warned', False)
 
 
 class Captured(logging.Handler):
@@ -244,20 +241,14 @@ def test_inbox_group_event_with_quote_still_opens_no_thread(tmp_path):
         assert tx.execute('SELECT COUNT(*) AS n FROM xj2_message').fetchone()['n'] == 0
 
 
-def test_inbox_without_column_stores_message_and_warns_once_without_quote_content(tmp_path):
+def test_inbox_without_required_reply_column_aborts_without_disclosing_content(tmp_path):
     desk = InboxDesk(tmp_path, column=False)
     with runtime_log() as log:
-        first = desk.apply(desk.payload(FULL))
-        second = desk.apply(desk.payload(full(text='另一条')))
-        third = desk.apply(desk.payload())
-    for message_id in (first, second, third):
-        row = stored(desk.store, message_id)
-        assert 'reply_json' not in row and row['text'] == 'SYN-A 按这个500万'
-    warnings = [r for r in log.records if 'REPLY_COLUMN_UNAVAILABLE' in r.getMessage()]
-    assert len(warnings) == 1 and warnings[0].levelno >= logging.WARNING
-    for secret in (SECRET_TEXT, FULL['sender_id'], FULL['source_ext_msg_id'], '摘要'):
-        assert secret not in log.text()
-    assert thread_row(desk.store, stored(desk.store, third)['thread_id'])['ingest_revision'] == 3
+        with pytest.raises(sqlite3.OperationalError, match="reply_json"):
+            desk.apply(desk.payload(FULL))
+    with desk.store.db.transaction(write=False) as tx:
+        assert tx.execute('SELECT COUNT(*) FROM xj2_message').fetchone()[0] == 0
+    assert SECRET_TEXT not in log.text()
 
 
 # ---------------------------------------------------------------- store ingest
@@ -346,44 +337,20 @@ def test_outbound_echo_branch_does_not_fill_quote(tmp_path):
     assert stored(world.store, original)['reply_json'] is None
 
 
-def test_store_without_column_degrades_for_insert_and_replay(tmp_path):
+def test_store_without_required_reply_column_cannot_commit_or_replay(tmp_path):
     world = World(tmp_path/'nocolumn.db', column=False)
     with runtime_log() as log:
-        message_id = world.ingest(reply=FULL)
-        assert world.ingest(seq=1, reply=full(text='补写')) == message_id
-        other = Store('sqlite:///'+str(world.path), clock=lambda: NOW)
-        other.ingest(OWNER, world.thread, event_id='e-2', source_seq=2, text='第二条', trade_day=DAY,
-                     occurred_at=NOW, reply=FULL)
+        for event in ('first', 'first'):
+            with pytest.raises(sqlite3.OperationalError, match='reply_json'):
+                world.ingest(event=event, reply=FULL)
+    with world.store.db.transaction(write=False) as tx:
+        assert tx.execute('SELECT COUNT(*) FROM xj2_message').fetchone()[0] == 0
     assert 'reply_json' not in columns(world.path)
-    assert stored(world.store, message_id)['text'] == 'SYN-A 按这个500万'
-    assert len([r for r in log.records if 'REPLY_COLUMN_UNAVAILABLE' in r.getMessage()]) == 1
     assert SECRET_TEXT not in log.text()
-    job = world.store.claim_analysis(OWNER, world.thread, force=True)
-    assert [row['reply'] for row in job['snapshot']['messages']] == [None, None]
-    assert all('reply_json' not in row for row in job['snapshot']['messages'])
 
 
-def test_mysql_column_probe_uses_show_columns(tmp_path):
-    store = Store('sqlite:///'+str(tmp_path/'probe.db'), initialize=True)
-
-    class Tx:
-        mysql = True
-
-        def __init__(self, rows):
-            self.rows, self.sql = rows, []
-
-        def execute(self, sql, args=()):
-            self.sql.append(sql)
-            return SimpleNamespace(fetchall=lambda: self.rows, fetchone=lambda: self.rows[0] if self.rows else None)
-
-    present = Tx([{'Field': 'reply_json', 'Type': 'longtext'}])
-    assert store._reply_available(present) is True
-    assert present.sql == ["SHOW COLUMNS FROM xj2_message LIKE 'reply_json'"]
-    missing_store = Store('sqlite:///'+str(tmp_path/'probe.db'))
-    with runtime_log() as log:
-        assert missing_store._reply_available(Tx([])) is False
-        assert missing_store._reply_available(Tx([])) is False
-    assert len([r for r in log.records if 'REPLY_COLUMN_UNAVAILABLE' in r.getMessage()]) == 1
+def test_store_has_no_optional_reply_column_probe(tmp_path):
+    assert not hasattr(Store, '_reply_available')
 
 
 # ---------------------------------------------------------------- historical-equivalent replay
@@ -576,7 +543,7 @@ def test_correction_anchor_context_carries_parsed_reply(tmp_path, monkeypatch):
     clock = [1792202400.0]
     flows = SimpleNamespace(analyze=lambda context: None, decide=lambda context: None)
     app = create_app(submission_guard=lambda _owner: None, database_url='sqlite:///'+str(tmp_path/'corr.db'),
-                     enable_background=False, auth_config=AuthConfig(clock=lambda: clock[0]), chatflows=flows)
+                     enable_background=False, auth_config=AuthConfig(clock=lambda: clock[0], state_dir=str(tmp_path / "state")), chatflows=flows)
     store = app.state.repository
     store.bind_account(OWNER, 'synthetic-account', 'synthetic-workbench', transport='oss')
     group = store.create_group(OWNER, bond_code='SYN-A', our_side='BUY', target_volume='1000', trade_day=DAY,
@@ -623,7 +590,7 @@ def ops_headers(app):
 def health_app(tmp_path):
     return create_app(database_url='sqlite:///'+str(tmp_path/'schema.db'), enable_background=False,
                       auth_config=AuthConfig(sso_secret='synthetic-portal',
-                                             session_secret='synthetic-session-secret-at-least-32-bytes'))
+                                             session_secret='synthetic-session-secret-at-least-32-bytes', state_dir=str(tmp_path / "state")))
 
 
 def test_fresh_schema_has_reply_column_and_no_warning(tmp_path):
@@ -633,18 +600,17 @@ def test_fresh_schema_has_reply_column_and_no_warning(tmp_path):
     assert 'reply_json' in columns(tmp_path/'fresh.db')
 
 
-def test_missing_reply_column_is_warning_only_and_ready_stays_200(tmp_path):
+def test_required_reply_column_prevents_ready_until_provisioned(tmp_path):
     app = health_app(tmp_path)
     with app.state.repository.db.transaction() as tx:
         tx.execute('ALTER TABLE xj2_message DROP COLUMN reply_json')
     with TestClient(app) as client:
         response = client.get('/api/health/ready', headers=ops_headers(app))
-    assert response.status_code == 200, response.text
+    assert response.status_code==503
     data = response.json()['data']
-    assert data['ready'] and data['schema']['code'] == 'SCHEMA_OK'
-    assert data['schema']['missing_columns'] == [] and data['schema']['invalid_columns'] == []
-    assert any('xj2_message.reply_json' in item for item in data['schema']['warnings'])
-    assert not any('reply_json' in reason for reason in data['reasons']) and data['reasons'] == []
+    assert not data['ready'] and 'SCHEMA_INCOMPLETE' in data['reasons']
+    assert data['schema']['missing_columns']==['xj2_message.reply_json']
+    assert not data['schema']['warnings']
 
 
 def test_manual_sqlite_text_column_restores_clean_health_and_storage(tmp_path):
@@ -669,7 +635,7 @@ def test_reply_column_with_wrong_type_is_still_schema_incomplete(tmp_path):
     assert 'xj2_message.reply_json' in result['invalid_columns']
 
 
-def test_other_missing_column_still_fails_even_when_reply_column_is_missing(tmp_path):
+def test_health_lists_both_required_missing_columns(tmp_path):
     app = health_app(tmp_path)
     with app.state.repository.db.transaction() as tx:
         tx.execute('ALTER TABLE xj2_message DROP COLUMN reply_json')
@@ -679,7 +645,7 @@ def test_other_missing_column_still_fails_even_when_reply_column_is_missing(tmp_
     assert response.status_code == 503
     schema = response.json()['data']['schema']
     assert schema['code'] == 'SCHEMA_INCOMPLETE'
-    assert schema['missing_columns'] == ['xj2_message.received_at']
+    assert sorted(schema['missing_columns']) == sorted(['xj2_message.received_at', 'xj2_message.reply_json'])
     assert 'SCHEMA_INCOMPLETE' in response.json()['data']['reasons']
 
 
@@ -689,12 +655,12 @@ def manage(database, *args):
                           capture_output=True, text=True, timeout=60)
 
 
-def test_manage_check_passes_without_reply_column_and_fails_on_other_gap(tmp_path):
+def test_manage_check_fails_on_required_reply_column_and_other_gap(tmp_path):
     path = tmp_path/'check.sqlite'
     ApplicationStore('sqlite:///'+str(path), initialize=True)
     drop_reply_column(path)
     result = manage(path, 'check')
-    assert result.returncode == 0, result.stdout+result.stderr
+    assert result.returncode != 0, result.stdout+result.stderr
     with sqlite3.connect(path) as connection:
         connection.execute('DROP TABLE xj2_quote')
     result = manage(path, 'check')
@@ -745,20 +711,17 @@ class MysqlMetadata:
     ('text', None, False, 'invalid_columns'),
     (None, 'xj2_message.native_id', False, 'missing_columns'),
 ])
-def test_mysql_schema_health_reply_column_is_optional_but_typed(reply_type, drop, ready, where):
+def test_mysql_schema_health_requires_correctly_typed_reply_column(reply_type, drop, ready, where):
     result = schema_health(SimpleNamespace(db=MysqlMetadata(reply_type=reply_type, drop=drop)))
-    assert result['ready'] is ready
-    assert result['code'] == ('SCHEMA_OK' if ready else 'SCHEMA_INCOMPLETE')
-    assert 'xj2_message.reply_json' not in result['missing_columns']
-    if where == 'warnings':
-        assert any('xj2_message.reply_json' in item for item in result['warnings'])
-    elif where == 'invalid_columns':
-        assert result['invalid_columns'] == ['xj2_message.reply_json']
-    elif where == 'missing_columns':
-        assert result['missing_columns'] == ['xj2_message.native_id']
-        assert any('xj2_message.reply_json' in item for item in result['warnings'])
-    else:
-        assert result['warnings'] == []
+    missing_reply=where in ('warnings','missing_columns')
+    assert result['ready'] is (ready and not missing_reply)
+    assert result['code']==('SCHEMA_OK' if ready and not missing_reply else 'SCHEMA_INCOMPLETE')
+    assert ('xj2_message.reply_json' in result['missing_columns']) is missing_reply
+    assert result['warnings']==[]
+    if where=='invalid_columns':
+        assert result['invalid_columns']==['xj2_message.reply_json']
+    elif where=='missing_columns':
+        assert len(result['missing_columns'])==2
 
 
 # ---------------------------------------------------------------- SQL artifacts and rollback

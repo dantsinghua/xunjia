@@ -10,7 +10,7 @@ def test_failed_inbox_is_visible_only_to_owner_without_exception_secrets(tmp_pat
         binding=SimpleNamespace(owner_user_id='a',account_uid='a1',workbench_id='wb')
         def poll(self,**kwargs):raise RuntimeError('SHOULD-NOT-LEAK-TOKEN')
     transport=SimpleNamespace(adapters={('a','a1','oss'):Broken()})
-    app=create_app(database_url='sqlite:///'+str(tmp_path/'x.db'),auth_config=AuthConfig(sso_secret='fake',session_secret='fake-session-key-with-more-than-32-bytes'),enable_background=False,transport=transport)
+    app=create_app(database_url='sqlite:///'+str(tmp_path/'x.db'),auth_config=AuthConfig(sso_secret='fake',session_secret='fake-session-key-with-more-than-32-bytes', state_dir=str(tmp_path / "state")),enable_background=False,transport=transport)
     for owner in ('a','b'):app.state.repository.bind_account(owner,owner+'1','wb')
     assert app.state.inbox.poll_once()==0
     with TestClient(app) as client:

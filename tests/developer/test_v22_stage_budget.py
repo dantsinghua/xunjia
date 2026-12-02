@@ -1,4 +1,5 @@
 """A bounded multi-round model stage owns a lease for its configured budget."""
+from dataclasses import replace
 import pytest
 from server.app import create_app
 from server.auth import AuthConfig
@@ -18,7 +19,7 @@ def test_configured_longer_stage_keeps_analysis_lease_for_realistic_model_delay(
                  'evidence':{'price':[message['message_id']]}}]}
         def decide(self,context):raise AssertionError('Sending is paused')
     app=create_app(database_url='sqlite:///'+str(tmp_path/'budget.db'),enable_background=False,
-        auth_config=AuthConfig(clock=lambda:clock[0]),chatflows=Flows(),
+        auth_config=AuthConfig(clock=lambda:clock[0], state_dir=str(tmp_path / "state")),chatflows=Flows(),
         aggregation=Aggregation(0,0,1000,'synthetic-fixture'))
     store=app.state.repository;owner='synthetic-owner';day=app.state.inquiry.trade_day()
     store.bind_account(owner,'synthetic-account','synthetic-budget-workbench',transport='oss')
@@ -35,4 +36,4 @@ def test_configured_longer_stage_keeps_analysis_lease_for_realistic_model_delay(
 def test_invalid_stage_budget_is_not_silently_accepted(tmp_path,monkeypatch,budget):
     monkeypatch.setenv('XUNJIA_DIFY_STAGE_BUDGET_SECONDS',budget)
     with pytest.raises(ValueError):
-        create_app(database_url='sqlite:///'+str(tmp_path/'bad.db'),enable_background=False)
+        create_app(database_url='sqlite:///'+str(tmp_path/'bad.db'),enable_background=False, auth_config=replace(AuthConfig.from_env(),state_dir=str(tmp_path / "state")))

@@ -12,11 +12,11 @@ from dify.negotiation_v22 import node_code
 from server.negotiation.engine import Engine
 from server.negotiation.prices import InvalidFact
 from server.negotiation.reply_render import render_reply_plan
-from test_reference_window_policy import DAY, OWNER, Desk
-from test_rendered_reply_plan_revision import context as sourced_context
-from test_rendered_reply_plan_revision import with_public
-from test_production_flow import OWNER as HTTP_OWNER, desk
-from test_reply_text_repair import reply_case
+from tests.cutover.test_reference_window_policy import DAY, OWNER, Desk
+from tests.cutover.test_rendered_reply_plan_revision import context as sourced_context
+from tests.cutover.test_rendered_reply_plan_revision import with_public
+from tests.cutover.test_production_flow import OWNER as HTTP_OWNER, desk
+from tests.cutover.test_reply_text_repair import reply_case
 from tests.negotiation_support import command_basis
 
 
@@ -140,7 +140,7 @@ def test_source_bound_public_information_can_be_inserted_without_rewriting_the_m
 
 def test_generated_reply_code_and_application_validate_the_same_natural_contract():
     context = dynamic_context()
-    context.update(schema_version='2.2', stage='reply', context_policy_revision='latest_quote_confirmation_v1')
+    context.update(schema_version='2.2', stage='reply', )
     result = node_code.decode_stage_result({'schema_version': '2.2', 'reply_plan': natural_plan(), 'trader_view': {}}, context, 'reply')
     assert result['action'] == 'SEND'
     assert result['proposal'] == render_reply_plan(context, natural_plan())['proposal']

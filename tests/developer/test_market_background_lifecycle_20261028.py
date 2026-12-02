@@ -6,6 +6,7 @@ from server.quote_control import QuoteControl
 from server.quote_credentials import save_quote
 
 CREDS = {'account':'synthetic','cookie':'sid=test','sid':'test','device_id':'device'}
+CREDS['password']='synthetic-background-password'
 
 def controller(tmp_path, seen):
     async def collect(values, update):
@@ -85,7 +86,7 @@ def test_no_page_or_valid_browser_token_is_required_after_explicit_start(tmp_pat
     c=QuoteControl(directory=tmp_path/'creds',reader=object(),session=collect,db_check=lambda:{'ok':True})
     save_quote(CREDS,c.directory)
     app=create_app(database_url='sqlite:///'+str(tmp_path/'business.db'),enable_background=False,
-                   quote_control=c,auth_config=AuthConfig(sso_secret='synthetic',session_secret='k'*40,clock=lambda:now[0]))
+                   quote_control=c,auth_config=AuthConfig(sso_secret='synthetic',session_secret='k'*40,clock=lambda:now[0], state_dir=str(tmp_path / "state")))
     with TestClient(app) as client:
         headers={'Authorization':'Bearer '+app.state.auth.issue_token(AuthUser('alice','Alice'))}
         assert client.post('/api/im/quote/start',json={'expected_revision':c.status('alice')['revision']},headers=headers).status_code==200

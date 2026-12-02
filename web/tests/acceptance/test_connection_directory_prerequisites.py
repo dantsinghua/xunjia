@@ -31,7 +31,7 @@ def unconfigured(ui):
         if path.endswith('/test'):
             fulfill(r,{'ok':True,'data':{'passed':True,'connected':True,'saved':False,'steps':[
                 {'name':'pending','ok':True,'detail':'合成pending通过'}]}});return
-        fulfill(r,{'ok':True,'data':{'editable':True,'configured':state['configured'],'backend':'file_gateway',
+        fulfill(r,{'ok':True,'data':{'can_manage':True,'editable':True,'configured':state['configured'],'backend':'file_gateway',
             'base_url':'https://relay.synthetic.invalid' if state['configured'] else '',
             'credentials_set':True,'revision':'saved-revision' if state['configured'] else '',
             'applied':state['applied'],'account_uid':'','workbench_id':'','note':'合成配置状态'}})
@@ -92,7 +92,7 @@ def metadata_panel(selector):
     page,base,state,*_=selector
     control={'calls':[],'hold_next':False,'held':[],'row_count':1}
     def config(route):
-        route.fulfill(content_type='application/json',body=json.dumps({'ok':True,'data':{
+        route.fulfill(content_type='application/json',body=json.dumps({'ok':True,'data':{'can_manage':True,
             'editable':True,'configured':True,'backend':'file_gateway','applied':True,
             'base_url':'https://relay.synthetic.invalid','credentials_set':True,'revision':'synthetic',
             'account_uid':state['selected']['account_uid'],'workbench_id':state['selected']['workbench_id'],'note':''}}))

@@ -6,6 +6,7 @@ expected digests were recorded with the pre-refactor implementation.
 """
 from __future__ import annotations
 
+from tests.release.collector_bundle_support import stage_collector_patch
 import base64
 import contextlib
 import fcntl
@@ -277,7 +278,7 @@ def observe_collector(tmp, name, monkeypatch):
     monkeypatch.setattr(collector_runtime, 'VERSION', '9.9.9')
     root, wheel, kwargs = collector_case(tmp, name)
     try:
-        result = build_offline.collector_files(root, wheel, **kwargs)
+        result = build_offline.collector_files(root, wheel)
     except Exception as exc:
         return failure(exc, tmp)
     return ['ok', sorted(result), sorted(scrub([str(path) for path in result.values()], tmp))]
@@ -292,15 +293,19 @@ RENDER_CASES = ('full', 'full_arm_rollback', 'minimal', 'minimal_bootstrap', 'si
 
 def render_inputs(tmp, name, monkeypatch):
     root = tmp / 'source'
+    stage_collector_patch(root)
+    write(root/"tests/cutover/fixtures/media_218/manifest.json", "{}")
+    write(root/"tests/cutover/fixtures/media_218/ledger.sql", "-- fixture media ledger")
+    write(root/"tests/cutover/fixtures/media_218/generate.py", "# fixture media generator")
     for rel in ('server/__init__.py', 'relay/__init__.py', 'collector/__init__.py', 'collector/managed_session.py',
-                'collector/qb_gateway.py', 'collector/qb_sign.py', 'collector/qb_ws.py', 'collector/qb_apollo.py',
+                'collector/qb_login.py','collector/qb_gateway.py', 'collector/qb_sign.py', 'collector/qb_ws.py', 'collector/qb_apollo.py',
                 'collector/pb_raw.py', 'collector/store.py', 'collector/schema.sql', 'deploy/manager.py',
                 'deploy/runtime_check.py', 'deploy/package_tests.py', 'deploy/README.md',
                 'deploy/collector-qtrade-v22/source/tests/acceptance/test_example.py', 'scripts/tool.py',
                 'tests/conftest.py', 'tests/institution_test_support.py', 'tests/tls_material.py',
                 'tests/release/test_example.py', 'tests/cutover/test_cutover.py',
                 'tests/acceptance/test_oceanbase_schema_sql_20261015.py',
-                'tests/acceptance/test_public_market_tools_20261016.py', 'tests/negotiation_support.py', 'tests/acceptance/test_qtrade_native_port_20261014.py', 'tests/cutover/fixtures/bp_three_bonds_recorded.json'):
+                'tests/acceptance/test_public_market_tools_20261016.py', 'tests/negotiation_support.py','tests/market_source_support.py','tests/model_wire_support.py', 'tests/acceptance/test_qtrade_native_port_20261014.py', 'tests/cutover/fixtures/bp_three_bonds_recorded.json'):
         write(root / rel, '# synthetic %s\n' % rel)
     for rel in ('deploy/06-check-runtime.sh', 'deploy/05-test-package.sh', 'deploy/01-install.sh'):
         write(root / rel, '#!/bin/sh\nexit 0\n')
@@ -352,7 +357,8 @@ def render_inputs(tmp, name, monkeypatch):
         'relay/__init__.py': (root / 'relay/__init__.py').read_bytes(),
         'server/_collector_build.py': ("VERSION = '9.9.9'\nSOURCE_HASHES = %r\n" % {
             rel: hashlib.sha256((root / rel).read_bytes()).hexdigest()
-            for rel in ('server/__init__.py', 'relay/__init__.py')}).encode()})
+            for rel in ('server/__init__.py', 'relay/__init__.py')}).encode(),
+        "xunjia_collector_runtime-9.9.9.dist-info/METADATA": b"Metadata-Version: 2.1\nName: xunjia-collector-runtime\nVersion: 9.9.9\n"})
     write(collector.with_name('collector-runtime-manifest.json'), json.dumps({
         'wheel': collector.name, 'sha256': hashlib.sha256(collector.read_bytes()).hexdigest(),
         'source_hashes': {rel: hashlib.sha256((root / rel).read_bytes()).hexdigest()
@@ -464,6 +470,8 @@ def sample(root, build, code, extra=None):
     write(root / 'config/xunjia.env', 'SITE_SECRET=synthetic_private_never_ship\n')
     write(root / 'runtime/python-runtime-aarch64.tar.gz', b'synthetic_unchanged_runtime' * 400)
     write(root / 'deploy/start.sh', '#!/bin/sh\nexit 0\n')
+    for rel in ('requirements.lock','deploy/control_bootstrap.py','deploy/common.py','deploy/mount_bootstrap.py','deploy/install_upgrade_control.py','deploy/upgrade_daemon.py','deploy/remote_upgrade.py','deploy/upgrade-recovery.html'):
+        write(root/rel,(ROOT/rel).read_bytes())
     for rel, data in (extra or {}).items():
         write(root / rel, data)
     seal(root, build)
@@ -510,7 +518,7 @@ def build_inputs(tmp, name, monkeypatch):
         monkeypatch.setattr(builder, 'compatible_review_schema', lambda s, t: name == 'review_schema')
         monkeypatch.setattr(builder, 'compatible_reply_column', lambda s, t, o, n: name != 'schema_rejected')
         if name == 'optional_reply':
-            kwargs['allow_optional_reply_migration'] = True
+            kwargs['automatic_reply_migration'] = True
         if name.startswith('automatic_reply'):
             kwargs['automatic_reply_migration'] = True
             if name == 'automatic_reply':
@@ -519,7 +527,7 @@ def build_inputs(tmp, name, monkeypatch):
         extra['deploy/install_upgrade_control.py'] = '# control\n'
         if name != 'control_incomplete':
             for rel in ('deploy/upgrade_daemon.py', 'deploy/control_bootstrap.py', 'deploy/upgrade-recovery.html',
-                        'deploy/nginx-xunjia-locations.legacy.conf'):
+                        'deploy/mount_bootstrap.py'):
                 extra[rel] = '# %s\n' % rel
         kwargs['authorize_control_bootstrap'] = True
 
@@ -545,6 +553,9 @@ def build_inputs(tmp, name, monkeypatch):
     old = sample(tmp / 'old', 'base-one', 'old source\n', old_extra)
     other = sample(tmp / 'other', 'base-two', 'other old source\n', old_extra)
     target = sample(tmp / 'new', 'target-release', 'new source\n', extra)
+    if name=='control_incomplete':
+        (target/'deploy/remote_upgrade.py').unlink()
+        seal(target,'b'*64)
     if name in ('signature', 'stale_signature'):
         sums = hashlib.sha256((target / 'SHA256SUMS.txt').read_bytes()).hexdigest()
         write(target / 'config/RELEASE-SIGNATURE.json', json.dumps(
@@ -739,17 +750,17 @@ def deploy_inputs(tmp, name, monkeypatch):
         module.CAPSULE['independent_upgrade_control'] = True
         module.CAPSULE['control_authorization'] = {'control/bootstrap.py': ['a' * 64, 'b' * 64]}
 
-        def check_installed(bundle_path, prefix_path, installing=False, authorization=None):
-            log.append(['control.check_installed', installing, sorted(authorization)])
-            if name == 'control_rejected':
-                raise ValueError('CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED')
-            return {'compatible': True}
+    def check_installed(bundle_path, prefix_path, installing=False, authorization=None):
+        log.append(['control.check_installed', installing, sorted(authorization or {})])
+        if name == 'control_rejected':
+            raise ValueError('CONTROL_BOOTSTRAP_CHANGED_REVIEW_REQUIRED')
+        return {'compatible': True}
 
-        def install(bundle_path, prefix_path, config_dir=None, authorization=None):
-            log.append(['control.install', Path(config_dir).name, sorted(authorization)])
-            return {'status': 'control_installed'}
-        monkeypatch.setattr(control_contract, 'check_installed', check_installed)
-        monkeypatch.setattr(install_upgrade_control, 'install', install)
+    def install(bundle_path, prefix_path, config_dir=None, authorization=None):
+        log.append(['control.install', Path(config_dir).name, sorted(authorization or {})])
+        return {'status': 'control_installed'}
+    monkeypatch.setattr(control_contract, 'check_installed', check_installed)
+    monkeypatch.setattr(install_upgrade_control, 'install', install)
 
     def mount():
         log.append('mount')
@@ -956,22 +967,22 @@ GOLDEN = {
         'current_ok': 'eb9619f9f771356fdcb26f9e4072b001afd20f0e435f09e21250e2b85ed2ea5c',
         'current_set_mismatch': '4e76bf15bde7173fb8666f7ab392591953c9c1f51c81d00c62bb7de86fcde552',
         'current_with_data_member': 'eb9619f9f771356fdcb26f9e4072b001afd20f0e435f09e21250e2b85ed2ea5c',
-        'current_without_marker': 'c4760afa54e54497afa779f6dfd898d085736bdb07cfe46fdef8b2d61d0907c5',
+        'current_without_marker': 'e928f46885d01f9b5a2b0e705cea3ee298f17653c958d0c39f0faf8d7067b345',
         'escaping_hash': '4e76bf15bde7173fb8666f7ab392591953c9c1f51c81d00c62bb7de86fcde552',
         'hashes_not_dict': '4e76bf15bde7173fb8666f7ab392591953c9c1f51c81d00c62bb7de86fcde552',
         'legacy_marker_current': '4e76bf15bde7173fb8666f7ab392591953c9c1f51c81d00c62bb7de86fcde552',
         'legacy_metadata_current': '4e76bf15bde7173fb8666f7ab392591953c9c1f51c81d00c62bb7de86fcde552',
-        'legacy_ok': '342848c7c259282791b38391fec0ab2c0ea06ea4ef1d25da1ce06cbbe89544bd',
+        'legacy_ok': '4e76bf15bde7173fb8666f7ab392591953c9c1f51c81d00c62bb7de86fcde552',
         'legacy_require_current': '4e76bf15bde7173fb8666f7ab392591953c9c1f51c81d00c62bb7de86fcde552',
         'manifest_missing': 'e8148333f1327aae489cc76afd9f5f4bd1e02e1d6b309324fc3dc9cd77377060',
         'manifest_symlink': 'e8148333f1327aae489cc76afd9f5f4bd1e02e1d6b309324fc3dc9cd77377060',
-        'manifest_without_wheel_name': 'eb9619f9f771356fdcb26f9e4072b001afd20f0e435f09e21250e2b85ed2ea5c',
+        'manifest_without_wheel_name': '7e275ac08a1e338b9263a147e0975781e923fe31b91d3c6823f2be480bfe5f6f',
         'marker_hash_mismatch': '6cf7b631f572b82ebba636d8b6b3308da3688766fb2ce2f0e1bb026eb62cd8d6',
         'marker_syntax': '28647a53c938acaebed8f0b9d845aa4006bba1338f399d0795a3ac1ea6497bfe',
         'marker_value_error': '28647a53c938acaebed8f0b9d845aa4006bba1338f399d0795a3ac1ea6497bfe',
-        'members_mismatch': 'c4760afa54e54497afa779f6dfd898d085736bdb07cfe46fdef8b2d61d0907c5',
+        'members_mismatch': 'e928f46885d01f9b5a2b0e705cea3ee298f17653c958d0c39f0faf8d7067b345',
         'metadata_marker_mismatch': 'd570a85742ed9607fadd36d3791070739be47edd0ed45f0cd9298fad25d58a67',
-        'metadata_other_name': 'eb9619f9f771356fdcb26f9e4072b001afd20f0e435f09e21250e2b85ed2ea5c',
+        'metadata_other_name': 'd570a85742ed9607fadd36d3791070739be47edd0ed45f0cd9298fad25d58a67',
         'payload_drift': '2a6632e9fe7bc04fff6141647a28702aa51bca758c205a505f6070213b316152',
         'sha_mismatch': '7e275ac08a1e338b9263a147e0975781e923fe31b91d3c6823f2be480bfe5f6f',
         'source_drift': '2bee6468670d6a22e38276a061077d36c35e7442f9267e3b895431df139d95b7',
@@ -985,61 +996,61 @@ GOLDEN = {
         'collector_missing': '61f1fe999ca4310d007ab0f780a5acd95333b50de38ad265675a72c8b2a2aade',
         'dirty_payload': 'fe87c894b1e9377d1c2e51be8f18f37cc6b2abafa89bbe2ce65483bc0c1a62d9',
         'frontend_missing': 'ae7213c75732c8986f039159e96a1eb412965fe9ff6cfa694121ea9862218f9e',
-        'full': 'db4443fffddb32df6651316dc6268f7c6158aabebdc172fbd7c75ce9d2eb7d98',
-        'full_arm_rollback': 'bea9226cd01a53361bf2bacc46e533c90cbece0c626ed909800283a8ce06188c',
+        'full': '597cefd4c37f46e069c7f46dd1fdf74105e0bbb28f370c03adef6298b55afacc',
+        'full_arm_rollback': 'bb17bcdde20ef14fb5ad4e3cc924c279f8c223bfac6bdad41a18123afd35c7a3',
         'incomplete_exists': 'e4a6a0729c024f7d3e777a89ab8e1e198ec9fce34eeeec52537512ee95f4f824',
         'input_symlink': 'd8687d39316a2f78fa22c8acea0250497a2932edee19aad8d9466b444a571620',
-        'minimal': '08bc3b3abc69376234302b88a37d862993ace1c677a97ff75d0d61de921554d0',
-        'minimal_bootstrap': 'ba0701f1e972e0f53b961e1e5bb054375294269644c441bddd0f554ac8a320d1',
+        'minimal': '82e38bea8ce8b6996ab1bb64379ccdc822d089b04e08e3d8d4386c13a0a68e53',
+        'minimal_bootstrap': '87103d628df1338c4a980b53658fa15cf586d34e69b28654b0bc3717a6e8fbe0',
         'output_exists': 'c715887a5d61726d4cff8f57156efdf235907547c2946809eb4193ef8346af2c',
         'pip_ambiguous': '058ea1a2cf38f0b829a7429ac9974e66b181d480bbac5b489c89617029ca34af',
-        'signed': '900951a3d076f2f3bea3acebfbae5764176d9f25a887519eb926436d2420aae3',
+        'signed': 'a5c22b489e5e8afc4cb1ca373ace35766fd06d299931db4aa4d928549f962eb3',
         'sql_drift': '624367ef9913fedb547905d4e56759d99b9b02c9a0e96ab4eb505215d86b6e4a',
         'template_secret': '2abd2dbfdfb52c7b74b68936f8ebba18f559489ea3e6ed6b2792014d0d6c8e4a',
         'wheelhouse_missing': '3083ebefca6501f5261688b5392fc370d8a954465b709f80b8a54e98119fa4e1',
     },
     'build': {
-        'automatic_reply': '80814bc6222cff377fe3e9381403395ef48d15e399d45ffbc6314f9b47490f19',
+        'automatic_reply': 'ede925933943072acd9777ae9c33ea064b7dbb64292830c857a58ac0904ca881',
         'automatic_reply_incomplete': '78889a9cf23e489ec7920529251f3847d754941f6918110ae66d44b942a0e105',
-        'basic': '607a53ee3879d40615afcf04f5516e9467c2943f783a5f10f99ccb4d9408fc9b',
+        'basic': '8ed0a0581763dc2139ab0adeda539664294d015c9129c5093d9daae94d0de891',
         'boolean_sequence': '793ec52b7978dd830d0132886ebca0b5332f5fdc990561936c717ce4896554e0',
-        'control': '3784fd67dd4763801b1d863424d095dfb9860852e2ddb15cdb2344336a883885',
+        'control': '034e0c3e212cf6605fb4f4224b7764785a23bcbed4a5ae37392586655506457c',
         'control_incomplete': '377a05317b6558b9e13a56bfceb813b6e2bd564b09dbc20b6ea30440b1fda64b',
         'control_rejected': 'a310b3d1b12f41fe3602ae9839f4ac56ce4b8f8bbb9f7682cda979ecb122bf64',
         'invalid_sequence': '793ec52b7978dd830d0132886ebca0b5332f5fdc990561936c717ce4896554e0',
         'no_baseline': 'b16186e71c90dc7087392e84b9a6337c2692df87005eab8f7ab354f33fc272ca',
-        'optional_reply': '633d7a3bd7be9862d1177c9df61c4bc028fa36d7566e7e95f02a43a312e845f0',
+        'optional_reply': '78889a9cf23e489ec7920529251f3847d754941f6918110ae66d44b942a0e105',
         'output_exists': '1bb8abaf13e419a4816bf01abd107b7aa239955a265eb59122884a128d4cec33',
-        'physical_index': 'aa6823d4f340c405e2ce4be16aa74c08ed74c20c30be1186a33fa97fe1a3a6d0',
-        'qa_history': '8dbd7299ac5bef87e2f5169ef13f5e73c6b51a60fcef93316cd17816f556cd0b',
+        'physical_index': 'f0239ff9c0935a8725457c052c6fc9091d82de8489d86d0884d0c12a8c374657',
+        'qa_history': 'b3e10599ed35ba52f018c78ebc1b04e985ea8183c531f5e60ff727516983cb36',
         'qa_history_incomplete': '5771f574cdb4f1801a804fc32e8c677151679b2af60e5142e807e9085006c051',
-        'quote_index': '1749b348f3887de0e32f2865cc3641e514ea253b1cfe360bac7e47194280d0f3',
-        'release_sequence': '838506c3e03269d455515e1a5e8e58ddcb08715ace5d842843ab019de9d293e5',
-        'review_schema': '0b478579292caf55b7be25e2feb2d20a5cd31817ec2b97e628de95c284be7bda',
+        'quote_index': '49a86d66e13b4dd5ef5b603dbd0ad6f5e2a167dd647bae63ba05b10121caf81c',
+        'release_sequence': '7db942c1215c4292db5b3644855667d7f5957df0bbb36373929568b870f95d2d',
+        'review_schema': '15cb6886ba3c15bc3deefdede1c11db4515e2ef86092fb4b3bd3f58cf9157d7b',
         'schema_rejected': 'bf98cb161feae30a7a51d9ae36a5eda187b8fcd36bb82a81bcdc46367ac8c239',
-        'signature': '1446b39fd627b69bcc048eeeb16dd5031971c2ea60ae849beb387e93b66ca3d1',
+        'signature': 'a6365da3d192937c3803e890f91f2f0d3ac9ae2ac0abeeadffb23deeeb0093fc',
         'site_config': '5b9f1a4601f20fe0a7cb74f5926fed7478ed3f05f4a4261589c2f8cad43f171f',
         'stale_signature': '69d8201ec2768d6337471c211040cbf914b4ab44de89260a4bef38272c89678e',
     },
     'deploy': {
-        'all_migrations': '121f58b54fc749af08f691fd90abf0a8acb142ad0a10f678da5dfba0485a269b',
-        'apply': '7a87852656fea39d8b636e85662851ad37687851378c02879965d8d00edcec68',
-        'automatic_no_ddl': '7afafe0b9cc3c9b5fbe1113ca782f67a8afb41cefac59b6f1f14901008a3e2eb',
-        'check': '1de33f683553428cc2d4dd4dc217a30c466738d64cde9d773b3de779e5305771',
-        'config_changed_during_check': '07c70d007bf69a36ff1a46d35c5b52990b02ad8aa39c74a132f1c6b0c52717cb',
-        'config_changed_during_upgrade': '0ff5fb532f43e04e54343444aa160ce5e7a588a5b5bac02468a61eaeacd787cb',
-        'control': 'a9ca88931172537efeb17618a72e9697cd53d203bf7f5c942e80e3b3419ead92',
-        'control_rejected': '06f190a6d4f27d8b22ceea4ca649eef4bed97dc0c2ba878ed9aff6934133f969',
-        'lock_busy': '1e6a03289dad3f859dc3253efdbbf7a3ce6584c50d055497b0594420b9d09682',
+        'all_migrations': '5922715dc6b9f845851a72a5deb2d3c850cf1e36ec891b0d7a2c4b0a55280016',
+        'apply': 'de74f7f2fc5abee8f16b5afe59c7cd0f8f572279b38202452e0050cf4026f812',
+        'automatic_no_ddl': '9098d204abe070f89114d04953bd93c1e54b794288c05fc019712ba92e4284cc',
+        'check': 'dd0d3d613c71801a752765354e8d00e23540ed30ffa087498c35946fd2b344ff',
+        'config_changed_during_check': 'b5f834663473bac7181d6d962a6273416c91461e6a30f0e37aa28eccc757cbd1',
+        'config_changed_during_upgrade': '343c89fdd3c987f9d89a41a6388d8f0342eb259d5f549aaf7b98bab65a99cce6',
+        'control': '77a4e251d0071a06d90cef85cae7ac87cf00731160a5822fa911471efc1e02f1',
+        'control_rejected': '76b887beabfb48cfae99356a3f83505045231c281ab405eadaee1d90abf76250',
+        'lock_busy': '8d7ac67a4ac268e82e06cbf2ea2597bd9d897351c6ba144fde98055a6fc4e822',
         'metadata_mismatch': '60bd7ad87bf23c9ac94424c5985298eff3247de9634964922f977873ad13e411',
         'missing_install': '474850b3692600bb3fdea36caa51531d27e02928e25976a79a7df0e2bac23010',
-        'mount_failure': '5eff2225731d92d2345effafb57d7fa7f385754a82d0e3117862cc9dffbff05c',
-        'qa_only_check': '8fb5da36b4d099f12bffeb727388ea02daccb4ffeb1bfb89e732f99cb5d43ca3',
-        'same_build': '5537fa3bc552f545d98988b6d56b5df96d15de0a3a0ef9e15abb468db62dbb1c',
-        'same_build_applied': '678e67c82315076ad8eb14becae6e32980de391783c77bffc00a52e2fd3116bd',
-        'same_build_pending': 'eb2f1d429578d6af4bf6c4b64c390b3be9bc0df609d49cb5fdd60be1457406ef',
-        'service_inactive': '8176f72af29534e59a5bce406a135b94e6bee66b08572767b2c4b3e08222207b',
-        'stop_boundary_missed': '5696f7766785253c4465d6dfecfaa6814211fbe02a06956f420dc7e331f1326a',
+        'mount_failure': 'e166439f4fb461379d929003975a9271268802405aed822caca3e8552fc7c9f7',
+        'qa_only_check': '3540801e4b03b7b6fbaeec7f93cfa7107c8e81ac4f2b79eca67cd592cd32fcd7',
+        'same_build': '7d1da29f06edf9adbb6c3b18dc27b555e88a0535a723047c6317cc8538a8c5c4',
+        'same_build_applied': '03bd16539867317018aca7c07317f2604932bb09343fcf763674985c640f7453',
+        'same_build_pending': 'f5936042357508caf61cfd883ad80e3c9cf262e857caf28aad2306aea72edf31',
+        'service_inactive': '9f3bd3b0f1db6c85a5e322f048b45693f6537019a5b26b749891e223441d5ab8',
+        'stop_boundary_missed': '4ffa8b59bc56baaba773ddd70de8cddfc3b9c8bfa696faac368a5fd63571f263',
         'unsupported_install': '009de063434a4f0dc884ad5ea74529f78831a925fac063ccea75f8cf0482cd71',
     },
     'jump': {
@@ -1089,6 +1100,7 @@ def test_render_package_manifest_matches_pre_refactor(tmp_path, monkeypatch, nam
     check('render', name, observe_render(tmp_path, name, monkeypatch))
 
 
+# 黄金值覆盖控制进程和恢复页。19 点维护窗口、SSO 换号/注销及跨页会话同步改变来源字节；胶囊、基线、签名记录和压缩载荷仍整份精确比较。 控制端认证账本及存活/就绪路由也按批准的来源字节核对。
 @pytest.mark.parametrize('name', BUILD_CASES)
 def test_incremental_capsule_matches_pre_refactor(tmp_path, monkeypatch, name):
     check('build', name, observe_build(tmp_path, name, monkeypatch))

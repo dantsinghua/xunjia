@@ -1,8 +1,98 @@
 [
-  {"name":"query-modern","query":{"userName":"new-owner","nickName":"新身份用户","ts":"$TS","sign":"$SIGN","secret":"remove-this"},"hash":{}},
-  {"name":"hash-modern","query":{},"hash":{"userName":"new-owner","nickName":"新身份用户","ts":"$TS","sign":"$SIGN","secret":"remove-this"}},
-  {"name":"query-legacy","query":{"userId":"new-owner","userName":"新身份用户","timestamp":"$TS","md5":"$SIGN"},"hash":{}},
-  {"name":"hash-legacy-snake","query":{},"hash":{"user_id":"new-owner","user_name":"新身份用户","timestamp":"$TS","sig":"$SIGN"}},
-  {"name":"mixed-query-hash","query":{"userName":"new-owner","timestamp":"$TS"},"hash":{"nick_name":"新身份用户","token":"$SIGN"}},
-  {"name":"query-precedence","query":{"userName":"new-owner","nickName":"新身份用户","ts":"$TS","sign":"$SIGN"},"hash":{"userName":"wrong-owner","nickName":"旧身份","timestamp":"1","md5":"wrong-signature"}}
+  {
+    "name": "current-0",
+    "query": {
+      "userName": "new-owner",
+      "nickName": "新身份用户",
+      "ts": "$TS",
+      "sign": "$SIGN"
+    },
+    "hash": {},
+    "accepted": true
+  },
+  {
+    "name": "current-1",
+    "query": {},
+    "hash": {
+      "userName": "new-owner",
+      "nickName": "新身份用户",
+      "ts": "$TS",
+      "sign": "$SIGN"
+    },
+    "accepted": true
+  },
+  {
+    "name": "query-modern",
+    "query": {
+      "userName": "new-owner",
+      "nickName": "新身份用户",
+      "ts": "$TS",
+      "sign": "$SIGN",
+      "secret": "remove-this"
+    },
+    "hash": {},
+    "accepted": false
+  },
+  {
+    "name": "hash-modern",
+    "query": {},
+    "hash": {
+      "userName": "new-owner",
+      "nickName": "新身份用户",
+      "ts": "$TS",
+      "sign": "$SIGN",
+      "secret": "remove-this"
+    },
+    "accepted": false
+  },
+  {
+    "name": "query-legacy",
+    "query": {
+      "userId": "new-owner",
+      "userName": "新身份用户",
+      "timestamp": "$TS",
+      "md5": "$SIGN"
+    },
+    "hash": {},
+    "accepted": false
+  },
+  {
+    "name": "hash-legacy-snake",
+    "query": {},
+    "hash": {
+      "user_id": "new-owner",
+      "user_name": "新身份用户",
+      "timestamp": "$TS",
+      "sig": "$SIGN"
+    },
+    "accepted": false
+  },
+  {
+    "name": "mixed-query-hash",
+    "query": {
+      "userName": "new-owner",
+      "timestamp": "$TS"
+    },
+    "hash": {
+      "nick_name": "新身份用户",
+      "token": "$SIGN"
+    },
+    "accepted": false
+  },
+  {
+    "name": "query-precedence",
+    "query": {
+      "userName": "new-owner",
+      "nickName": "新身份用户",
+      "ts": "$TS",
+      "sign": "$SIGN"
+    },
+    "hash": {
+      "userName": "wrong-owner",
+      "nickName": "旧身份",
+      "timestamp": "1",
+      "md5": "wrong-signature"
+    },
+    "accepted": false
+  }
 ]

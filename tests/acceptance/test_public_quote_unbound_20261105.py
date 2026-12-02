@@ -1,4 +1,5 @@
 """Real HTTP/SQLite with synthetic market rows; no live account or transport."""
+from tests.market_source_support import public_book, qt_book
 from types import SimpleNamespace
 
 import pytest
@@ -19,11 +20,11 @@ def public_desk(tmp_path):
     repo = ApplicationStore(url, initialize=True)
     rows = [{'code': '000100.IB', 'name': '独立公共行情合成券', 'bondUniCode': '100',
              'flowId': 7, 'ob': '2.15', 'oo': '2.25', 'tags': []}]
-    market = MarketService(repo, rows_provider=lambda channel, broker: rows,
+    market = MarketService(repo, public_source=public_book(lambda channel, broker: rows),
         detail_provider=lambda code: {'quotes': [{'channel': '合成经纪商', 'best_bid': 2.15, 'best_ofr': 2.25}],
                                      'trades': [], 'hist': {}, 'intra': {}})
     app = create_app(database_url=url, enable_background=False, market=market,
-        auth_config=AuthConfig(sso_secret='synthetic', session_secret='synthetic-public-test-secret-over-32'))
+        auth_config=AuthConfig(sso_secret='synthetic', session_secret='synthetic-public-test-secret-over-32', state_dir=str(tmp_path / "state")))
     with TestClient(app, raise_server_exceptions=False) as client:
         client.headers['Authorization'] = 'Bearer ' + app.state.auth.issue_token(SimpleNamespace(user_id=OWNER, display_name='合成未绑定用户'))
         yield app, client
@@ -126,7 +127,7 @@ def test_qt_mapping_works_without_im_binding_and_cannot_expose_another_owner(pub
         'TransactTime':'20261028-10:00:00','TransType':'N','Intermediary':'2'}
     book.ingest(fields,event_id='synthetic-1',sequence=1)
     book.ingest({**fields,'NegotiationID':'synthetic-other','OwnQtNO':'qt-synthetic-other','BidPx':'9.99'},event_id='synthetic-2',sequence=2)
-    app.state.market.qt_provider=book
+    app.state.market.qt_provider=qt_book(book)
     assert app.state.repository.binding_for(OWNER) is None
     response=client.get('/api/bonds',params={'filter':'{"channel":"qt"}'})
     assert response.status_code==200,response.text

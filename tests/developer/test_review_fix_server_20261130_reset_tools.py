@@ -71,21 +71,21 @@ def tools_app(tmp_path, monkeypatch):
     monkeypatch.setenv('XUNJIA_TOOL_RATE_PER_MINUTE', '60')
     monkeypatch.setenv('XUNJIA_TOOL_RATE_BURST', '3')
     app = create_app(database_url='sqlite:///' + str(tmp_path / 'b.db'), enable_background=False,
-                     auth_config=AuthConfig(sso_secret='s', session_secret='t' * 40))
+                     auth_config=AuthConfig(sso_secret='s', session_secret='t' * 40, state_dir=str(tmp_path / "state")))
     with TestClient(app) as client:
         yield client
 
 
 def test_public_tools_are_rate_limited_per_source(tools_app):
     body = {'schema_version': '1', 'operation': 'current_yield', 'inputs': {'hypothetical': True}}
-    statuses = [tools_app.post('/api/tools/bond_calc', json=body).status_code for _ in range(4)]
+    statuses = [tools_app.post('/api/agent/tools/bond_calc', json=body).status_code for _ in range(4)]
     assert statuses[:3] == [200, 200, 200] and statuses[3] == 429
     limited = tools_app.post('/api/agent/tools/bond_calc', json=body)
     assert limited.status_code == 429 and limited.json()['code'] == 'TOOL_RATE_LIMITED'
 
 
 def test_public_tool_body_size_is_bounded(tools_app):
-    response = tools_app.post('/api/tools/bond_calc', content=b'{"x":"' + b'a' * 300000 + b'"}',
+    response = tools_app.post('/api/agent/tools/bond_calc', content=b'{"x":"' + b'a' * 300000 + b'"}',
                               headers={'Content-Type': 'application/json'})
     assert response.status_code == 413
 

@@ -23,7 +23,7 @@ test('清算筛选中的行不被默认清算WS正文覆盖，刷新仍携带清
   const vm:any=scope.run(()=>(Quote as any).setup({}, {expose(){},emit(){}}))
   const row={...buildBonds()[0],bondUniCode:'1',flowId:10,clearing:'+1',ob:'—',oo:'2.2000'}
   vm.activeChip['清算']=2
-  vm.takePage({ok:true,data:[row],total:1,hasMore:false},'replace')
+  vm.takePage({source:'public',ok:true,data:[row],total:1,hasMore:false},'replace')
   const timer=globalThis.setTimeout
   try {
     globalThis.setTimeout=((_callback:any)=>1) as any
@@ -34,7 +34,7 @@ test('清算筛选中的行不被默认清算WS正文覆盖，刷新仍携带清
   let requested:any
   globalThis.fetch=async(url,init)=>{
     if(String(url).startsWith('/api/bonds?'))requested=JSON.parse(new URL(String(url),'http://local').searchParams.get('filter')!)
-    return new Response(JSON.stringify({ok:true,data:[{...row,flowId:11,oo:2.3}]}),{headers:{'Content-Type':'application/json'}})
+    return new Response(JSON.stringify({source:'public',ok:true,data:[{...row,flowId:11,oo:2.3}]}),{headers:{'Content-Type':'application/json'}})
   }
   try {
     await vm.headSync()

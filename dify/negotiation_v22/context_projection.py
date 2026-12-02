@@ -13,9 +13,6 @@ def _quoted_ids(context):
             stage_rows.extend(member.get('context', []))
     else:
         stage_rows = list(context.get('context', [])) + list(context.get('unresolved_messages', []))
-    for history in context.get('history_results', []):
-        if isinstance(history, dict):
-            stage_rows.extend(history.get('messages', []))
     quoted_ids = {}
     for row in stage_rows:
         if (isinstance(row, dict) and row.get('kind') == 'message' and isinstance(row.get('native_id'), str)
@@ -81,8 +78,7 @@ def _evidence_index(member, rows, our_quote):
 def _project_analysis_candidates(result, context, *, ordinary_analysis_recovery):
     if context.get('validation_feedback') and not ordinary_analysis_recovery:
         return
-    if context.get('context_policy_revision') == 'latest_quote_confirmation_v1':
-        result['reference_gaps'] = window_reference_gaps(context)
+    result['reference_gaps'] = window_reference_gaps(context)
     messages = context.get('messages', [])
     current_ids = {row['message_id'] for row in messages}
     inbound_ids = {row['message_id'] for row in messages if row.get('direction') == 'in'}
@@ -123,7 +119,7 @@ def _seed_reply_requirements(result, context, *, text_only):
         result['public_information_candidates'] = public_information(context)
 
 
-def _seed_reply_current(result, context, *, production_reply):
+def _seed_reply_current(result, context):
     recent = context.get('context', []) + context.get('unresolved_messages', [])
     current = None
     if recent and all(type(row.get('ingest_revision')) is int for row in recent):
@@ -136,8 +132,6 @@ def _seed_reply_current(result, context, *, production_reply):
     result['current_counterparty_quote'] = dict(peer_quote) if isinstance(peer_quote, dict) else peer_quote
     result['current_member_lots'] = [lot for lot in context.get('group_summary', {}).get('whole_lots', [])
                                      if lot.get('member_id') == context.get('member_id')]
-    if not production_reply:
-        result['evidence_index'] = [_evidence_index(context, context.get('context', []), context.get('our_quote'))]
 
 
 def _project_message_collections(result, context, message, with_quote, *, production_reply):
@@ -155,10 +149,6 @@ def _project_message_collections(result, context, message, with_quote, *, produc
         for key in ('unresolved_messages', 'handoff_evidence'):
             if isinstance(result.get(key), list):
                 result[key] = [with_quote(row) if isinstance(row, dict) else row for row in result[key]]
-    if isinstance(result.get('history_results'), list):
-        result['history_results'] = [{**history, 'messages': [with_quote(row) if isinstance(row, dict) else row for row in history['messages']]}
-                                     if isinstance(history, dict) and isinstance(history.get('messages'), list) else history
-                                     for history in result['history_results']]
     if 'members' in context:
         result['members'] = []
         for member in context['members']:
@@ -177,16 +167,21 @@ def _apply_output_contract_feedback(result, feedback):
         **previous, 'reply_plan': model_plan}}
 
 
+def require_current_context(context):
+    if context.get('context_policy_revision','latest_quote_confirmation_v1')!='latest_quote_confirmation_v1' or 'history_results' in context:
+        raise ValueError('Unsupported context policy')
+
+
 def compact_context(context):
-    """Project model metadata; retain all business text, context rows and facts."""
+    """Project the current model context and its source-bound facts."""
+    require_current_context(context)
     feedback = context.get('validation_feedback')
     ordinary_analysis_recovery = (context.get('stage') == 'analysis' and isinstance(feedback, dict)
                                   and feedback.get('mode') == 'OUTPUT_CONTRACT')
     if ordinary_analysis_recovery:
         validate_analysis_association_feedback(feedback)
     text_only = isinstance(feedback, dict) and feedback.get('mode') == 'TEXT_ONLY'
-    production_reply = (context.get('stage') == 'reply'
-                        and context.get('context_policy_revision') == 'latest_quote_confirmation_v1')
+    production_reply = context.get('stage') == 'reply'
     # A quoted original is context only. The raw seven-key object (native IDs,
     # sender, full source) never reaches the model view; evidence stays text-only.
     quoted_ids = _quoted_ids(context)
@@ -200,11 +195,11 @@ def compact_context(context):
     _seed_reply_requirements(result, context, text_only=text_only)
     if context.get('stage') == 'analysis' and 'messages' in context:
         result['messages'] = context['messages']
-    for key in ('tool_results', 'history_results', 'analysis_tool_results', 'analysis_tool_source'):
+    for key in ('tool_results', 'analysis_tool_results', 'analysis_tool_source'):
         if key in context:
             result[key] = context[key]
     if context.get('stage') == 'reply':
-        _seed_reply_current(result, context, production_reply=production_reply)
+        _seed_reply_current(result, context)
     elif 'members' in context:
         common = context.get('messages', []) + context.get('correction_context', [])
         result['evidence_index'] = [_evidence_index(member, common + member.get('context', []), member.get('our_quote_json'))

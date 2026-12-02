@@ -5,9 +5,9 @@ import re
 
 import pytest
 
-from test_requested_quantity_offer import asked_case,offer
-from test_requested_quantity_model_protocol import request700_case,mode_context
-from test_reply_output_repair_projection import generated
+from tests.cutover.test_requested_quantity_offer import asked_case,offer
+from tests.cutover.test_requested_quantity_model_protocol import request700_case,mode_context
+from tests.cutover.test_reply_output_repair_projection import generated
 from server.negotiation.engine import Engine
 
 
@@ -56,7 +56,7 @@ def test_current_question_without_request_permission_has_explicit_unavailability
 
 
 def test_qualified700_and_inputs_without_question_quantity_do_not_receive_the_negative_task(tmp_path):
-    from test_verified_literal_fact_binding import quantity_context
+    from tests.cutover.test_verified_literal_fact_binding import quantity_context
     _case,qualified=request700_case(tmp_path/'qualified.sqlite')
     ordinary=quantity_context();ordinary.update(schema_version='2.2',stage='reply')
     no_quantity=deepcopy(ordinary);no_quantity['quotes']['ofr'].update(assertion='QUESTION',volume_wan=None,confirmed_day=None)

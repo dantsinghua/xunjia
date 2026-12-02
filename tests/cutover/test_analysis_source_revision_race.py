@@ -4,10 +4,10 @@ from threading import Event
 
 import pytest
 
-from test_production_flow import OWNER, desk, raw
-from test_acceptance_contract import current
-from test_analysis_evidence_repair import repair_case, install, run
-from test_persistent_retry_http import latest_row
+from tests.cutover.test_production_flow import OWNER, desk, raw
+from tests.cutover.test_acceptance_contract import current
+from tests.cutover.test_analysis_evidence_repair import repair_case, install, run
+from tests.cutover.test_persistent_retry_http import latest_row
 
 
 @pytest.mark.parametrize('kind', ['retract', 'edit'])

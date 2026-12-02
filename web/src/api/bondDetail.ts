@@ -8,12 +8,9 @@ type CurvePoint = { t: number; y: number }
 
 function readCurve(value: unknown, fields: Record<string, string>, clearing?: string | null) {
   const source = value && typeof value === 'object' ? value as Dict : {}
-  const legacy: Record<string, string> = { max: '—', min: '—', d0: '', d1: '', d2: '' }
   const series: [string, CurvePoint[]][] = []
   for (const [target, key] of Object.entries(fields)) {
-    legacy[target] = typeof source[target] === 'string' ? source[target] as string : ''
-    const values = source[key]
-    if (!Array.isArray(values)) continue
+    const values = Array.isArray(source[key]) ? source[key] : []
     const points = values.filter(v => v && typeof v === 'object'
       && (typeof v.t === 'number' || typeof v.t === 'string' && v.t.trim() !== '')
       && (typeof v.y === 'number' || typeof v.y === 'string' && v.y.trim() !== '')
@@ -23,15 +20,13 @@ function readCurve(value: unknown, fields: Record<string, string>, clearing?: st
       .sort((a, b) => a.t - b.t)
     series.push([target, points])
   }
-  if (!series.length)
-    for (const key of ['max', 'min', 'd0', 'd1', 'd2']) if (typeof source[key] === 'string') legacy[key] = source[key] as string
-  return { legacy, series }
+  return series
 }
 
 function drawCurve(data: ReturnType<typeof readCurve>, window?: { start: number; end: number }) {
-  const result = { ...data.legacy }
-  const series = window ? data.series.map(([key, points]) =>
-    [key, points.filter(p => p.t >= window.start && p.t <= window.end)] as const) : data.series
+  const result: Record<string, string> = { max: '—', min: '—', d0: '', d1: '', d2: '', ...Object.fromEntries(data.map(([key]) => [key,''])) }
+  const series = window ? data.map(([key, points]) =>
+    [key, points.filter(p => p.t >= window.start && p.t <= window.end)] as const) : data
   const all = series.flatMap(([, points]) => points)
   if (!all.length) return result
   const start = window?.start ?? Math.min(...all.map(p => p.t)), end = window?.end ?? Math.max(...all.map(p => p.t))
@@ -57,7 +52,6 @@ function drawCurve(data: ReturnType<typeof readCurve>, window?: { start: number;
 
 function historyCurves(value: unknown): BondDetail['histByRange'] {
   const source = value && typeof value==='object' ? value as Dict : {}
-  const raw = Array.isArray(source.avg_trade) || Array.isArray(source.cnbd_val)
   const asOf = typeof source.as_of==='number' && Number.isFinite(source.as_of) ? source.as_of : Date.now()/1000
   // Calendar days in Shanghai. Month subtraction clamps the day at month end.
   const local = new Date((asOf+8*3600)*1000)
@@ -69,18 +63,16 @@ function historyCurves(value: unknown): BondDetail['histByRange'] {
     return Date.UTC(year,m,Math.min(day,last)+1)/1000-8*3600
   }
   const fields = { avg: 'avg_trade', zz: 'cnbd_val' }
-  const data = readCurve(raw ? {avg_trade:source.avg_trade ?? [], cnbd_val:source.cnbd_val ?? []} : source, fields)
-  const empty = readCurve({}, fields)
+  const data = readCurve(source, fields)
   const curves = {} as BondDetail['histByRange']
   for (const range of HISTORY_RANGES) {
-    // Legacy screen coordinates have no timestamps and can only represent the default view.
-    const curve = drawCurve(raw || range === '1M' ? data : empty, {start:startOf(range), end:asOf})
+    const curve = drawCurve(data, {start:startOf(range), end:asOf})
     curves[range]={avg:curve.avg,zz:curve.zz,min:curve.min,max:curve.max,d0:curve.d0,d1:curve.d1,d2:curve.d2,avgSingleLabel:curve.avgSingleLabel,zzSingleLabel:curve.zzSingleLabel}
   }
   return curves
 }
 
-// 行情详情转换同时服务旧坐标与带时间戳的序列，盘中报价按当前券的清算方式筛选。
+// 曲线由带时间戳的观测点生成，盘中报价按当前券的清算方式筛选。
 export function normalizeBondDetail(d: Dict, code: string): BondDetail {
   if (!d.bond || typeof d.bond !== 'object' || Array.isArray(d.bond)) throw new Error('缺少债券资料')
   const nb = normBond(d.bond as Dict)

@@ -1,6 +1,8 @@
 """Public bond tools are stateless, credential-free, and read-only."""
 from __future__ import annotations
 
+from dataclasses import replace
+from server.auth import AuthConfig
 import json
 
 import pytest
@@ -22,7 +24,7 @@ def _calc():
 
 @pytest.fixture
 def client(tmp_path):
-    app=create_app(database_url="sqlite:///"+str(tmp_path/"public.db"),enable_background=False)
+    app=create_app(database_url="sqlite:///"+str(tmp_path/"public.db"),enable_background=False, auth_config=replace(AuthConfig.from_env(),state_dir=str(tmp_path / "state")))
     with TestClient(app) as c:
         yield app,c
 

@@ -319,14 +319,14 @@ def _install(bundle, prefix, *, config_dir=Path('/etc/nginx'), unit_dir=Path('/e
     version = verified_once(bundle, verify_bundle)
     from control_contract import FROZEN, bootstrap_bytes, check_installed
     try:
-        replacements = check_installed(bundle, prefix, installing=True, authorization=authorization)['bootstrap_replacements']
+        replacements = check_installed(bundle, prefix, authorization=authorization)['bootstrap_replacements']
     except ValueError as exc:
         raise DeployError(str(exc)) from None
     build = version['build_id']
     if not re.fullmatch('[0-9a-f]{64}', build):
         raise DeployError('CONTROL_BUILD_INVALID')
     mount_xunjia.plan(config_dir,bundle/'deploy',backend=mount_xunjia.configured_backend(prefix,bundle),backup_root=prefix/'state/nginx-mount')
-    job_id = _record_recovery_job(prefix, build)
+    job_id = _checked_upgrade_job(prefix)
     root, runtime = prepare_runtime(bundle, prefix, build)
     from control_bootstrap import owner_identity
     _place_frozen_bootstrap(bundle, root, replacements, FROZEN, bootstrap_bytes)
@@ -357,7 +357,7 @@ def _install(bundle, prefix, *, config_dir=Path('/etc/nginx'), unit_dir=Path('/e
         raise
 
 
-def _record_recovery_job(prefix, build):
+def _checked_upgrade_job(prefix):
     """Bind this control installation to the running upgrade job's saved baseline, if any."""
     job_id = os.environ.get('XUNJIA_UPGRADE_JOB_ID', '')
     if job_id:
@@ -366,7 +366,6 @@ def _record_recovery_job(prefix, build):
         stage = prefix / 'state/upgrade/jobs' / job_id
         if stage.resolve() != stage or not (stage / 'baseline.json').is_file():
             raise DeployError('CONTROL_RECOVERY_BASELINE_REQUIRED')
-        atomic_json(stage / 'control-recovery.json', {'job_id': job_id, 'build_id': build})
     return job_id
 
 
@@ -616,9 +615,9 @@ def activate(bundle, prefix, root, runtime, build, config_dir, unit_dir, *, mode
         journal=root/'activation.json';record=json.loads(journal.read_text())
         atomic_json(journal,{**record,'nginx':route})
     try:
-        with mount_xunjia.rendered_snippets(config_dir,bundle/'deploy',backend,prefix/'state/nginx-mount') as snippets:
-            mounted = mount_xunjia.apply(config_dir, snippets, prefix / 'state/nginx-mount',
-                lambda operation: mount_xunjia.nginx_run(binary, config_dir / 'nginx.conf', operation), check, persist=persist)
+        mounted = mount_xunjia.apply(config_dir, bundle/'deploy', prefix/'state/nginx-mount',
+            lambda operation: mount_xunjia.nginx_run(binary,config_dir/'nginx.conf',operation),
+            check,persist=persist,backend=backend)
     except mount_xunjia.MountError as exc:
         raise DeployError(str(exc)) from exc
     return {'status': 'CONTROL_READY', 'build_id': build, 'nginx': mounted}

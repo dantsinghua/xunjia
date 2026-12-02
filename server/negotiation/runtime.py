@@ -84,8 +84,11 @@ class Inbox:
         return store.ingest(owner,tid,event_id=payload.get('event_id'),source_seq=payload.get('source_seq'),text=payload.get('text'),
                  trade_day=day,occurred_at=occurred,direction=direction,historical=bool(payload.get('historical') or envelope.get('transport_replay')),
                  native_id=native,kind=kind,target_event_id=payload.get('target_event_id'),reply=reply,
-                 manual_fence_id=envelope.get('manual_fence_id'),manual_fence_version=envelope.get('manual_fence_version',0),
-                 manual_outbound=True, intake_binding={'account_uid':binding.account_uid,'workbench_id':binding.workbench_id},
+                 # A native outbound message without a source command is chat history.
+                 # A human takeover is an explicit workspace operation.
+                 manual_fence_id=envelope.get('manual_fence_id') if direction=='in' else None,
+                 manual_fence_version=envelope.get('manual_fence_version',0) if direction=='in' else 0,
+                 manual_outbound=direction=='in', intake_binding={'account_uid':binding.account_uid,'workbench_id':binding.workbench_id},
                  intake_created_at=envelope.get('created_at',0))
 
     def _apply(self,binding,envelope):
@@ -133,7 +136,9 @@ class Inbox:
         for adapter in adapters:
             if getattr(adapter.binding,'channel','qidian')!='qidian':continue
             owner=adapter.binding.owner_user_id
-            try:items=adapter.poll(limit=50)
+            try:
+                if hasattr(adapter,'managed_claim') and not adapter.readiness_guard():continue
+                items=adapter.poll(limit=50)
             except Exception as exc:
                 self.service.diagnostics.record('inbox',owner=owner,code='TRANSPORT_POLL_FAILED',error=exc);continue
             for item in items:
@@ -261,12 +266,9 @@ class Dispatcher:
     def _uncertain(self,owner,wire,exc):
         self.commands.receipt(owner,wire['command_id'],account_uid=wire['account_uid'],peer_uid=wire['peer_id'],content_hash=wire['content_hash'],status='UNKNOWN',evidence='transport-uncertain:'+type(exc).__name__)
         self.service.diagnostics.record('dispatch',owner=owner,code='DELIVERY_UNCERTAIN',error=exc,entity=wire['command_id'])
-    def _compatible(self,wire):
-        # A newly wired host must explicitly advertise that it checks source
-        # watermarks. Old collectors may read V2 envelopes yet lack this check.
-        if getattr(self.transport,'supports_v22',False):return True
-        adapters=getattr(self.transport,'adapters',{})
-        adapter=adapters.get((wire['owner_user_id'],wire['account_uid'],wire['transport']))
+    def _collector_checks_watermark(self,wire):
+        # Only the selected account's advertised execution capability authorizes dispatch.
+        adapter=self.transport.adapters.get((wire['owner_user_id'],wire['account_uid'],wire['transport']))
         if adapter is None:return False
         catalog=adapter.catalog()
         return (catalog.get('account_uid')==wire['account_uid'] and
@@ -352,6 +354,8 @@ class Dispatcher:
             adapter=getattr(self.transport,'adapters',{}).get((owner,row['account_uid'],'oss'))
             if getattr(adapter,'transport_renewal_pending',False):
                 continue
+            if getattr(adapter,'managed_claim',False) and (not adapter.context_ready or not adapter.readiness_guard()):
+                continue
             claim=self.commands.claim(owner,cid)
             if claim is None:continue
             submitted+=1
@@ -359,7 +363,7 @@ class Dispatcher:
             except (InvalidFact,PermissionError,KeyError) as exc:
                 self._reconcile_unavailable(owner,cid,str(exc));continue
             try:
-                if not self._compatible(wire):
+                if not self._collector_checks_watermark(wire):
                     self.commands.receipt(owner,cid,account_uid=wire['account_uid'],peer_uid=wire['peer_id'],content_hash=wire['content_hash'],status='FAILED',evidence='collector-v22-capability-not-confirmed-before-submit')
                     continue
                 result=self.transport.send(wire) if self.commands.execution_permission(owner,cid) else self.transport.cancel(wire)

@@ -15,7 +15,6 @@ def analysis_reference_maps(context):
     if len(set(member_ids))!=len(member_ids):raise ValueError('Duplicate canonical member identity')
     rows=list(context.get('messages',[]))+list(context.get('correction_context',[]))
     for member in members:rows.extend(member.get('context',[]))
-    for history in context.get('history_results',[]):rows.extend(history.get('messages',[]))
     records={};message_ids=[]
     def add(identity):
         if isinstance(identity,str) and identity and identity not in message_ids:message_ids.append(identity)
@@ -118,9 +117,6 @@ def analysis_reference_metadata(value,context,*,encode,kind='result'):
             refs(row,'message_id','m');lists(row,'explicit_bond_members','p')
         if 'known_outbound_scopes' in result:result['known_outbound_scopes']=associations(result['known_outbound_scopes'],'m','p')
         if 'reference_gaps' in result:result['reference_gaps']=reference_gaps(result['reference_gaps'])
-        for row in result.get('history_results',[]):
-            refs(row,'member_id','p');lists(row,'message_ids','m')
-            for msg in row.get('messages',[]):message(msg)
         return result
     for key in ('scopes','unresolved'):
         if key in result:result[key]=associations(result[key],'m','p')

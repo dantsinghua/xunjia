@@ -1,12 +1,11 @@
 """Service-only decoded input archive for thirty-day download-cache retention."""
 from __future__ import annotations
-import json
 import math
 import re
 import time
 
 from relay.institution_directory import InstitutionDirectory as BaseInstitutionDirectory
-from relay.gateway_paths import CONTRACT, ORGANIZATION_PATH
+from relay.gateway_paths import CONTRACT
 from relay.protocol import ProtocolError, canonical, digest, token
 from .retention_cursor import ensure_singleton_cursor, singleton_page
 
@@ -24,59 +23,13 @@ class InstitutionDirectory(BaseInstitutionDirectory):
                     revision INTEGER NOT NULL, fingerprint TEXT NOT NULL)
             """)
 
-            error = db.execute("SELECT code FROM ip_directory_error WHERE kind='organization'").fetchone()
-            if error and not db.execute("SELECT 1 FROM ip_org_order LIMIT 1").fetchone():
-                self._restore_legacy_order(db, error["code"])
-
-    def _restore_legacy_order(self, db, error_code):
-        snapshot = db.execute("""
-            SELECT fingerprint, stamp FROM ip_snapshot
-            WHERE kind='organization' AND workbench='institution' AND account='organization'
-        """).fetchone()
-        # LEFT JOIN deliberately preserves a missing archive on the last applied
-        # input. An older error cannot establish the identity of that last input.
-        rows = db.execute("""
-            SELECT d.body FROM ip_input i LEFT JOIN ip_input_data d ON d.seq=i.seq
-            WHERE i.path=? AND i.state='APPLIED' ORDER BY i.seq DESC
-        """, (ORGANIZATION_PATH,))
-        restored_result = False
-        for index, row in enumerate(rows):
-            try:
-                message = json.loads(row["body"])
-                payload = message["payload"]
-                if (message.get("owner_user_id") != self.keys.owner_id or message.get("kind") != "manifest"
-                        or message.get("account_uid") != "organization" or payload.get("op") != "organization"
-                        or payload.get("contract") != CONTRACT):
-                    raise ValueError
-                source = token(message["workbench_id"])
-                stamp, revision = payload["updated_at"], payload["revision"]
-                if (type(stamp) not in (int, float) or not math.isfinite(stamp)
-                        or type(revision) is not int or not 1 <= revision <= 2**63 - 1):
-                    raise ValueError
-                fingerprint = digest(payload)
-            except (ValueError, TypeError, AttributeError, KeyError, ProtocolError):
-                if index == 0:
-                    break
-                continue
-            if index == 0:
-                if (payload.get("state") in ("ready", "empty")
-                        or self._error_code(payload) != error_code
-                        or snapshot and stamp < snapshot["stamp"]):
-                    break
-                slot = "result"
-                restored_result = True
-            elif snapshot and fingerprint == snapshot["fingerprint"]:
-                slot = "success"
-            else:
-                continue
-            db.execute("INSERT INTO ip_org_order VALUES(?,?,?,?,?)",
-                       (slot, source, stamp, revision, fingerprint))
-            if slot == "success" or snapshot is None:
-                break
-        if not restored_result:
-            # A durable marker avoids retrying an ambiguous historical inference.
-            # Only the 'success' and 'result' slots participate in ordering.
-            db.execute("INSERT INTO ip_org_order VALUES('legacy_checked','',0,0,'')")
+    def _organization_rows(self,db):
+        # Only the current signed ingestion path records the ordering proof.
+        snapshot=db.execute("""SELECT s.* FROM ip_snapshot s JOIN ip_org_order o ON o.slot='success'
+            AND o.fingerprint=s.fingerprint WHERE s.kind='organization'""").fetchone()
+        error=db.execute("""SELECT e.* FROM ip_directory_error e JOIN ip_org_order o ON o.slot='result'
+            WHERE e.kind='organization'""").fetchone()
+        return snapshot,error
 
     @staticmethod
     def _error_code(payload):
@@ -123,14 +76,8 @@ class InstitutionDirectory(BaseInstitutionDirectory):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             orders = {row["slot"]: row for row in db.execute("SELECT * FROM ip_org_order")}
-            # Older successful rows retain the source time but not the publisher ID.
-            previous = orders.get("success")
-            if previous is None:
-                previous = db.execute("""
-                    SELECT NULL AS source,stamp,revision,fingerprint FROM ip_snapshot
-                    WHERE kind='organization' AND workbench='institution' AND account='organization'
-                """).fetchone()
-            latest = self._advances(orders.get("result", previous), source, stamp, revision, fingerprint)
+            previous=orders.get("success")
+            latest=self._advances(orders.get("result"),source,stamp,revision,fingerprint)
             save_success = success and self._advances(previous, source, stamp, revision, fingerprint)
             if save_success:
                 db.execute("""

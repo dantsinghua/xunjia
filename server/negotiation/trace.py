@@ -2,13 +2,8 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
-from zoneinfo import ZoneInfo
-
-from .store import identity
-
-
-from .store import decoded_row
+from .store import decoded_row, identity, json_digest
+from .trace_timing import between, display, elapsed, native_time, stage_metrics, stamp as _trace_stamp
 
 
 def _trace_load_analyses(tx, thread, message_id, message):
@@ -72,40 +67,63 @@ def _trace_load_commands(tx, thread, owner, message, decisions):
     return commands
 
 
-def _trace_stamp(value):
-    return datetime.fromtimestamp(value, ZoneInfo('Asia/Shanghai')).isoformat() if value is not None else '未记录'
-
-
 def _trace_build_steps(message, message_id, analyses, replies, decisions, commands, audits):
     steps = []
+    reply_times = {}
+    receipts = {}
+    for audit in audits:
+        if audit['kind'] == 'native_receipt':
+            receipts[audit['audit_id']] = audit
+        elif audit['kind'] == 'reply_stage_result' and isinstance(audit['data'], dict):
+            reply_times[audit['entity_id']] = elapsed(audit['data'].get('elapsed_ms'))
 
-    def add(title, desc, at, **chips):
-        steps.append({'title': title, 'desc': desc, 'at': at, 'cost': '未记录', 'reached': True,
+    def add(title, desc, at, label=None, duration=None, **chips):
+        ms = elapsed(duration)
+        steps.append({'title': title, 'desc': desc, 'at': at, 'cost': display(ms), 'cost_label': label, 'cost_ms': ms, 'reached': True,
                       'chips': [{'k': '时间', 'v': _trace_stamp(at)}] + [{'k': k, 'v': str(v)} for k, v in chips.items() if v is not None]})
 
-    add('消息已落库', '原文及原生标识已写入服务端数据库；此节点不代表已分析或已回复。',
-        message['received_at'], message_id=message_id, event_id=message['event_id'],
+    native = native_time(message, commands)
+    add('消息已落库', '原生时间与服务端入库时间之差包含采集、中转和两端时钟差；历史补录也会计入。',
+        message['received_at'], '原生至入库', between(native, message['received_at']), message_id=message_id, event_id=message['event_id'],
         native_id=message['native_id'], source_seq=message['source_seq'])
     for a in analyses:
+        metrics = stage_metrics(a['result'].get('repair')) if isinstance(a['result'], dict) else {}
         add('分析记录', '持久化输入快照包含此消息；状态：' + a['state'], a['created_at'],
+            '建任务至提交', between(a['created_at'], a['committed_at']),
             analysis_id=a['analysis_id'], attempts=a['attempts'], committed_at=_trace_stamp(a['committed_at']),
-            result=json.dumps(a['result'], ensure_ascii=False))
+            result=json.dumps(a['result'], ensure_ascii=False), **{k:display(v) for k,v in metrics.items()})
     for reply in replies:
         add('回复任务', '此消息所属子会话、分析水位对应的回复任务；状态：' + reply['state'], reply['created_at'],
+            '最近一轮执行', reply_times.get(reply['job_id']),
             job_id=reply['job_id'], result=json.dumps(reply['result'], ensure_ascii=False))
     for d in decisions:
         add('决策记录', '关联同一子会话与分析水位的持久化决策；状态：' + d['state'], d['created_at'],
             decision_id=d['decision_id'], member_id=d['member_id'], result=json.dumps(d['result'], ensure_ascii=False))
     for c in commands:
+        claimed = c['result'].get('dispatch_claimed_at')
         add('发送命令', '持久化命令当前状态：' + c['state'] + '；排队或待回执不代表原生发送成功。',
-            c['created_at'], command_id=c['command_id'], kind=c['body'].get('kind'), text=c['body'].get('text'))
+            c['created_at'], '建单至领取', between(c['created_at'], claimed),
+            command_id=c['command_id'], kind=c['body'].get('kind'), text=c['body'].get('text'))
         for receipt in c['result'].get('receipts', []):
-            add('发送回执', '已保存原生执行证据；回执状态：' + receipt['status'],
-                c['sent_at'] if receipt['status'] == 'SENT' else None,
-                command_id=c['command_id'], native_id=receipt.get('native_id'), evidence=receipt.get('evidence'))
+            audit = receipts.get(json_digest([message['owner_id'], c['command_id'], receipt]))
+            # Older compact receipts may have been copied into audit by later reconciliation.
+            # Only the actual receive path writes the occurred_at key (possibly null).
+            recorded = audit['created_at'] if audit and 'occurred_at' in audit['data'] else None
+            start, label = (claimed, '领取至回执入账') if claimed is not None else (c['created_at'], '建单至回执入账')
+            native_sent = c['sent_at'] if receipt['status'] == 'SENT' and receipt.get('native_id') == c['native_id'] else None
+            add('发送回执', '服务端保存的回执状态：' + receipt['status'] + '。此间隔包含中转和确认；采集端原生执行时长未上报。',
+                recorded, label, between(start, recorded),
+                command_id=c['command_id'], native_id=receipt.get('native_id'), evidence=receipt.get('evidence'),
+                原生发送时间=_trace_stamp(native_sent) if native_sent is not None else None)
     for audit in audits:
-        add('审计记录', audit['kind'], audit['created_at'], audit_id=audit['audit_id'],
-            entity_id=audit['entity_id'], data=json.dumps(audit['data'], ensure_ascii=False))
+        data = audit['data']
+        measured = elapsed(data.get('elapsed_ms')) if isinstance(data, dict) else None
+        label = '执行实测' if measured is not None else None
+        metrics = stage_metrics(data)
+        if measured is None and metrics:
+            label, measured = metrics.popitem()
+        add('审计记录', audit['kind'], audit['created_at'], label, measured, audit_id=audit['audit_id'],
+            entity_id=audit['entity_id'], data=json.dumps(data, ensure_ascii=False), **{k:display(v) for k,v in metrics.items()})
     steps.sort(key=lambda s: (s['at'] is None, s['at'] if s['at'] is not None else 0))
     for step in steps:
         step.pop('at')
@@ -151,7 +169,7 @@ def message_trace(store, owner, message_id):
             'dirLabel': '发送' if message['direction'] == 'out' else '接收', 'steps': steps,
             'meta': [{'k': k, 'v': str(v)} for k, v in (
                 ('工作台', message['workbench_id']), ('账号', message['account_uid']), ('对手', message['peer_uid']),
-                ('线程', thread), ('原生时间', _trace_stamp(message['occurred_at'])), ('入库时间', _trace_stamp(message['received_at'])),
+                ('线程', thread), ('原生时间', _trace_stamp(native_time(message, commands))), ('入库时间', _trace_stamp(message['received_at'])),
                 ('历史消息', '是' if message['historical'] else '否'),
                 ('归属', '；'.join(s['bond_code'] + ' / ' + s['relation'] for s in scopes) or '尚无归属记录'))],
             'evidence': evidence}

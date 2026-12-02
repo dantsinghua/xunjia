@@ -269,7 +269,7 @@ def _prompt_reply_contract(context, stage, feedback, requested, peer_hint):
 
 def _prompt_analysis_first(context, stage):
     """First analysis pass: route by trusted program facts, never by model output."""
-    gaps=window_reference_gaps(context) if context.get('context_policy_revision')=='latest_quote_confirmation_v1' else {}
+    gaps=window_reference_gaps(context)
     if gaps:
         members={m['member_id']:m for m in context.get('members',[])}
         if set(gaps)==set(members) and all(m.get('our_side') in ('BUY','SELL') for m in members.values()):

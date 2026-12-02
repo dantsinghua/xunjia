@@ -16,7 +16,7 @@ def isolated_environment(monkeypatch):
 
 def app_for(tmp_path):
  return create_app(database_url='sqlite:///'+str(tmp_path/'business.db'),enable_background=False,
-  auth_config=AuthConfig(sso_secret='synthetic-s'*8,session_secret='synthetic-t'*8),
+  auth_config=AuthConfig(sso_secret='synthetic-s'*8,session_secret='synthetic-t'*8, state_dir=str(tmp_path / "state")),
   quote_control=QuoteControl(directory=tmp_path/'quote'))
 
 @pytest.mark.parametrize('key',['XUNJIA_TRANSPORT_CONFIG','XUNJIA_MQ_CONNECTION_CONFIG'])
@@ -54,7 +54,8 @@ def test_state_directory_uses_current_contract_only_and_does_not_start_consumers
  assert not (tmp_path/'state'/'institution-connection.json').exists()
 
 def test_current_runtime_import_graph_has_no_retired_factories():
- root=Path(__file__).resolve().parents[2]
+ import server
+ root = Path(server.__file__).resolve().parent.parent
  retired={'managed_mq','mq_settings','collector_selection','transport_config'}
  for name in ['app','institution_runtime','institution_selection','institution_settings']:
   tree=ast.parse((root/'server'/(name+'.py')).read_text(encoding='utf-8-sig'))

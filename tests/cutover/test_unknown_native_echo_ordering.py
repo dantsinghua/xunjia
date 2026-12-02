@@ -1,4 +1,5 @@
 """An unresolved native claim must not turn an unclassified echo into human input."""
+from tests.tls_material import ready_collector
 from copy import deepcopy
 import json
 from types import SimpleNamespace
@@ -21,17 +22,17 @@ def world(tmp_path,binding,loop,*,claim=True):
     gateway=Gateway()
     service=FileGatewayTransport(binding,gateway.client('up'),gateway.client('down'),
         tmp_path/'service.db',role='service',clock=lambda:clock[0])
-    collector=FileGatewayTransport(binding,gateway.client('down'),gateway.client('up'),
-        tmp_path/'collector.db',role='collector',clock=lambda:clock[0])
+    collector=ready_collector(FileGatewayTransport(binding,gateway.client('down'),gateway.client('up'),
+        tmp_path/'collector.db',role='collector',clock=lambda:clock[0]))
     ledger=ReceiverLedger(tmp_path/'receiver.db',binding,clock=lambda:clock[0])
     sends=[]
     def unknown(wire):
         sends.append(wire['command_id'])
         return {'status':'unknown','evidence':'synthetic-native-timeout-after-claim'}
     if claim:assert ledger.execute(command,unknown)['status']=='unknown'
-    bridge=CollectorBridge(ledger=ledger,adapters={'oss':collector},
+    bridge=ready_collector(CollectorBridge(ledger=ledger,adapters={'oss':collector},
         native_send=lambda _:pytest.fail('An UNKNOWN native claim cannot be resubmitted'),
-        native_reconcile=native.native_reconcile)
+        native_reconcile=native.native_reconcile))
     event={'event_id':'synthetic-late-echo','peer_id':command['peer_id'],'direction':'out',
         'text':command['text'],'ext_msg_id':late['ext_msg_id'],'occurred_at':clock[0]}
     return SimpleNamespace(clock=clock,store=native_store,bus=bus,native=native,command=command,

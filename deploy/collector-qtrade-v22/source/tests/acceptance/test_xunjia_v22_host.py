@@ -16,18 +16,25 @@ from qtrade_agent.models import Message, Session
 from qtrade_agent.store import Store
 from qtrade_agent.ossbox.xunjia_v22 import XunjiaV22Host
 from qtrade_agent.ossbox.institution import InstitutionCollectorHost, InstitutionAccountHost
+from server.file_gateway_transport import CollectorNotReady
 
 
 class Ledger:
     def __init__(self, order):
         self.order, self.pending = order, set()
+        self.frozen = {}
         self.clock = time.time
     def begin_inbound(self, event_id, peer_id):
         self.order.append(("begin", event_id))
         self.pending.add(event_id)
     def stage_out(self, data, seconds):
         self.order.append(("stage_out", data["event_id"]))
+        previous = self.frozen.setdefault(data['event_id'], deepcopy(data))
+        if previous != data:
+            raise ValueError('SYNTHETIC_NATIVE_FACT_CONFLICT')
         return "waiting"
+    def frozen_out(self, event_id):
+        return deepcopy(self.frozen[event_id])
     def permission(self, command):
         return not self.pending
 
@@ -64,22 +71,27 @@ class Bridge:
         self.ledger = Ledger(self.order)
         self.fail_publication = False
         self.runs = 0
+        self.receive_only_runs = 0
+        self.last_publication_errors = []
+        self.last_poll_at = None
         self.catalogs = 0
         self.contacts = []
-        self.adapters = {"oss": SimpleNamespace(publish_contacts=self.publish_contacts)}
+        self.adapters = {"oss": SimpleNamespace(publish_contacts=self.publish_contacts,
+            flush_events=lambda limit=50: None, flush_publications=lambda limit=50: None)}
     def publish_native(self, data, historical=False):
         self.order.append(("publish", data["event_id"]))
         if self.fail_publication:
             raise OSError("synthetic network unavailable")
         self.published.append(deepcopy(data))
         self.ledger.pending.discard(data["event_id"])
-    def receive_only(self, limit=50):
-        self.receives = getattr(self, 'receives', 0) + 1
-        return {'processed': 0, 'received': 0, 'receive_only': True, 'errors': []}
-
     def run_once(self):
         self.runs += 1
+        self.last_poll_at = self.ledger.clock()
         return {"processed": 0, "errors": []}
+    def receive_only(self):
+        self.receive_only_runs += 1
+        self.last_poll_at = self.ledger.clock()
+        return {'processed': 0, 'received': 0, 'errors': [], 'receive_only': True}
     def publish_capabilities(self):
         self.catalogs += 1
     def publish_contacts(self, payload):
@@ -89,7 +101,7 @@ class Bridge:
 def build(tmp_path, loop, *, legacy_disabled=lambda: True, bus_guard=True):
     binding = SimpleNamespace(owner_user_id="synthetic-owner", account_uid="synthetic-account", workbench_id="synthetic-workbench")
     bridge, port = Bridge(binding), Port(binding)
-    host = XunjiaV22Host(store=SimpleNamespace(outbox_seq_bounds=lambda: (0, 0)),
+    host = XunjiaV22Host(store=SimpleNamespace(outbox_seq_bounds=lambda: (0, 0), con=Store(str(tmp_path / "native-source.sqlite")).open().con),
         bus=SimpleNamespace(supports_xunjia_v22_guard=bus_guard), loop=loop, binding=binding,
         bridge=bridge, port=port, state_path=tmp_path / "host.sqlite3",
         legacy_inbox_disabled=legacy_disabled)
@@ -117,22 +129,22 @@ def test_host_defaults_to_guarded_native_send_and_start_is_single_worker(tmp_pat
         host, bridge, port = build(tmp_path, asyncio.get_running_loop())
         command = {"business_version": "2.2"}
         assert not host.permission(command)
-        assert bridge.native_send(command)["status"] == "failed"
+        with pytest.raises(CollectorNotReady, match="COLLECTOR_NOT_READY"):
+            bridge.native_send(command)
         assert port.calls == []
         await host.start()
         worker = host._worker
         await host.start()
         assert host._worker is worker
         try:
-            assert not host.permission(command)
-            host._flush_native()
             assert host.permission(command)
             assert bridge.native_send(command)["status"] == "unknown"
             assert port.calls == [command]
         finally:
             await host.stop()
         assert not host.permission(command)
-        assert bridge.native_send(command)["status"] == "failed"
+        with pytest.raises(CollectorNotReady, match="COLLECTOR_NOT_READY"):
+            bridge.native_send(command)
         assert port.calls == [command]
     asyncio.run(run())
 
@@ -141,8 +153,7 @@ def test_host_defaults_to_guarded_native_send_and_start_is_single_worker(tmp_pat
 def test_default_native_send_still_rechecks_execution_barriers(tmp_path, barrier):
     async def run():
         host, bridge, port = build(tmp_path, asyncio.get_running_loop())
-        host._active = True
-        host._flush_native()  # Exercise guards without starting a background worker.
+        host._active = True  # Exercise guards without starting a background worker.
         if barrier == "intake":
             host._intake_ok = False
         elif barrier == "legacy":
@@ -150,7 +161,11 @@ def test_default_native_send_still_rechecks_execution_barriers(tmp_path, barrier
         else:
             host.ledger.pending.add("synthetic-unpublished-inbound")
         assert not host.permission({"business_version": "2.2"})
-        assert bridge.native_send({"business_version": "2.2"})["status"] == "failed"
+        if barrier in ("intake", "legacy"):
+            with pytest.raises(CollectorNotReady, match="COLLECTOR_NOT_READY"):
+                bridge.native_send({"business_version": "2.2"})
+        else:
+            assert bridge.native_send({"business_version": "2.2"})["status"] == "failed"
         assert port.calls == []
     asyncio.run(run())
 
@@ -201,9 +216,12 @@ def test_restart_replays_unpublished_native_events_without_resending(tmp_path):
         host, bridge, port = build(tmp_path, asyncio.get_running_loop())
         bridge.fail_publication = True
         observe(host)
-        # Native publication failure is reported, and the downlink tick still runs.
         result = await host.run_once()
-        assert "NATIVE_FLUSH_FAILED:OSError" in result["errors"] and bridge.runs == 0 and bridge.receives == 1 and result["receive_only"] is True
+        assert result['receive_only'] is True and result['processed'] == 0
+        assert bridge.receive_only_runs == 1 and bridge.runs == 0
+        assert bridge.published == [] and port.calls == []
+        with host._db() as db:
+            assert db.execute('SELECT COUNT(*) FROM host_event WHERE published=0').fetchone()[0] == 1
         restarted, second, next_port = build(tmp_path, asyncio.get_running_loop())
         await restarted.run_once()
         await restarted.run_once()
@@ -226,6 +244,7 @@ def test_host_never_accepts_old_business_commands_or_another_account_event(tmp_p
 @pytest.mark.parametrize("version", ["1", "2.2", "future-version"])
 def test_current_institution_start_owns_real_native_core_for_any_retired_version(tmp_path, monkeypatch, version):
     from relay.gateway_paths import InstitutionKeys, CONTRACT
+    from qtrade_agent.bus.bus import Bus
     from relay.file_gateway import GatewayAuth
     monkeypatch.setenv("XUNJIA_COLLECTOR_VERSION", version)
     async def run():
@@ -239,7 +258,7 @@ def test_current_institution_start_owns_real_native_core_for_any_retired_version
                 loop.call_soon_threadsafe(uploaded.set)
             def pending(self): return 0
         settings = SimpleNamespace(workbench_id="synthetic-workbench", view=lambda: {"workbench_name":"desk"}, saved=lambda:None)
-        host = InstitutionCollectorHost(store=store, bus=SimpleNamespace(supports_xunjia_v22_guard=True),
+        host = InstitutionCollectorHost(store=store, bus=Bus(store=store, events=None, adapters={}, cfg=None),
             loop=loop, keys=InstitutionKeys.from_auth(GatewayAuth("synthetic", b"0123456789abcdef")),
             config={"workbench_name":"desk", "contract":CONTRACT}, settings=settings, data_dir=tmp_path,
             legacy_inbox_disabled=lambda:True, friends_provider=lambda _:[],
@@ -308,12 +327,13 @@ def test_active_native_core_runs_guarded_worker_without_owning_directory_publica
         bridge.run_once = tick
         await host.run_once()
         assert bridge.catalogs == 0
+        assert bridge.runs == 0 and bridge.receive_only_runs == 1
         assert callable(port.execution_permission)
         processed.clear()
         await host.start()
         try:
             await asyncio.wait_for(processed.wait(), timeout=2)
-            assert bridge.catalogs == 0 and bridge.runs >= 2
+            assert bridge.catalogs == 0 and bridge.runs >= 1
             assert host.permission({"business_version": "2.2"})
             host.ledger.pending.add("synthetic-unpublished-inbound")
             assert not host.permission({"business_version": "2.2"})

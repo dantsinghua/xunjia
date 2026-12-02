@@ -11,7 +11,7 @@ from tests.cutover.test_session_reset_service import reset_case, B  # noqa: F401
 
 def test_quarantine_listing_never_sends_the_raw_envelope_or_source_token(tmp_path):
     app = create_app(database_url='sqlite:///' + str(tmp_path / 'q.db'), enable_background=False,
-                     auth_config=AuthConfig(sso_secret='s', session_secret='t' * 40))
+                     auth_config=AuthConfig(sso_secret='s', session_secret='t' * 40, state_dir=str(tmp_path / "state")))
     with TestClient(app) as client:
         store = app.state.repository
         binding = SimpleNamespace(workbench_id='wb', account_uid='acct')

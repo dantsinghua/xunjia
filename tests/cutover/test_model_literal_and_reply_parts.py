@@ -8,15 +8,15 @@ import pytest
 
 from dify.negotiation_v22 import node_code
 from dify.negotiation_v22.cases import reference_snapshot
-from test_production_flow import OWNER, desk, raw
-from test_acceptance_contract import current, observation, parser, setup_groups
-from test_model_wire_adapter import sample, paired, SyntheticDify, feedback_context
-from test_reply_text_repair import response as legacy_reply
-from test_reply_text_repair import reply_case, run as run_reply, replies, unchanged_facts
+from tests.cutover.test_production_flow import OWNER, desk, raw
+from tests.cutover.test_acceptance_contract import current, observation, parser, setup_groups
+from tests.cutover.test_model_wire_adapter import sample, paired, SyntheticDify, feedback_context
+from tests.cutover.test_reply_text_repair import response as legacy_reply
+from tests.cutover.test_reply_text_repair import reply_case, run as run_reply, replies, unchanged_facts
 from server.negotiation.reply_render import public_information
 from server.negotiation.prices import InvalidFact
-from test_dify_output_contract_recovery import http_error
-from test_rendered_reply_plan_revision import context as reply_context, public_record
+from tests.cutover.test_dify_output_contract_recovery import http_error
+from tests.cutover.test_rendered_reply_plan_revision import context as reply_context, public_record
 
 
 def literal_sample(literal):
@@ -36,13 +36,14 @@ def literal_sample(literal):
     ({'basis': '中债估值', 'operation': '加', 'bp': '5.00'}, {'kind': 'YIELD', 'value': '5.00', 'notation': 'CHINABOND_BP'}),
     ({'basis': '中债估值', 'operation': '减', 'bp': '5'}, {'kind': 'YIELD', 'value': '-5', 'notation': 'CHINABOND_BP'}),
 ])
-def test_literal_price_is_an_exact_field_alias_and_sign_mapping(literal, expected):
+def test_retired_literal_price_is_an_exact_field_alias_and_sign_mapping(literal, expected):
     context, canonical, wire = literal_sample(literal)
     before = deepcopy((context, wire))
-    result = node_code.decode_stage_result(wire, context, 'analysis')
-    canonical['observations'][0]['changes']['price'] = expected
-    assert result == canonical
-    assert (context, wire) == before
+    before=deepcopy(wire)
+    decoded=node_code.decode_stage_result(wire, context, 'analysis')
+    assert len(decoded['observations'])==len(before['observations'])
+    assert all(row.get('validation_error') and 'changes' not in row for row in decoded['observations'])
+    assert wire==before
 
 
 @pytest.mark.parametrize('literal', [
@@ -61,12 +62,13 @@ def test_literal_price_is_an_exact_field_alias_and_sign_mapping(literal, expecte
     {'basis': '净价', 'value': '99.32', 'notation': 'ABSOLUTE'},
     {'basis': '收益率', 'value': '3.10', 'computed_yield': '3.10', 'calculation_ref': 'model-created'},
 ])
-def test_invalid_literal_shape_is_rejected_without_dropping_its_valid_sibling(literal):
+def test_retired_invalid_literal_shape_is_rejected_without_dropping_its_valid_sibling(literal):
     context, canonical, wire = literal_sample(literal)
-    result = node_code.decode_stage_result(wire, context, 'analysis')
-    assert len(result['observations']) == 2
-    assert result['observations'][0].get('validation_error')
-    assert result['observations'][1] == canonical['observations'][1]
+    before=deepcopy(wire)
+    decoded=node_code.decode_stage_result(wire, context, 'analysis')
+    assert len(decoded['observations'])==len(before['observations'])
+    assert all(row.get('validation_error') and 'changes' not in row for row in decoded['observations'])
+    assert wire==before
 
 
 @pytest.mark.parametrize('operation,side,case_id,expected', [
@@ -80,9 +82,11 @@ def test_generated_code_literal_bp_flows_through_the_real_engine_valuation(desk,
     canonical = parser(lambda _snapshot, message: [observation(peer, message, price=expected,
         side=side, volume='1000', segment=message['text'], assertion='QUOTE')])
     def model(context):
-        wire = paired(canonical(context))
-        wire['observations'][0]['fields'][0]['value'] = {'basis': '中债估值', 'operation': operation, 'bp': '5'}
-        return wire
+        from tests.model_wire_support import current_slots
+        value=canonical(context)
+        raw=value['observations'][0]['changes']['price']
+        raw.update(kind='YIELD',notation='CHINABOND_BP',value=('-' if operation=='减' else '')+'5')
+        return current_slots(context,value)
     endpoint = SyntheticDify('analysis', model)
     flows.analyze = endpoint.client.call
     result = app.state.negotiation_engine.analyze_thread(OWNER, peer['thread_id'], force=True)
@@ -96,7 +100,7 @@ def parts_response(information, negotiation, *, kind='REPLY'):
     proposal = {'kind': kind, 'information_text': information, 'negotiation_text': negotiation}
     if kind == 'REPLY': proposal['our_price'] = {'kind': 'YIELD', 'value': '3.19'}
     return {'schema_version': '2.2', 'action': 'SEND', 'proposal': proposal,
-            'trader_view': {'reason': 'Synthetic unchanged decision'}, 'tool_requests': [], 'history_requests': []}
+            'trader_view': {'reason': 'Synthetic unchanged decision'}, 'tool_requests': []}
 
 
 @pytest.mark.parametrize('information,negotiation,kind', [
@@ -193,7 +197,8 @@ def test_new_literal_price_is_final_only_but_old_typed_request_rounds_are_unchan
                if phase == 'tool' else [{'member_id': 'a', 'message_ids': ['old']}])
     canonical[field] = deepcopy(request)
     wire[field] = deepcopy(request)
-    assert node_code.decode_stage_result(deepcopy(canonical), context, 'analysis') == canonical
+    with pytest.raises(ValueError,match='Tool requests|Private model history'):
+        node_code.decode_stage_result(canonical,context,'analysis')
     with pytest.raises((ValueError, TypeError, KeyError)):
         node_code.decode_stage_result(wire, context, 'analysis')
 
@@ -208,8 +213,7 @@ def test_new_literal_price_does_not_translate_inside_a_repair_or_legacy_canonica
     context.pop('validation_feedback')
     original['observations'][0]['changes']['price'] = literal
     legacy = node_code.decode_stage_result(original, context, 'analysis')
-    assert legacy == node_code.validate_result(original, context, 'analysis')
-    assert legacy['observations'][0]['changes']['price'] == literal, 'Only the declared paired new shape may be decoded'
+    assert all(row.get('validation_error') and 'changes' not in row for row in legacy['observations'])
 
 
 @pytest.mark.parametrize('style', ['literal_wrong_operation', 'legacy_wrong_sign', 'legacy_precomputed'])

@@ -158,7 +158,7 @@ def test_invalid_credential_symlink_only_disables_quote_component(tmp_path, monk
     monkeypatch.setenv('QB_CONFIG_DIR', str(link))
     monkeypatch.setenv('XUNJIA_QT_CONFIG', str(tmp_path / 'qt.json'))
     app = create_app(database_url='sqlite:///' + str(tmp_path / 'business.db'),
-        enable_background=False, auth_config=AuthConfig(sso_secret='synthetic', session_secret='s' * 40))
+        enable_background=False, auth_config=AuthConfig(sso_secret='synthetic', session_secret='s' * 40, state_dir=str(tmp_path / "state")))
     with TestClient(app) as client:
         assert client.get('/api/health/ready').status_code == 200
         token = app.state.auth.issue_token(AuthUser('review', 'Review'))

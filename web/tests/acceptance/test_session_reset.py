@@ -161,6 +161,7 @@ def test_real_browser_api_and_signed_local_gateway_handshake_reach_same_complete
     bridge=CollectorBridge(ledger=receiver,adapters={'oss':collector},
         native_send=lambda _:pytest.fail('No native text may be sent by a session reset'),
         native_reconcile=lambda _:None,native_quiescent=lambda:True)
+    bridge.readiness_guard = collector.readiness_guard
     bridge.publish_capabilities()
     listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen(128)
     backend='http://127.0.0.1:'+str(listener.getsockname()[1])

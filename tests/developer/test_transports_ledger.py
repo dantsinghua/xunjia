@@ -6,7 +6,7 @@ from relay.protocol import Binding, ProtocolError
 
 B=Binding('owner-a','account-a','workbench-a',b's'*32,b'h'*32)
 def command(**changes):
-    return dict(command_id='cmd-1',owner_user_id=B.owner_user_id,account_uid=B.account_uid,workbench_id=B.workbench_id,peer_id='peer-a',content_hash='a'*64,control_version=1,expires_at=200,text='合成正文',transport='oss',**changes)
+    return dict(account_epoch=0, source_watermark=0, business_version='2.2', kind='send_text', op='send_text', command_id='cmd-1',owner_user_id=B.owner_user_id,account_uid=B.account_uid,workbench_id=B.workbench_id,peer_id='peer-a',content_hash='a'*64,control_version=1,expires_at=200,text='合成正文',transport='oss',**changes)
 
 def test_cross_transport_concurrency_claims_once_and_persists(tmp_path):
     calls=[];path=tmp_path/'receiver.db'

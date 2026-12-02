@@ -10,7 +10,7 @@ import pytest
 from dify.negotiation_v22 import prompts, node_code
 from dify.negotiation_v22.build import build
 from server.negotiation.chatflow import ChatflowClient, FlowUnavailable, _http_failure
-from test_dynamic_negotiation_impl import dynamic_context
+from tests.developer.test_dynamic_negotiation_impl import dynamic_context
 
 
 REASONS={

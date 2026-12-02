@@ -2,7 +2,9 @@
 import { ssoSign } from "./md5.ts"
 
 export interface SsoProof { userName: string; nickName: string; ts: string; sign: string }
-const KEYS = ["userId", "user_id", "userName", "user_name", "nickName", "nick_name", "ts", "timestamp", "sign", "md5", "sig", "token", "secret"]
+const FIELDS = ["userName", "nickName", "ts", "sign"] as const
+// Erase unrecognized credential hints as well; a malformed portal link must never resume a prior login.
+const ERASE = [...FIELDS, "userId", "user_id", "user_name", "nick_name", "timestamp", "md5", "sig", "token", "secret"]
 
 export function createSsoProof(userName: string, nickName: string, secret: string): SsoProof {
   const uid = userName.trim(), name = nickName.trim()
@@ -18,17 +20,14 @@ export function consumeSsoLocation(loc: Pick<Location, "pathname" | "search" | "
   const split = loc.hash.indexOf("?")
   const hashPath = split < 0 ? loc.hash : loc.hash.slice(0, split)
   const hashQuery = new URLSearchParams(split < 0 ? "" : loc.hash.slice(split + 1))
-  const present = KEYS.some(k => query.has(k) || hashQuery.has(k))
+  const present = ERASE.some(k => query.has(k) || hashQuery.has(k))
   if (!present) return { present: false, proof: null }
-  const read = (...keys: string[]) => {
-    for (const k of keys) { const v = query.get(k) ?? hashQuery.get(k); if (v) return v.trim() }
-    return ""
-  }
-  const legacy = read("userId", "user_id"), user = read("userName", "user_name")
-  const userName = legacy || user
-  const nickName = read("nickName", "nick_name") || (legacy ? user : "")
-  const ts = read("ts", "timestamp"), sign = read("sign", "md5", "sig", "token")
-  for (const k of KEYS) { query.delete(k); hashQuery.delete(k) }
+  const [source, other] = query.has("userName") ? [query, hashQuery] : [hashQuery, query]
+  const values = FIELDS.map(k => source.get(k)?.trim() ?? "")
+  const valid = FIELDS.every((k, i) => values[i] && source.getAll(k).length === 1 && !other.has(k))
+    && !ERASE.slice(FIELDS.length).some(k => source.has(k) || other.has(k))
+  for (const k of ERASE) { query.delete(k); hashQuery.delete(k) }
   hist.replaceState(null, "", loc.pathname + (query.size ? "?" + query.toString() : "") + hashPath + (hashQuery.size ? "?" + hashQuery.toString() : ""))
-  return { present, proof: userName && nickName && ts && sign ? { userName, nickName, ts, sign } : null }
+  const [userName, nickName, ts, sign] = values
+  return { present, proof: valid ? { userName, nickName, ts, sign } : null }
 }

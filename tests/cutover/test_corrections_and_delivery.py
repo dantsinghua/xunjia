@@ -5,7 +5,7 @@ from server.negotiation.reply_render import render_reply_plan
 
 import pytest
 
-from test_production_flow import NOW, OWNER, confirm, desk, draft, item, raw
+from tests.cutover.test_production_flow import NOW, OWNER, confirm, desk, draft, item, raw
 from test_acceptance_contract import current, observation, parser, setup_groups
 from tests.negotiation_support import store_group
 

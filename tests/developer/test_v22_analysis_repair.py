@@ -19,7 +19,7 @@ def desk(tmp_path):
     clock = [1792202400.0]
     flows = SimpleNamespace(analyze=lambda context: None, decide=lambda context: None)
     app = create_app(submission_guard=lambda _owner: None, database_url='sqlite:///' + str(tmp_path / 'repair.db'),
-        enable_background=False, auth_config=AuthConfig(clock=lambda: clock[0]), chatflows=flows)
+        enable_background=False, auth_config=AuthConfig(clock=lambda: clock[0], state_dir=str(tmp_path / "state")), chatflows=flows)
     store = app.state.repository
     store.bind_account(OWNER,'synthetic-account','synthetic-repair-workbench',transport='oss')
     members = {}

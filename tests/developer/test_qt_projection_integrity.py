@@ -1,4 +1,5 @@
 """报价簿按业务事件重放；列表页、深页选择与最优价遵循同一归属。"""
+from tests.market_source_support import public_book, qt_book
 from datetime import datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -26,8 +27,8 @@ def event(op='H', seq_time='10:10:10', **extra):
 def market(b):
     public = dict(code='B1.SH', name='sample', flowId=3, bondUniCode='32', clearing='+0',
                   ob='2.10', issuerRating='AA', bondRating='AAA', term='3Y', tags=['绿色债'])
-    return MarketService(SimpleNamespace(market_overlays=lambda _: ({},{})), qt_provider=b,
-                         rows_provider=lambda *_: [public])
+    return MarketService(SimpleNamespace(market_overlays=lambda _: ({},{})), qt_provider=qt_book(b),
+                         public_source=public_book(lambda *_: [public]))
 
 
 @pytest.mark.parametrize('operation', ['S','Z'])

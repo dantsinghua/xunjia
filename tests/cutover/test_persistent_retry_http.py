@@ -12,7 +12,7 @@ from server.negotiation.prices import Price
 from server.negotiation.reply_render import render_reply_plan
 from server.negotiation.service import Inquiry
 from test_chatflow_redirect_security import server
-from test_production_flow import OWNER, desk, raw
+from tests.cutover.test_production_flow import OWNER, desk, raw
 from test_acceptance_contract import current, setup_groups
 
 

@@ -88,7 +88,7 @@ def test_monitor_export_http_errors_are_explicit(tmp_path):
     from server.auth import AuthConfig, AuthUser
 
     app = create_app(database_url="sqlite:///" + str(tmp_path / "export.db"),
-                     auth_config=AuthConfig("synthetic", "s" * 32), enable_background=False)
+                     auth_config=AuthConfig("synthetic", "s" * 32, state_dir=str(tmp_path / "state")), enable_background=False)
     token = app.state.auth.issue_token(AuthUser("export-qa", "QA"))
     headers = {"Authorization": "Bearer " + token}
     with TestClient(app) as client:

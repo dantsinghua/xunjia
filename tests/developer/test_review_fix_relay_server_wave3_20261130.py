@@ -175,8 +175,51 @@ def test_directory_put_sequences_match_pre_refactor_golden(tmp_path):
             if canonical(run_put(spec, tmp_path / str(index))) != canonical(expected)] == []
 
 
-def test_upgrade_status_matches_pre_refactor_golden(tmp_path):
-    entries = golden()['status']
+def current_status_golden(entries):
+    """只变更已核准的诊断权限、投递证据和任务状态，保留原黄金数据。"""
+    prepared, messages, pending_messages = [], {}, []
+    for spec, original in entries:
+        status = decode(original['result']) if 'result' in original else None
+        prepared.append((spec, original, status))
+        if status is None:
+            continue
+        # The frozen response recorded the former official hour; preserve every other schedule field.
+        if 'schedule' in status:
+            assert status['schedule']['time'] == '00:00' and status['schedule']['timezone'] == 'Asia/Shanghai'
+            status['schedule']['time'] = '19:00'
+        job = status['job']
+        observer = status['can_operate']
+        status['can_read_diagnostics'] = False
+        if not job:
+            continue
+        saved = next(item for item in spec['jobs'] if item['id'] == job['id'])
+        status['can_read_diagnostics'] = observer or (
+            status.get('config_error') == 'UPGRADE_CHANNEL_UNAVAILABLE' and saved['owner'] == spec['owner'])
+        settings = spec['settings']
+        if 'log_delivery:' + job['id'] in settings:
+            status['log_delivery'] = {'state': 'unknown', 'code': 'PREVIOUS_LOG_CONTENT_UNCONFIRMED'}
+
+        # 任务状态直接来自台账。恢复中的专用提示仍沿用原断言。
+        manual = settings.get('recovery:' + job['id'], {}).get('manual_request', {})
+        key = (saved['state'], saved['code'], observer)
+        if job['state'] == saved['state']:
+            if manual.get('state') not in ('pending', 'running'):
+                assert messages.setdefault(key, job['message']) == job['message']
+            continue
+        assert job['state'] == 'unknown' and saved['state'] in ('queued', 'downloading', 'verifying', 'installing')
+        job['state'] = saved['state']
+        if manual.get('state') not in ('pending', 'running'):
+            pending_messages.append((job, key))
+
+    # 同一台账状态、原因和查看权限的文案，由原黄金样本互相作证。
+    for job, key in pending_messages:
+        job['message'] = messages[key]
+    return [(spec, {'result': encode(status)} if status is not None else original)
+            for spec, original, status in prepared]
+
+
+def test_upgrade_status_matches_reviewed_current_contract(tmp_path):
+    entries = current_status_golden(golden()['status'])
     assert len(entries) > 1000
     assert [index for index, (spec, expected) in enumerate(entries)
             if canonical(run_status(spec, tmp_path / str(index))) != canonical(expected)] == []

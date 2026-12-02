@@ -101,7 +101,7 @@ def test_receipt_fifo_unknown_guard_remains_unchanged(tmp_path):
     with pytest.raises(FileGatewayError):
         channel.publish_contacts(document('contacts', now[0]))
     wire.lose_upload = False
-    command = dict(command_id='receipt-command', owner_user_id=B.owner_user_id,
+    command = dict(account_epoch=0, source_watermark=0, business_version='2.2', kind='send_text', op='send_text', command_id='receipt-command', owner_user_id=B.owner_user_id,
                    account_uid=B.account_uid, workbench_id=B.workbench_id, peer_id='peer',
                    content_hash='a' * 64, control_version=1, expires_at=200,
                    text='Synthetic test only', transport='oss')

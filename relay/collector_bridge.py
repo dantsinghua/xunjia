@@ -8,12 +8,12 @@ from __future__ import annotations
 import math
 
 from relay.protocol import (
-    Codec, EnvelopeNotReady, EnvelopeRejected, ProtocolError, digest, result, token, validate_command,
+    Codec, EnvelopeNotReady, EnvelopeRejected, ProtocolError, digest, token,
 )
 from server.receiver_ledger import ReceiverLedger
 from server.transports import TransportUnavailable
 from server.file_gateway_transport import (
-    FileGatewayTransport, publication_network_error, CollectorNotReady, require_collector_ready,
+    publication_network_error, CollectorNotReady, require_collector_ready,
 )
 
 DOWNLINK_ORDER = {'session_reset': -1, 'cancel': 0, 'query': 1, 'command': 2}
@@ -21,60 +21,44 @@ DOWNLINK_ORDER = {'session_reset': -1, 'cancel': 0, 'query': 1, 'command': 2}
 
 class CollectorBridge:
     def __init__(self, *, ledger: ReceiverLedger, adapters: dict, native_send,
-                 native_reconcile, primary_transport: str | None = None, object_store=None,
+                 native_reconcile,
                  echo_wait_seconds=5, native_verification_budget=5, native_quiescent=None):
-        if object_store is not None:
-            raise TransportUnavailable('DIRECT_OSS_RETIRED_USE_FILE_GATEWAY')
         if not (0 < echo_wait_seconds <= 5 and echo_wait_seconds <= native_verification_budget):
             raise ValueError('echo等待须为正数且不超过5秒及native验证预算')
         self.echo_wait_seconds=echo_wait_seconds
-        if primary_transport is not None and (primary_transport not in adapters or primary_transport not in ('oss',)):
-            raise TransportUnavailable('NOT_CONFIGURED: COLLECTOR_PRIMARY_TRANSPORT')
-        self.ledger, self.binding, self.adapters = ledger, ledger.binding, adapters
-        self.native_send, self.native_reconcile = native_send, native_reconcile
-        self.native_quiescent = native_quiescent
-        self.readiness_guard = None
-        # The construction hint is accepted for existing schedulers only. Native
-        # events always use every configured uplink; command.transport selects replies.
-        self.last_publication_errors = []
-        self.last_poll_at = None
-        self.codec = Codec(self.binding, clock=ledger.clock)
-        for route,adapter in adapters.items():
-            if route not in ('oss',) or adapter.binding != self.binding:
-                raise ProtocolError('采集桥通道与固定绑定不匹配')
-            if route == 'oss' and not getattr(adapter,'polls_downlink',False):
-                raise TransportUnavailable('DIRECT_OSS_RETIRED_USE_FILE_GATEWAY')
-        paths={adapter.store.path.resolve() for adapter in adapters.values()}
-        if not adapters or len(paths)!=1:raise ProtocolError('采集上行必须使用同一持久事件账本')
-        adapter = adapters.get('oss')
-        if isinstance(adapter, FileGatewayTransport) and adapter.role == 'collector':
-            ledger.control_gate = adapter.store.execution_gate
+        if set(adapters)!={'oss'}:
+            raise ProtocolError('采集桥只允许唯一的文件网关')
+        adapter=adapters['oss']
+        if adapter.binding != ledger.binding or adapter.role != 'collector' or not adapter.polls_downlink:
+            raise ProtocolError('采集桥通道与固定绑定不匹配')
+        self.ledger,self.binding,self.adapters=ledger,ledger.binding,adapters
+        self.native_send,self.native_reconcile=native_send,native_reconcile
+        self.native_quiescent=native_quiescent
+        # Only the licensed account host can open native execution.
+        self.readiness_guard=lambda:False
+        self.last_publication_errors=[]
+        self.last_poll_at=None
+        self.codec=Codec(self.binding,clock=ledger.clock)
+        self.ledger.control_gate=adapter.store.execution_gate
 
     def _require_ready(self):
         require_collector_ready(self.readiness_guard)
 
     def _oss_inputs(self, limit, errors):
-        if 'oss' not in self.adapters:return []
         adapter=self.adapters['oss']
-        if getattr(adapter,'polls_downlink',False):
-            if getattr(adapter,'role',None)!='collector':
-                errors.append('FILE_GATEWAY_COLLECTOR_ROLE_REQUIRED');return []
-            try:
-                self._require_ready()
-                rows=(adapter.poll(limit=limit,control_intake=True) if isinstance(adapter,FileGatewayTransport)
-                      else adapter.poll(limit=limit))
-                self._require_ready()
-            except CollectorNotReady:
-                raise
-            except EnvelopeNotReady:
-                errors.append('ENVELOPE_TIME_AHEAD');return []
-            except Exception:
-                errors.append('FILE_GATEWAY_DOWNLINK_UNAVAILABLE');return []
-            self.last_poll_at=self.ledger.clock()
-            if getattr(adapter, 'background_errors', None):
-                errors.append('FILE_GATEWAY_BACKGROUND_PENDING')
-            return [(row['envelope'],'file-gateway:'+row['source_token'],digest(row['envelope']),adapter,row['source_token']) for row in rows]
-        raise TransportUnavailable('DIRECT_OSS_RETIRED_USE_FILE_GATEWAY')
+        try:
+            self._require_ready()
+            rows=adapter.poll(limit=limit,control_intake=True)
+            self._require_ready()
+        except CollectorNotReady:raise
+        except EnvelopeNotReady:
+            errors.append('ENVELOPE_TIME_AHEAD');return []
+        except Exception:
+            errors.append('FILE_GATEWAY_DOWNLINK_UNAVAILABLE');return []
+        self.last_poll_at=self.ledger.clock()
+        if adapter.background_errors:
+            errors.append('FILE_GATEWAY_BACKGROUND_PENDING')
+        return [(row['envelope'],'file-gateway:'+row['source_token'],digest(row['envelope']),adapter,row['source_token']) for row in rows]
 
     def receive_only(self, limit=50):
         """Intake while the host cannot establish its native safety barriers."""
@@ -119,7 +103,7 @@ class CollectorBridge:
         inputs=self._oss_inputs(limit,errors)
         for item in sorted(inputs,key=lambda item:DOWNLINK_ORDER.get(item[0].get('kind'),3)):
             env,source,fingerprint,adapter,source_token=item
-            ack=(lambda:adapter.ack(source_token)) if adapter else (lambda:None)
+            ack=lambda:adapter.ack(source_token)
             try:
                 if self._handle_input(env,source,fingerprint,ack,errors):
                     progress['processed']+=1
@@ -129,7 +113,7 @@ class CollectorBridge:
                 # Authenticated but ahead of the local clock: keep the source for a later tick.
                 errors.append('ENVELOPE_TIME_AHEAD')
             except ProtocolError:
-                self._reject_input(env,source,fingerprint,ack,errors)
+                self._reject_input(source,fingerprint,ack,errors)
             except Exception:
                 errors.append('COMMAND_OR_RECEIPT_PERSISTENCE_UNAVAILABLE')
         self._flush_uplinks(limit, errors)
@@ -205,33 +189,11 @@ class CollectorBridge:
         self._ready(ack)
         return True
 
-    def _reject_input(self, env, source, fingerprint, ack, errors):
-        try:
-            self._ready(self._reject_unroutable,env)
-        except CollectorNotReady:
-            raise
-        except Exception:
-            # Keep the input until its failure receipt is durable.
-            errors.append('COMMAND_OR_RECEIPT_PERSISTENCE_UNAVAILABLE')
-            return
+    def _reject_input(self,source,fingerprint,ack,errors):
+        # Invalid input is quarantined as received; it grants no reply or execution route.
         self._ready(self.ledger.mark_source,source,fingerprint,reason='command-validation-rejected')
         self._ready(ack)
         errors.append('COMMAND_VALIDATION_REJECTED')
-
-    def _reject_unroutable(self, env):
-        """A command naming a retired reply route was never executed: report it failed on the live route."""
-        command=env.get('payload') if isinstance(env,dict) else None
-        if env.get('kind')!='command' or not isinstance(command,dict) or command.get('transport') in self.adapters:
-            return
-        route=next(iter(self.adapters))
-        routed={**command,'transport':route}
-        try:
-            validate_command(routed,self.binding)
-            if any(env.get(key)!=routed.get(key) for key in ('command_id','peer_id','content_hash','control_version')):
-                return
-        except ProtocolError:
-            return
-        self.adapters[route].queue_receipt(routed,result(routed,'failed','collector-reply-transport-unavailable'))
 
     def _flush_uplinks(self, limit, errors):
         for adapter in self.adapters.values():

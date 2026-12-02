@@ -1,7 +1,7 @@
 """Confirming a new RFQ batch must not resume another globally paused bond."""
 import pytest
 
-from test_production_flow import OWNER, confirm, desk, draft, item, raw
+from tests.cutover.test_production_flow import OWNER, confirm, desk, draft, item, raw
 from test_acceptance_contract import current, setup_groups
 from tests.negotiation_support import store_group
 

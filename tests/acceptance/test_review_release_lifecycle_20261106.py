@@ -57,7 +57,7 @@ def test_control_mount_distinguishes_stopped_full_install_from_running_upgrade(t
     (runtime / 'deploy/upgrade-recovery.html').write_bytes(b'synthetic-recovery-page')
     (bundle / 'deploy').mkdir(parents=True)
     (bundle / 'deploy/install_upgrade_control.py').write_text('# synthetic input marker\n')
-    for name in ('nginx-xunjia-map.conf', 'nginx-xunjia-locations.conf', 'nginx-xunjia-locations.legacy.conf'):
+    for name in ('nginx-xunjia-map.conf', 'nginx-xunjia-locations.conf', 'nginx-xunjia-locations.conf'):
         (bundle / 'deploy' / name).write_bytes((ROOT / 'deploy' / name).read_bytes())
     units = tmp_path / 'units'
     units.mkdir()
@@ -67,7 +67,7 @@ def test_control_mount_distinguishes_stopped_full_install_from_running_upgrade(t
     (nginx / 'conf.d/njcb.conf').write_text('server {\n listen 80;\n'
         f' include {nginx}/xunjia-locations.conf;\n'
         ' location /api/ { proxy_pass http://127.0.0.1:8000; }\n}\n')
-    (nginx / 'xunjia-locations.conf').write_bytes((ROOT / 'deploy/nginx-xunjia-locations.legacy.conf').read_bytes())
+    (nginx / 'xunjia-locations.conf').write_bytes((ROOT / 'deploy/nginx-xunjia-locations.conf').read_bytes())
     mounted, requests = [], []
     def systemctl(argv, **kwargs):
         if argv[1] == 'show':

@@ -91,7 +91,7 @@ def version_page(browser, production_builds):
         elif path == '/api/im/links':
             data = {'links': [], 'active_id': None, 'binding_version': 1}
         elif path == '/api/im/mq-config':
-            data = {'editable': True, 'configured': True, 'backend': 'file_gateway', 'base_url': 'https://saved.invalid',
+            data = {'can_manage':True,'editable': True, 'configured': True, 'backend': 'file_gateway', 'base_url': 'https://saved.invalid',
                 'credentials_set': True, 'revision': 'qa-revision', 'applied': True, **selected}
         r.fulfill(content_type='application/json', body=json.dumps({'ok': True, 'data': data}))
     page.route('**/*', route);page.route_web_socket('**/*', lambda ws: None)

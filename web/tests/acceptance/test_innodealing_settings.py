@@ -26,8 +26,8 @@ def inno(ui):
         r.fulfill(content_type='application/json',body=json.dumps({'ok':True,'data':data}))
     page.route(base+'/api/im/quote**',route)
     return page,base,state,calls
-def open_page(inno):
-    page,base,_,_=inno;page.goto(base+'/#/link');page.locator('#settings-nav-innodealing').click();expect(page.get_by_test_id('inno-config')).to_be_visible();expect(page.get_by_test_id('inno-save')).to_be_enabled();return page
+def open_page(inno, *, can_manage=True):
+    page,base,_,_=inno;page.goto(base+'/#/link');page.locator('#settings-nav-innodealing').click();expect(page.get_by_test_id('inno-config')).to_be_visible();expect(page.get_by_test_id('inno-save')).to_be_enabled(enabled=can_manage);return page
 def test_fields_recovered_no_secret_readback(inno):
     page=open_page(inno)
     expect(page.locator('[name=inno-account]')).to_have_value('synthetic-market')
@@ -74,9 +74,9 @@ def test_im_failure_does_not_hide_quote_configuration(inno):
     page.route(base+'/api/im/links',lambda r:r.fulfill(status=503,content_type='application/json',body=json.dumps({'ok':False,'hint':'synthetic IM down'})))
     open_page(inno);expect(page.get_by_test_id('inno-test')).to_be_enabled()
 
-def test_panel_has_no_manager_gate(inno):
+def test_missing_manager_permission_keeps_panel_read_only(inno):
     inno[2].pop('can_manage',None)
-    page=open_page(inno)
-    expect(page.get_by_test_id('inno-test')).to_be_enabled()
-    expect(page.get_by_test_id('inno-start')).to_be_enabled()
-    expect(page.get_by_test_id('inno-config')).not_to_contain_text('权限')
+    page=open_page(inno,can_manage=False)
+    expect(page.get_by_test_id('inno-test')).to_be_disabled()
+    expect(page.get_by_test_id('inno-start')).to_be_disabled()
+    expect(page.get_by_test_id('inno-readonly')).to_be_visible()

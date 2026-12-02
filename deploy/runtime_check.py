@@ -75,7 +75,9 @@ def main():
         result=check(args.bundle.resolve(), args.prefix)
         if args.site_config:
             from common import effective_env, read_env, validate_config
+            from runtime import require_managed_login
             values=effective_env(read_env(args.prefix/'config/xunjia.env'),args.prefix,args.prefix/'app')
+            require_managed_login(values)
             validate_config(values,ready=True,config_dir=args.prefix/"config")
             if not values.get('XUNJIA_INSTITUTION_CONFIG'):
                 raise ValueError('INSTITUTION_CONFIG_REQUIRED_FOR_FRESH_DEPLOYMENT')

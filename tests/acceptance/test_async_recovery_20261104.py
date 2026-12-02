@@ -20,7 +20,7 @@ from tests.release.test_deployment_contract import dm
 
 
 @pytest.fixture
-def async_case(recovery_site,signing,monkeypatch):
+def async_case(recovery_site,signing,monkeypatch, tmp_path):
     case=recovery_site
     baseline=upgrade_recovery.snapshot_baseline(case.prefix)
     target,journal,txn=transaction(case)
@@ -43,7 +43,9 @@ def async_case(recovery_site,signing,monkeypatch):
     from relay import file_gateway_connection
     monkeypatch.setattr(file_gateway_connection,'connection_client',lambda *args,**kw:pytest.fail('Recovery must never download a package'))
     env=dm.read_env(case.prefix/'config/xunjia.env')
-    auth=AuthService(AuthConfig(sso_secret=env['XUNJIA_SSO_SECRET'],session_secret=env['XUNJIA_AUTH_SECRET']))
+    from server.auth import initialize_new_state
+    initialize_new_state(case.prefix/'state')
+    auth=AuthService(AuthConfig(sso_secret=env['XUNJIA_SSO_SECRET'],session_secret=env['XUNJIA_AUTH_SECRET'], state_dir=str(case.prefix/'state')))
     token=auth.issue_token(AuthUser('operator','Synthetic operator'))
     app=upgrade_daemon.create_app(case.prefix,background=False)
     return SimpleNamespace(site=case,prefix=case.prefix,store=store,stage=stage,baseline=baseline,

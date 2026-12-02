@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from test_verified_literal_fact_binding import canonical_analysis_view
+from tests.cutover.test_verified_literal_fact_binding import canonical_analysis_view
 
 from dify.negotiation_v22 import node_code
 from dify.negotiation_v22.build import build
@@ -22,7 +22,7 @@ def context(text):
         'context_policy_revision': 'latest_quote_confirmation_v1', 'context_messages': 20,
         'members': members, 'messages': [{'message_id': 'current', 'direction': 'in',
             'text': text, 'ingest_revision': 41, 'historical': False, 'trade_day': '2026-10-17'}],
-        'tool_results': [], 'history_results': []}
+        'tool_results': []}
 
 
 def current_hints(value):

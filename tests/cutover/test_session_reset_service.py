@@ -1,4 +1,5 @@
 """Actual application reset API; temporary SQLite and existing signed carrier only."""
+from tests.tls_material import ready_collector
 from types import SimpleNamespace
 
 import pytest
@@ -73,19 +74,23 @@ def setup_wire(case):
     case.receiver=ReceiverLedger(case.path/'receiver.sqlite3',B,clock=lambda:case.now[0])
     case.collector=collector(case.source,B.workbench_id,B.account_uid,filename='collector.sqlite3')
     case.quiet=[True]
-    case.bridge=CollectorBridge(ledger=case.receiver,adapters={'oss':case.collector},
+    case.bridge=ready_collector(CollectorBridge(ledger=case.receiver,adapters={'oss':case.collector},
         native_send=lambda _:pytest.fail('Reset handshake cannot execute native text'),
-        native_reconcile=lambda _:None,native_quiescent=lambda:case.quiet[0])
+        native_reconcile=lambda _:None,native_quiescent=lambda:case.quiet[0]))
     # Complete the current-account control handshake before testing a distinct reset.
     from relay.gateway_paths import CONTRACT
     def contexts(data):
         p=data['payload']
+        if case.source['fixture_claims'].handle(B.workbench_id,B.account_uid,p,case.receiver,case.collector,case.source['advertise']):return
         if p.get('op')=='activate_context':
             state=case.receiver.activate_context(p['context_id'],p['context_version'],published_source_highwater=case.collector.store.source_highwater)
             case.collector.publish_manifest({'contract':CONTRACT,'op':'context_ready',**state})
         elif p.get('op')!='sync_contacts':raise AssertionError('unexpected control')
     case.collector.manifest_handler=contexts
-    case.bridge.run_once();case.app.state.inbox.poll_once();case.collector.poll()
+    for _ in range(3):
+        case.bridge.run_once();case.app.state.institution.tick();case.app.state.inbox.poll_once();case.collector.poll()
+    case.adapter=case.app.state.institution.current_adapter(B.owner_user_id)
+    assert case.adapter.context_ready
     case.bridge.publish_capabilities()
     return case
 
@@ -402,6 +407,9 @@ def test_old_uncertain_cancel_continues_until_a_real_reset_barrier_is_applied(re
             peer_uid=claim['peer_uid'],content_hash=row['content_hash'],status='UNKNOWN',evidence='isolated uncertain old execution')
     start(c)
     recorder=RecordedTransport();dispatcher=Dispatcher(service,recorder)
+    from tests.negotiation_support import bound_watermark_adapters
+    recorder.adapters=bound_watermark_adapters(B.owner_user_id,B.account_uid,B.workbench_id)
+    recorder.adapters[B.owner_user_id,B.account_uid,"oss"].context_id=c.app.state.dispatcher._wire(B.owner_user_id,claim).get("context_id")
     assert operation(c)['state']=='requested'
     dispatcher.run_once()
     assert [(op,wire['command_id']) for op,wire in recorder.calls]==[('cancel',cid)]
@@ -477,8 +485,8 @@ def test_same_uid_other_workbench_reset_isolated_from_original_thread_and_native
     binding_a=app.state.transport.adapters[(owner,'account-a','oss')].binding
     native_a=collector(s,'wb-a','account-a',filename='cross-native-a.sqlite3')
     rx_a=ReceiverLedger(s['tmp']/'cross-rx-a.sqlite3',native_a.binding)
-    bridge_a=CollectorBridge(ledger=rx_a,adapters={'oss':native_a},native_send=lambda _:pytest.fail('No native send in namespace gate'),
-        native_reconcile=lambda _:None,native_quiescent=lambda:True)
+    bridge_a=ready_collector(CollectorBridge(ledger=rx_a,adapters={'oss':native_a},native_send=lambda _:pytest.fail('No native send in namespace gate'),
+        native_reconcile=lambda _:None,native_quiescent=lambda:True))
     item={'code':'SYN-WORKBENCH-A','peer_ids':['same-peer'],'our_side':'BUY','volume_wan':'1000',
           'opening_yield_pct':'3.20','limit_yield_pct':'3.12','step_bp':'2'}
     preview_a=service.preview(owner,'wb-a-preview',[item]);round_a=service.confirm(owner,preview_a['batch_id'],1,'wb-a-confirm')
@@ -530,8 +538,8 @@ def test_same_uid_other_workbench_reset_isolated_from_original_thread_and_native
         assert s['api'].get('/api/monitor/counterparties').json()['data']==[]
     native_b=collector(s,'wb-b','account-a',filename='cross-native-b.sqlite3')
     rx_b=ReceiverLedger(s['tmp']/'cross-rx-b.sqlite3',native_b.binding)
-    bridge_b=CollectorBridge(ledger=rx_b,adapters={'oss':native_b},native_send=lambda _:pytest.fail('No native send in reset'),
-        native_reconcile=lambda _:None,native_quiescent=lambda:True)
+    bridge_b=ready_collector(CollectorBridge(ledger=rx_b,adapters={'oss':native_b},native_send=lambda _:pytest.fail('No native send in reset'),
+        native_reconcile=lambda _:None,native_quiescent=lambda:True))
     bridge_b.publish_capabilities()
     version=store.binding_for(owner)['version']
     started=s['api'].post('/api/im/session-reset',json={'request_id':'wb-b-real-reset','expected_binding_version':version,'confirmed':True})

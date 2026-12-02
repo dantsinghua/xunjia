@@ -6,7 +6,7 @@ import pytest
 
 from dify.negotiation_v22.build import build
 from server.negotiation.engine import Engine
-from test_dify_output_contract_recovery import valid_context, failed_candidate, successful_stage
+from tests.cutover.test_dify_output_contract_recovery import valid_context, failed_candidate, successful_stage
 
 
 def context_with_feedback():
@@ -70,7 +70,7 @@ def test_ordinary_and_text_only_views_keep_their_existing_feedback_contract():
 
 
 def test_all_b_output_contract_causes_omit_only_rejected_text_from_the_model_view():
-    from test_dify_output_contract_recovery import REASONS
+    from tests.cutover.test_dify_output_contract_recovery import REASONS
     for version in ['0.15.3','1.17.1']:
         project, _decode = generated(version)
         for code, candidate in [('DIFY_MODEL_CONTRACT_BOUNDARY',failed_candidate(REASONS[1][0])),
@@ -87,7 +87,7 @@ def test_all_b_output_contract_causes_omit_only_rejected_text_from_the_model_vie
 
 
 def test_nonreply_and_cash_output_contract_views_omit_only_rejected_draft_text():
-    from test_verified_literal_fact_binding import cash_context, settlement
+    from tests.cutover.test_verified_literal_fact_binding import cash_context, settlement
     for version in ['0.15.3','1.17.1']:
         project, _decode = generated(version)
         nonreply = context_with_feedback()
@@ -113,8 +113,8 @@ def test_generated_user_footer_only_allows_source_authorized_peer_quantity():
         user = next(row['text'] for row in nodes['model']['prompt_template'] if row['role']=='user')
         assert '{peer_volume}' in user and 'system' in user and '来源' in user
         assert 'QUESTION' in user and any(word in user for word in ('省略','不提','不可用','禁用'))
-        from test_reply_source_permission_hints import context_for
-        from test_verified_literal_fact_binding import reply
+        from tests.cutover.test_reply_source_permission_hints import context_for
+        from tests.cutover.test_verified_literal_fact_binding import reply
         project, decode = generated(version)
         context = context_for('QUESTION','ordinary'); before = deepcopy(context)
         assert project(json.dumps(context))['system_prompt']
@@ -146,7 +146,7 @@ def test_output_contract_trader_view_is_top_level_only_and_nested_null_is_still_
 
 
 def test_analysis_and_evidence_only_generated_views_keep_their_original_feedback():
-    from test_prompt_modes import ordinary, repairing, generated as generated_modes
+    from tests.cutover.test_prompt_modes import ordinary, repairing, generated as generated_modes
     for version in ['0.15.3','1.17.1']:
         for context in [ordinary('analysis'),repairing('analysis')]:
             before = deepcopy(context)
@@ -158,7 +158,7 @@ def test_analysis_and_evidence_only_generated_views_keep_their_original_feedback
 
 
 def test_unknown_peer_volume_does_not_disable_a_separately_verified_current_peer_price():
-    from test_verified_literal_fact_binding import quantity_context, reply
+    from tests.cutover.test_verified_literal_fact_binding import quantity_context, reply
     for version in ['0.15.3','1.17.1']:
         context = quantity_context(); context.update(schema_version='2.2',stage='reply')
         context['quotes']['ofr']['volume_wan'] = None

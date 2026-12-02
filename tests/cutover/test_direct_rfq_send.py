@@ -1,4 +1,5 @@
 """Single-action RFQ submission; synthetic accounts and transport, no real IM."""
+from tests.negotiation_support import bound_watermark_adapters
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from contextlib import contextmanager
@@ -13,9 +14,8 @@ from server.negotiation.prices import Valuation
 OWNER='direct-send-synthetic'
 
 class LocalTransport:
-    supports_v22=True
     adapters={}
-    def __init__(self): self.sent=[]
+    def __init__(self): self.adapters=bound_watermark_adapters(OWNER,'synthetic-account','synthetic-workbench'); self.sent=[]
     def send(self, wire):
         self.sent.append(dict(wire))
         return {**{k:wire[k] for k in ('command_id','account_uid','peer_id','content_hash')},
@@ -33,7 +33,7 @@ def desk(tmp_path, *, enabled=False, real_admission=False):
     transport=LocalTransport()
     app=create_app(submission_guard=None if enabled or real_admission else (lambda _owner:None), database_url='sqlite:///'+str(tmp_path/'direct.sqlite'),enable_background=enabled,
         transport=transport,auth_config=AuthConfig(sso_secret='synthetic-sso',
-        session_secret='synthetic-session-at-least-32-characters'))
+        session_secret='synthetic-session-at-least-32-characters', state_dir=str(tmp_path / "state")))
     app.state.repository.bind_account(OWNER,'synthetic-account','synthetic-workbench')
     user=type('User',(),{'user_id':OWNER,'display_name':'Synthetic direct operator'})()
     with TestClient(app) as client:
@@ -89,6 +89,22 @@ def test_direct_merges_multiple_bonds_per_recipient_without_browser_preview(tmp_
         first=next(c for c in rows if c['peer_id']=='p1')
         assert 'SYN-A' in first['text'] and 'SYN-B' in first['text']
         assert len(first['session_ids'])==2 and counts(app)['xj2_command']==2
+
+def test_direct_blocks_only_same_bond_peer_and_direction(tmp_path):
+    with desk(tmp_path) as (app,client,transport):
+        assert send(client,[item()],request='round-1').status_code==200
+        # Same bond, same counterparty, same direction: duplicate round.
+        blocked=send(client,[item()],request='round-2')
+        assert blocked.status_code==400 and 'SYN-DIRECT' in blocked.json()['hint']
+        assert counts(app)=={'xj2_batch':1,'xj2_group':1,'xj2_command':1}
+        # Opposite direction to the same counterparty starts its own round.
+        opposite=send(client,[item(side='SELL',opening='2.50',limit='1.90')],request='round-3')
+        assert opposite.status_code==200,opposite.text
+        # Same bond and direction with a different counterparty also starts one.
+        other_peer=send(client,[item(peers=['other-peer'])],request='round-4')
+        assert other_peer.status_code==200,other_peer.text
+        assert counts(app)['xj2_group']==3 and counts(app)['xj2_command']==3
+        assert transport.sent==[]
 
 def test_direct_replay_after_committed_response_loss_never_revalues_or_requeues(tmp_path,monkeypatch):
     with desk(tmp_path) as (app,client,transport):

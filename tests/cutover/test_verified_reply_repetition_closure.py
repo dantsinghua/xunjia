@@ -6,10 +6,10 @@ import pytest
 from server.negotiation.engine import Engine
 from dify.negotiation_v22.build import build
 from server.negotiation.reply_render import render_reply_plan
-from test_reference_window_policy import DAY,OWNER,Desk
-from test_verified_literal_fact_binding import canonical_analysis_view,cash_context
-from test_dynamic_negotiation_acceptance import dynamic_context
-from test_literal_member_hints_revision import context as analysis_context
+from tests.cutover.test_reference_window_policy import DAY,OWNER,Desk
+from tests.cutover.test_verified_literal_fact_binding import canonical_analysis_view,cash_context
+from tests.cutover.test_dynamic_negotiation_acceptance import dynamic_context
+from tests.cutover.test_literal_member_hints_revision import context as analysis_context
 from server.negotiation.slots import collect_candidates
 
 

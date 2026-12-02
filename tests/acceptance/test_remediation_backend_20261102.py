@@ -1,4 +1,6 @@
 """Independent XCR regression from original isolated red counterexamples."""
+from tests.negotiation_support import bound_watermark_adapters
+from tests.negotiation_support import bound_watermark_adapters
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,7 +48,7 @@ def test_dispatcher_starvation(tmp_path, count):
         for i,c in enumerate(cmds):
             tx.execute('UPDATE xj2_command SET created_at=? WHERE command_id=?',(clock()+i/100,c['command_id']))
     class Transport:
-        supports_v22=True
+        adapters=bound_watermark_adapters('owner', 'account', 'workbench')
         def __init__(self): self.checked=[]; self.sent=[]
         def send(self,wire):
             self.sent.append(wire['command_id'])
@@ -176,7 +178,7 @@ def test_qa_receipt_restore_loss(tmp_path):
     history.restore_receipts('control-owner',workflow)
     control=len(history.list('control-owner')['items'])
     assert control==1
-    workflow._capability('other-owner',dict(capability_secret='synthetic-review-secret'))
+    workflow._capability('other-owner',dict(revision='fixture-saved-revision',capability_secret='synthetic-review-secret'))
     history.restore_receipts('old-owner',workflow)
     result=history.list('old-owner')
     # DPR11 moves full expired rows into the same SQLite archive before
@@ -271,7 +273,7 @@ def test_expired_qa_receipts_survive_multiple_batches_restart_and_import_failure
     now=[time.time()]
     workflow=QAWorkflow(None,config_path=tmp_path/'config/qa-workflow.json',clock=lambda:now[0])
     history=QAHistory(tmp_path/'state/qa-history.db')
-    config={'enabled':True,'capability_secret':'synthetic-secret'}
+    config={'revision':'fixture-saved-revision','enabled':True,'capability_secret':'synthetic-secret'}
     monkeypatch.setattr(workflow,'_load',lambda:config)
     _,token=workflow._capability('owner',config)
     assert workflow._verify(token)['owner']=='owner'

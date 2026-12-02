@@ -1,55 +1,30 @@
-"""Shanghai-midnight upgrade trigger and durable diagnostic return queue."""
+"""Daily Shanghai-time upgrade trigger and durable diagnostic return queue."""
 import json
 from pathlib import Path
 import time
-from .upgrade_schedule import midnight_day
+from .upgrade_schedule import SCHEDULE_HOUR, scheduled_day, schedule_settings
 
 LOG_QUEUE='xjup_158_logs'
-SYSTEM_OWNER='system'
-DEFAULT_SCHEDULE={'enabled':True,'owner':SYSTEM_OWNER}
-
-
-def schedule_settings(store):
-    return store.get('schedule', DEFAULT_SCHEDULE)
 
 
 def schedule(store):
-    value=schedule_settings(store)
-    return {'enabled':isinstance(value,dict) and value.get('enabled') is True,
-            'time':'00:00','timezone':'Asia/Shanghai','last_day':store.get('scheduled_day',''),'log_queue':LOG_QUEUE}
+    saved = schedule_settings(store)
+    status = {'enabled':bool(saved and saved['enabled']), 'time':f'{SCHEDULE_HOUR:02}:00', 'timezone':'Asia/Shanghai',
+              'last_day':store.get('scheduled_day',''), 'log_queue':LOG_QUEUE}
+    if saved is None:
+        status['code']='UPGRADE_SCHEDULE_INVALID'
+    return status
 
 
-def migrate_schedule_defaults(store):
-    """Restore the midnight default, retaining every operator's deliberate choice."""
-    from .upgrade_control import set_setting
-    key='migration:schedule-default-v3'
-    with store.db() as db:
-        db.execute('BEGIN IMMEDIATE')
-        if db.execute('SELECT 1 FROM setting WHERE key=?',(key,)).fetchone():
-            return
-        row=db.execute("SELECT value FROM setting WHERE key='schedule'").fetchone()
-        v2=db.execute("SELECT value FROM setting WHERE key='migration:schedule-default-v2'").fetchone()
-        auto_disabled=(v2 and json.loads(v2[0]).get('reason')=='automatic_upgrade_requires_operator_opt_in'
-                       and row and json.loads(row[0])=={'enabled':False,'owner':SYSTEM_OWNER})
-        if row is None or auto_disabled:
-            set_setting(db,'schedule',DEFAULT_SCHEDULE)
-        set_setting(db,key,{'applied':True,'at':time.time(),'reason':'midnight_enabled_by_default'})
-
-
-def save_schedule(control,owner,body):
-    from .upgrade_control import require_operator, set_setting
-    require_operator(control.configured(), owner, '没有升级配置权限')
+def save_schedule(control, owner, body):
+    from .upgrade_control import require_operator
     if not isinstance(body,dict) or set(body)!={'enabled'} or type(body['enabled']) is not bool:
         raise ValueError('自动升级配置仅接受enabled布尔值')
+    require_operator(control.configured(),owner,'没有升级配置权限')
     store=control.store()
     with store.lock():
-        require_operator(control.configured(), owner, '没有升级配置权限')
-        with store.db() as db:
-            db.execute('BEGIN IMMEDIATE')
-            set_setting(db,'schedule',{'enabled':body['enabled'],'owner':owner})
-            # Even a preference saved before daemon startup takes precedence over migration.
-            db.execute('INSERT OR IGNORE INTO setting(key,value) VALUES(?,?)',
-                       ('migration:schedule-default-v3',json.dumps({'applied':True,'at':time.time(),'reason':'operator_choice'})))
+        require_operator(control.configured(),owner,'没有升级配置权限')
+        store.set('schedule',{'enabled':body['enabled'],'owner':owner})
     return schedule(store)
 
 
@@ -91,27 +66,26 @@ def upload_log(prefix,job_id):
     return delivery_status(record)
 
 
-def schedule_tick(control,now=None):
-    if control.prefix is None or not (control.prefix/'config/upgrade-channel.json').is_file():return
-    store=control.store();settings=schedule(store)
-    day=midnight_day(now)
-    # A boot or manual enable during business hours must not trigger an upgrade.
-    if settings['enabled'] and day is not None:
-        if settings['last_day']!=day:
-            config=control.configured()
-            owner=store.get('schedule',{}).get('owner',SYSTEM_OWNER)
-            from .upgrade_control import is_operator
-            if is_operator(config, owner):
-                try:control.start(owner,scheduled_day=day)
-                except (ValueError,PermissionError,BlockingIOError) as exc:
-                    # Recheck under the lock on the next tick.
-                    store.set('last_schedule_error',{'day':day,'at':time.time(),'error_type':type(exc).__name__})
-        else:
-            # A failed read-only queue query can resume the original job in its window.
-            identity=store.get('daily:'+day)
-            job=store.job(identity) if identity else None
-            if job and job['state']=='queued' and job['code']=='UPGRADE_PENDING_RETRY':
-                control.resume()
+def schedule_tick(control, now=None):
+    day=scheduled_day(now)
+    if day is None or control.prefix is None or not (control.prefix/'config/upgrade-channel.json').is_file():
+        return
+    store=control.store()
+    saved=schedule_settings(store)
+    if not saved or not saved['enabled']:
+        return
+    if store.get('scheduled_day')!=day:
+        from .upgrade_control import is_operator
+        if is_operator(control.configured(),saved['owner']):
+            try:
+                control.start(saved['owner'],scheduled_day=day)
+            except (ValueError,PermissionError,BlockingIOError) as exc:
+                store.set('last_schedule_error',{'day':day,'at':time.time(),'error_type':type(exc).__name__})
+    else:
+        identity=store.get('daily:'+day)
+        job=store.job(identity) if identity else None
+        if job and job['state']=='queued' and job['code']=='UPGRADE_PENDING_RETRY':
+            control.resume()
 
 
 def scan_logs(control):

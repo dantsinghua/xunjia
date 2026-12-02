@@ -1,7 +1,7 @@
 import type { BondStatus, ChatMsg, ChatRole, Counterparty, CpBond, DetailRow, GroupSummary, NegotiationQuote, TraceView } from '../lib/types'
 import { numberText, optionalText, spreadBpText, textOr, timeOfDay, type Dict } from './fields'
 
-export function emptySummary(): { botStatus: string; botEnabled?: boolean; stats: { k: string; v: string; d: string }[] } {
+export function emptySummary(): ReturnType<typeof normSummary> {
   return {
     botStatus: '未知',
     stats: [
@@ -65,7 +65,7 @@ function chatContexts(m: Dict): ChatMsg['contexts'] {
 
 export function normChat(data: unknown): ChatMsg[] {
   // 后端形状 { cp, bonds:[{windcode,name}], messages:[{role,text,tag,time,bond(windcode)}] };
-  // 也兼容直接返回 ChatMsg[] 的形状。简称放在 contexts，没有结果时保留识别中。
+  // 此分页对象携带同一批次的消息、水位和所属券。
   const roleOf = (m: Dict): ChatRole => {
     if (['human','bot','sys','cp','peer','self'].includes(String(m.role))) return m.role as ChatRole
     const direction = String(m.dir ?? m.direction ?? '')
@@ -92,22 +92,24 @@ export function normChat(data: unknown): ChatMsg[] {
       trace: m.trace && typeof m.trace === 'object' && !Array.isArray(m.trace) ? m.trace as unknown as TraceView : undefined,
     }
   }
-  if (Array.isArray(data)) return (data as Dict[]).map(m => message(m))
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !('messages' in data) || !Array.isArray(data.messages))
+    throw new Error('无效的聊天分页响应')
   const d = data as Dict
   const code2name: Record<string, string> = {}
   if (Array.isArray(d.bonds)) (d.bonds as Dict[]).forEach(b => { code2name[textOr(b.windcode ?? b.code)] = textOr(b.name) })
-  const msgs = Array.isArray(d.messages) ? (d.messages as Dict[]) : []
-  return msgs.map(m => message(m, code2name, d.revision))
+  return (data.messages as Dict[]).map(m => message(m, code2name, d.revision))
 }
 
-export function normSummary(d: Dict): { botStatus: string; botEnabled?: boolean; stats: { k: string; v: string; d: string }[] } {
+export function normSummary(d: Dict): { botStatus: string; botEnabled?: boolean; sendingHint?: string; stats: { k: string; v: string; d: string }[] } {
   const bot = (d.bot as Dict) || {}
   const stats = Array.isArray(d.stats) ? (d.stats as Dict[]).map(x => {
     const unit = textOr(x.unit, ''), val = x.value
     const v = unit === '秒' ? `${val}s` : String(val ?? '—')
     return { k: textOr(x.label ?? x.k), v, d: textOr(x.sub ?? x.d, unit && unit !== '秒' ? unit : '') }
   }) : []
-  return { botStatus: textOr(bot.status ?? d.botStatus, '未知'), ...(typeof bot.enabled === 'boolean' ? {botEnabled:bot.enabled}:{}), stats }
+  const sending = d.sending as Dict | undefined
+  const sendingHint = sending?.ready === false && typeof sending.hint === 'string' ? sending.hint : ''
+  return { botStatus: textOr(bot.status ?? d.botStatus, '未知'), ...(typeof bot.enabled === 'boolean' ? {botEnabled:bot.enabled}:{}), ...(sendingHint ? {sendingHint}:{}), stats }
 }
 
 export function normDetailRows(arr: Dict[]): DetailRow[] {

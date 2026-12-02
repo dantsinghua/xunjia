@@ -48,11 +48,10 @@ def contract(mysql):
 def _type(text):
     lower=text.lower().replace('integer','int')
     return re.sub(r'^(bigint|int)\(\d+\)',r'\1',lower)
-# Added by explicit DBA migration 004; absence degrades quote storage only.
-OPTIONAL_COLUMNS=frozenset({'xj2_message.reply_json'})
 def schema_health(repository):
+    """Check the current schema, including the reply column supplied by migration 004."""
     expected=contract(repository.db.mysql)
-    missing_tables=[];missing_columns=[];invalid_columns=[];missing_indexes=[];optional_missing=[]
+    missing_tables=[];missing_columns=[];invalid_columns=[];missing_indexes=[]
     try:
         with repository.db.transaction(write=False) as tx:
             if repository.db.mysql:
@@ -81,7 +80,7 @@ def schema_health(repository):
                 normalized={name:tuple(col for _,col in sorted(parts)) for name,parts in indexes.items()}
                 for name,typ in spec['columns'].items():
                     if name not in actual:
-                        (optional_missing if table+'.'+name in OPTIONAL_COLUMNS else missing_columns).append(table+'.'+name)
+                        missing_columns.append(table+'.'+name)
                     elif actual[name]!=typ:invalid_columns.append(table+'.'+name)
                 for name,columns in spec['secondary'].items():
                     if normalized.get(name)!=columns:missing_indexes.append(table+'.'+name)
@@ -95,7 +94,7 @@ def schema_health(repository):
             'tables_expected':len(expected),'indexes_expected':sum(len(s['secondary']) for s in expected.values()),
             'missing_tables':missing_tables,'missing_columns':missing_columns,
             'invalid_columns':invalid_columns,'missing_indexes':missing_indexes,
-            'warnings':['OPTIONAL_COLUMN_MISSING:'+name for name in optional_missing]}
+            'warnings':[]}
 def release_identity():
     root=Path(__file__).resolve().parents[1]
     identity={'build_id':'development','release_id':'development','boot_id':uuid.uuid4().hex,'pid':os.getpid()}
@@ -124,11 +123,16 @@ class SchemaHealthCache:
 def public_view(data):
     return {key:data[key] for key in PUBLIC_FIELDS if key in data}
 def health_report(repository, auth, identity, *, enabled, transport, chat, schema=None):
+    from .auth import AuthLedgerUnavailable
     schema=schema_health(repository) if schema is None else schema
     ready=bool(schema['ready'] and auth.configured and identity['build_id']!='invalid-metadata')
     reasons=[]
     if not schema['ready']:reasons.append(schema['code'])
     if not auth.configured:reasons.append('AUTH_NOT_CONFIGURED')
+    try:auth.check_ledger()
+    except AuthLedgerUnavailable:
+        reasons.append(AuthLedgerUnavailable.code)
+        ready=False
     if identity['build_id']=='invalid-metadata':reasons.append('RELEASE_IDENTITY_INVALID')
     # Configured is not the same as successfully tested with a native collector.
     automation=bool(enabled and transport is not None and chat is not None)

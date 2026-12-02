@@ -80,11 +80,14 @@ test('停止A券使用group身份且不关闭同线程B券',async()=>{
   assert.deepEqual(writes,[['/api/negotiation/groups/ga/sending',{allowed:false}]]);scope.stop()
 })
 
-test('UNKNOWN不作为失败重发，过期终态清除对应待回执',async()=>{
-  let state='unknown',posts=0
-  globalThis.fetch=async(url,init)=>{if(init?.method==='POST')posts++;return response(String(url).includes('/receipts/')?{ok:true,data:{cmd_id:'c1',status:state}}:String(url).includes('/monitor/send')?{ok:true,data:{cmd_id:'c1',status:'pending'}}:{ok:true,data:{messages:[]}})}
+test('UNKNOWN后同文可再提交但复用同一请求号，过期终态清除对应待回执',async()=>{
+  let state='unknown';const bodies:any[]=[]
+  globalThis.fetch=async(url,init)=>{if(init?.method==='POST')bodies.push(JSON.parse(String(init.body)));return response(String(url).includes('/receipts/')?{ok:true,data:{cmd_id:'c1',status:state}}:String(url).includes('/monitor/send')?{ok:true,data:{cmd_id:'c1',status:'pending'}}:{ok:true,data:{messages:[]}})}
   const {vm,scope}=setup(Monitor);vm.cps.value=[cp];vm.selCpId.value='peer';vm.chatInput.value='询价'
-  await vm.sendChat();assert.equal(vm.sendPhase.value,'unknown');await vm.sendChat();assert.equal(posts,1)
+  await vm.sendChat();assert.equal(vm.sendPhase.value,'unknown')
+  // 同文再次提交只会把同一幂等请求号再交给后端收敛，不产生第二条命令。
+  await vm.sendChat();assert.equal(bodies.length,2);assert.equal(bodies[1].request_id,bodies[0].request_id)
+  assert.equal(vm.pendingReceipts.size,1)
   state='expired';await vm.pollReceipts();assert.equal(vm.sendPhase.value,'failed');assert.equal(vm.pendingReceipts.size,0);scope.stop()
 })
 
@@ -148,12 +151,12 @@ test('采集健康变差不会切换账号身份或抹掉已接收原文',async(
   assert.equal(vm.rawChatCache.peer?.[0].id,'keep');scope.stop()
 })
 
-test('切换对手后返回UNKNOWN线程不能再次发送同一未决内容',async()=>{
-  let posts=0
-  globalThis.fetch=async(url,init)=>{if(init?.method==='POST')posts++;return response(String(url).includes('/receipts/')?{ok:true,data:{cmd_id:'c1',status:'unknown'}}:String(url).includes('/monitor/send')?{ok:true,data:{cmd_id:'c1',status:'pending'}}:{ok:true,data:{messages:[]}})}
+test('切换对手后返回UNKNOWN线程同文再提交仍复用同一请求号',async()=>{
+  const bodies:any[]=[]
+  globalThis.fetch=async(url,init)=>{if(init?.method==='POST')bodies.push(JSON.parse(String(init.body)));return response(String(url).includes('/receipts/')?{ok:true,data:{cmd_id:'c1',status:'unknown'}}:String(url).includes('/monitor/send')?{ok:true,data:{cmd_id:'c1',status:'pending'}}:{ok:true,data:{messages:[]}})}
   const {vm,scope}=setup(Monitor);vm.cps.value=[cp,{id:'other',name:'其他',bonds:[]}];vm.selCpId.value='peer';vm.chatInput.value='询价';await vm.sendChat()
   vm.selCpId.value='other';await nextTick();vm.selCpId.value='peer';await nextTick();await vm.sendChat()
-  assert.equal(posts,1);scope.stop()
+  assert.equal(bodies.length,2);assert.equal(bodies[1].request_id,bodies[0].request_id);assert.equal(vm.pendingReceipts.size,1);scope.stop()
 })
 
 test('批次已提交后只查同一命令回执，失败取消和UNKNOWN分别展示',async()=>{

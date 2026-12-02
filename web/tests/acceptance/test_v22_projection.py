@@ -47,7 +47,7 @@ class Flows:
 @pytest.fixture
 def v22_api(tmp_path):
     app = create_app(submission_guard=lambda _owner: None, database_url="sqlite:///" + str(tmp_path / "browser-v22.db"), enable_background=False,
-        auth_config=AuthConfig(sso_secret="synthetic-sso", session_secret="synthetic-session-at-least-32-characters", clock=lambda: 1_792_202_400),
+        auth_config=AuthConfig(sso_secret="synthetic-sso", session_secret="synthetic-session-at-least-32-characters", clock=lambda: 1_792_202_400, state_dir=str(tmp_path / "state")),
         chatflows=Flows(), aggregation=Aggregation(0, 0, 1000, "synthetic-fixture-only"))
     app.state.repository.bind_account(OWNER, "synthetic-account", "synthetic-workbench")
     user = type("User", (), {"user_id": OWNER, "display_name": "独立验收员"})()

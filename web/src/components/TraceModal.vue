@@ -67,7 +67,7 @@ const isBot = computed(() => props.msg && (props.msg.role === 'bot' || props.msg
             <div v-for="(s, i) in trace.steps" :key="i" class="step">
               <span class="node"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg></span>
               <div class="step-card">
-                <div class="step-hd"><b>{{ s.title }}</b><span :class="s.reached === false ? 'st-bad' : 'st-ok'">{{ s.reached === false ? '未到达' : '已到达' }}</span><span class="cost mono">耗时 <b>{{ s.cost }}</b></span></div>
+                <div class="step-hd"><b>{{ s.title }}</b><span :class="s.reached === false ? 'st-bad' : 'st-ok'">{{ s.reached === false ? '未到达' : '已到达' }}</span><span v-if="s.cost_label !== null" class="cost mono">{{ s.cost_label || '耗时' }} <b>{{ s.cost }}</b></span></div>
                 <div class="desc">{{ s.desc }}</div>
                 <div v-if="traceStepNote(s)" class="desc note" data-testid="trace-step-note">{{ traceStepNote(s) }}</div>
                 <div class="chips"><span v-for="(c, k) in s.chips" :key="k" class="chip">{{ c.k }} <b class="mono">{{ c.v }}</b></span></div>

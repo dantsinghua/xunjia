@@ -4,6 +4,7 @@ Candidate API is intentionally confined to one missing-API gate. Other gates
 run old readers/writers even before the API exists and expose concrete leaks.
 Calling opt_in is the explicit QTrade owner act; default shared stays unchanged.
 """
+from tests.tls_material import ready_collector
 import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -28,9 +29,9 @@ def local(tmp_path):
     gateway = Gateway()
     keys = InstitutionKeys.from_auth(GatewayAuth("synthetic-b6", b"0123456789abcdef"))
     binding = keys.binding("synthetic-wb", "synthetic-uid")
-    port = InstitutionTransport(binding, gateway.client("down"), gateway.client("up"),
+    port = ready_collector(InstitutionTransport(binding, gateway.client("down"), gateway.client("up"),
         tmp_path / "publication.db", role="collector", institution_owner=keys.owner_id,
-        clock=lambda: now[0])
+        clock=lambda: now[0]))
     return SimpleNamespace(now=now, gateway=gateway, keys=keys, binding=binding, port=port)
 
 
@@ -104,7 +105,7 @@ def test_shared_default_keeps_historical_business_replay(local):
 
 def command(local, **changes):
     b = local.binding
-    return {"owner_user_id": b.owner_user_id, "account_uid": b.account_uid,
+    return {'kind': 'send_text', 'op': 'send_text', 'account_epoch': 0, "owner_user_id": b.owner_user_id, "account_uid": b.account_uid,
             "workbench_id": b.workbench_id, "command_id": "command-one",
             "peer_id": "synthetic-peer", "control_version": 1,
             "content_hash": "a" * 64, "text": BODY, "created_at": START,
@@ -219,9 +220,9 @@ def test_receiver_deferred_reader_cannot_return_expired_body_or_fake_published(l
 
 def test_second_real_instance_with_held_snapshot_cannot_restore_expired_event(local):
     local.port.queue_event(event())
-    stale = InstitutionTransport(local.binding, local.gateway.client("down"),
+    stale = ready_collector(InstitutionTransport(local.binding, local.gateway.client("down"),
         local.gateway.client("up"), local.port.store.path, role="collector",
-        institution_owner=local.keys.owner_id, clock=lambda: local.now[0])
+        institution_owner=local.keys.owner_id, clock=lambda: local.now[0]))
     read, resume = Event(), Event()
     def writer():
         with stale.store.db() as db:
@@ -244,9 +245,9 @@ def test_second_real_instance_with_held_snapshot_cannot_restore_expired_event(lo
 
 def test_opt_in_does_not_touch_adjacent_scope_or_control_manifest(local):
     other_binding = local.keys.binding("synthetic-wb", "neighbor-uid")
-    other = InstitutionTransport(other_binding, local.gateway.client("neighbor-down"),
+    other = ready_collector(InstitutionTransport(other_binding, local.gateway.client("neighbor-down"),
         local.gateway.client("neighbor-up"), local.port.store.path, role="collector",
-        institution_owner=local.keys.owner_id, clock=lambda: local.now[0])
+        institution_owner=local.keys.owner_id, clock=lambda: local.now[0]))
     other.publish_event(event(event_id="neighbor-event"))
     from relay.gateway_paths import CONTRACT
     local.port.publish_manifest({"contract": CONTRACT, "op": "data_ack", "items": []},

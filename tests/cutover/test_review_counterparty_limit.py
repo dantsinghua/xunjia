@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import pytest
 from server.negotiation.prices import InvalidFact,LimitPolicy
-from test_reference_window_policy import Desk,OWNER,DAY
+from tests.cutover.test_reference_window_policy import Desk,OWNER,DAY
 def fill(case,count=50):
     peers=['synthetic-peer']+[f'synthetic-peer-{i}' for i in range(1,count)]
     pairs=[(case.member,case.thread)]

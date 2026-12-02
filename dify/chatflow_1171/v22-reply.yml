@@ -849,12 +849,11 @@ workflow:
           \ metadata only; never infer ownership or load a fact.\"\"\"\n    members=context.get('members',[]);member_ids=[row['member_id']\
           \ for row in members]\n    if len(set(member_ids))!=len(member_ids):raise\
           \ ValueError('Duplicate canonical member identity')\n    rows=list(context.get('messages',[]))+list(context.get('correction_context',[]))\n\
-          \    for member in members:rows.extend(member.get('context',[]))\n    for\
-          \ history in context.get('history_results',[]):rows.extend(history.get('messages',[]))\n\
-          \    records={};message_ids=[]\n    def add(identity):\n        if isinstance(identity,str)\
-          \ and identity and identity not in message_ids:message_ids.append(identity)\n\
-          \    for row in rows:\n        identity=row['message_id'];add(identity)\n\
-          \        if identity in records:\n            for field in ('text','direction','ingest_revision','kind','target_id','trade_day'):\n\
+          \    for member in members:rows.extend(member.get('context',[]))\n    records={};message_ids=[]\n\
+          \    def add(identity):\n        if isinstance(identity,str) and identity\
+          \ and identity not in message_ids:message_ids.append(identity)\n    for\
+          \ row in rows:\n        identity=row['message_id'];add(identity)\n     \
+          \   if identity in records:\n            for field in ('text','direction','ingest_revision','kind','target_id','trade_day'):\n\
           \                if field in row and field in records[identity] and row[field]!=records[identity][field]:\n\
           \                    raise ValueError('Conflicting canonical message metadata')\n\
           \        else:records[identity]=row\n        add(row.get('target_id'))\n\
@@ -922,10 +921,9 @@ workflow:
           \        for row in result.get('slot_candidates',[]):\n            refs(row,'message_id','m');lists(row,'explicit_bond_members','p')\n\
           \        if 'known_outbound_scopes' in result:result['known_outbound_scopes']=associations(result['known_outbound_scopes'],'m','p')\n\
           \        if 'reference_gaps' in result:result['reference_gaps']=reference_gaps(result['reference_gaps'])\n\
-          \        for row in result.get('history_results',[]):\n            refs(row,'member_id','p');lists(row,'message_ids','m')\n\
-          \            for msg in row.get('messages',[]):message(msg)\n        return\
-          \ result\n    for key in ('scopes','unresolved'):\n        if key in result:result[key]=associations(result[key],'m','p')\n\
-          \    for row in result.get('observations',[]):\n        refs(row,'member_id','p');lists(row,'source_ids','m');evidence(row,'evidence')\n\
+          \        return result\n    for key in ('scopes','unresolved'):\n      \
+          \  if key in result:result[key]=associations(result[key],'m','p')\n    for\
+          \ row in result.get('observations',[]):\n        refs(row,'member_id','p');lists(row,'source_ids','m');evidence(row,'evidence')\n\
           \        for segment in row.get('segments',[]):refs(segment,'message_id','m')\n\
           \        for field in row.get('fields',[]):lists(field,'evidence','m')\n\
           \    for row in result.get('confirmation_requests',[]):\n        refs(row,'member_id','p');lists(row,'source_ids','m')\n\
@@ -936,8 +934,6 @@ workflow:
           \ + list(context.get('correction_context', []))\n        for member in context.get('members',\
           \ []):\n            stage_rows.extend(member.get('context', []))\n    else:\n\
           \        stage_rows = list(context.get('context', [])) + list(context.get('unresolved_messages',\
-          \ []))\n    for history in context.get('history_results', []):\n       \
-          \ if isinstance(history, dict):\n            stage_rows.extend(history.get('messages',\
           \ []))\n    quoted_ids = {}\n    for row in stage_rows:\n        if (isinstance(row,\
           \ dict) and row.get('kind') == 'message' and isinstance(row.get('native_id'),\
           \ str)\n                and isinstance(row.get('message_id'), str)):\n \
@@ -978,9 +974,8 @@ workflow:
           \ if ref not in loaded],\n            'our_quote_message_id': our_id, 'our_quote_loaded':\
           \ our_id in loaded}\n\n\ndef _project_analysis_candidates(result, context,\
           \ *, ordinary_analysis_recovery):\n    if context.get('validation_feedback')\
-          \ and not ordinary_analysis_recovery:\n        return\n    if context.get('context_policy_revision')\
-          \ == 'latest_quote_confirmation_v1':\n        result['reference_gaps'] =\
-          \ window_reference_gaps(context)\n    messages = context.get('messages',\
+          \ and not ordinary_analysis_recovery:\n        return\n    result['reference_gaps']\
+          \ = window_reference_gaps(context)\n    messages = context.get('messages',\
           \ [])\n    current_ids = {row['message_id'] for row in messages}\n    inbound_ids\
           \ = {row['message_id'] for row in messages if row.get('direction') == 'in'}\n\
           \    numeric_roles = {'YIELD', 'YIELD_SUFFIX', 'CHINABOND_BP', 'NET_PRICE',\
@@ -1012,8 +1007,8 @@ workflow:
           \ 'native_id')}\n\n\ndef _seed_reply_requirements(result, context, *, text_only):\n\
           \    if context.get('stage') == 'reply' and not text_only:\n        result['reply_requirements']\
           \ = reply_requirements(context)\n        result['public_information_candidates']\
-          \ = public_information(context)\n\n\ndef _seed_reply_current(result, context,\
-          \ *, production_reply):\n    recent = context.get('context', []) + context.get('unresolved_messages',\
+          \ = public_information(context)\n\n\ndef _seed_reply_current(result, context):\n\
+          \    recent = context.get('context', []) + context.get('unresolved_messages',\
           \ [])\n    current = None\n    if recent and all(type(row.get('ingest_revision'))\
           \ is int for row in recent):\n        recent = sorted(recent, key=lambda\
           \ row: row['ingest_revision'])\n        if recent[-1].get('direction') ==\
@@ -1024,43 +1019,39 @@ workflow:
           \ if isinstance(peer_quote, dict) else peer_quote\n    result['current_member_lots']\
           \ = [lot for lot in context.get('group_summary', {}).get('whole_lots', [])\n\
           \                                     if lot.get('member_id') == context.get('member_id')]\n\
-          \    if not production_reply:\n        result['evidence_index'] = [_evidence_index(context,\
-          \ context.get('context', []), context.get('our_quote'))]\n\n\ndef _project_message_collections(result,\
-          \ context, message, with_quote, *, production_reply):\n    if 'messages'\
-          \ in context:\n        result['messages'] = [message(row) for row in context['messages']]\n\
-          \    if 'correction_context' in context:\n        result['correction_context']\
-          \ = [message(row) for row in context['correction_context']]\n    if 'context'\
-          \ in context:\n        result['context'] = [message(row) for row in context['context']]\n\
+          \n\ndef _project_message_collections(result, context, message, with_quote,\
+          \ *, production_reply):\n    if 'messages' in context:\n        result['messages']\
+          \ = [message(row) for row in context['messages']]\n    if 'correction_context'\
+          \ in context:\n        result['correction_context'] = [message(row) for\
+          \ row in context['correction_context']]\n    if 'context' in context:\n\
+          \        result['context'] = [message(row) for row in context['context']]\n\
           \    if production_reply:\n        _scrub_production_reply(result, message)\n\
           \    else:\n        if isinstance(result.get('current_inbound_message'),\
           \ dict):\n            result['current_inbound_message'] = with_quote(result['current_inbound_message'])\n\
           \        for key in ('unresolved_messages', 'handoff_evidence'):\n     \
           \       if isinstance(result.get(key), list):\n                result[key]\
           \ = [with_quote(row) if isinstance(row, dict) else row for row in result[key]]\n\
-          \    if isinstance(result.get('history_results'), list):\n        result['history_results']\
-          \ = [{**history, 'messages': [with_quote(row) if isinstance(row, dict) else\
-          \ row for row in history['messages']]}\n                               \
-          \      if isinstance(history, dict) and isinstance(history.get('messages'),\
-          \ list) else history\n                                     for history in\
-          \ result['history_results']]\n    if 'members' in context:\n        result['members']\
-          \ = []\n        for member in context['members']:\n            copy = {key:\
-          \ value for key, value in member.items() if key not in ('group_id', 'thread_id',\
-          \ 'version', 'control_version')}\n            copy['context'] = [message(row)\
-          \ for row in member.get('context', [])]\n            result['members'].append(copy)\n\
+          \    if 'members' in context:\n        result['members'] = []\n        for\
+          \ member in context['members']:\n            copy = {key: value for key,\
+          \ value in member.items() if key not in ('group_id', 'thread_id', 'version',\
+          \ 'control_version')}\n            copy['context'] = [message(row) for row\
+          \ in member.get('context', [])]\n            result['members'].append(copy)\n\
           \n\ndef _apply_output_contract_feedback(result, feedback):\n    validate_output_contract_feedback(feedback)\n\
           \    previous = feedback['previous_output']\n    # Hide rejected prose only\
           \ in this model view. Code and audit still\n    # receive the full original\
           \ feedback/context for every rejection.\n    model_plan = dict(previous['reply_plan']);\
           \ model_plan.pop('text')\n    result['validation_feedback'] = {**feedback,\
           \ 'previous_output': {\n        **previous, 'reply_plan': model_plan}}\n\
-          \n\ndef compact_context(context):\n    \"\"\"Project model metadata; retain\
-          \ all business text, context rows and facts.\"\"\"\n    feedback = context.get('validation_feedback')\n\
-          \    ordinary_analysis_recovery = (context.get('stage') == 'analysis' and\
-          \ isinstance(feedback, dict)\n                                  and feedback.get('mode')\
-          \ == 'OUTPUT_CONTRACT')\n    if ordinary_analysis_recovery:\n        validate_analysis_association_feedback(feedback)\n\
+          \n\ndef require_current_context(context):\n    if context.get('context_policy_revision','latest_quote_confirmation_v1')!='latest_quote_confirmation_v1'\
+          \ or 'history_results' in context:\n        raise ValueError('Unsupported\
+          \ context policy')\n\n\ndef compact_context(context):\n    \"\"\"Project\
+          \ the current model context and its source-bound facts.\"\"\"\n    require_current_context(context)\n\
+          \    feedback = context.get('validation_feedback')\n    ordinary_analysis_recovery\
+          \ = (context.get('stage') == 'analysis' and isinstance(feedback, dict)\n\
+          \                                  and feedback.get('mode') == 'OUTPUT_CONTRACT')\n\
+          \    if ordinary_analysis_recovery:\n        validate_analysis_association_feedback(feedback)\n\
           \    text_only = isinstance(feedback, dict) and feedback.get('mode') ==\
-          \ 'TEXT_ONLY'\n    production_reply = (context.get('stage') == 'reply'\n\
-          \                        and context.get('context_policy_revision') == 'latest_quote_confirmation_v1')\n\
+          \ 'TEXT_ONLY'\n    production_reply = context.get('stage') == 'reply'\n\
           \    # A quoted original is context only. The raw seven-key object (native\
           \ IDs,\n    # sender, full source) never reaches the model view; evidence\
           \ stays text-only.\n    quoted_ids = _quoted_ids(context)\n    message =\
@@ -1072,26 +1063,25 @@ workflow:
           \ and authoritative comparison.\n    result = {}\n    _seed_reply_requirements(result,\
           \ context, text_only=text_only)\n    if context.get('stage') == 'analysis'\
           \ and 'messages' in context:\n        result['messages'] = context['messages']\n\
-          \    for key in ('tool_results', 'history_results', 'analysis_tool_results',\
-          \ 'analysis_tool_source'):\n        if key in context:\n            result[key]\
-          \ = context[key]\n    if context.get('stage') == 'reply':\n        _seed_reply_current(result,\
-          \ context, production_reply=production_reply)\n    elif 'members' in context:\n\
-          \        common = context.get('messages', []) + context.get('correction_context',\
-          \ [])\n        result['evidence_index'] = [_evidence_index(member, common\
-          \ + member.get('context', []), member.get('our_quote_json'))\n         \
-          \                           for member in context['members']]\n    result.update({key:\
-          \ value for key, value in context.items() if key != 'basis'})\n    if (context.get('stage')\
-          \ == 'reply' and isinstance(feedback, dict)\n            and feedback.get('mode')\
-          \ == 'OUTPUT_CONTRACT'):\n        _apply_output_contract_feedback(result,\
-          \ feedback)\n    _project_message_collections(result, context, message,\
-          \ with_quote, production_reply=production_reply)\n    if context.get('stage')\
-          \ == 'analysis' and (not context.get('validation_feedback') or ordinary_analysis_recovery):\n\
-          \        _project_analysis_candidates(result, context, ordinary_analysis_recovery=ordinary_analysis_recovery)\n\
-          \    _seed_reply_requirements(result, context, text_only=text_only)\n  \
-          \  if context.get('stage') == 'analysis' and ('validation_feedback' not\
-          \ in context or ordinary_analysis_recovery):\n        result = analysis_reference_metadata(result,\
-          \ context, encode=True, kind='view')\n    return result\n\n_SYSTEMS = {'reply':\
-          \ {'ordinary': '你负责B谈价与自然聊天。A已提交事实，BUY看本券本对手ofr，SELL看bid；不从聊天重算A事实或借其他对手作本人报价。先覆盖当前入向明确提出的资料、计算或其他问题；所需公开事实尚未查询时，先按原工具中间协议取得真实结果。合法报价不能替代资料或计算回答，用户给出的bond_id/issuer_id只是检索key，不代表已经查询得到资料，也不能只复述ID或跟价就算回答完成。在覆盖当前明确诉求的前提下，再结合走势、语气、双方真实已报价和让步，选择维持、主动靠拢、澄清或等待。对方明显让步时认真权衡我方响应，不机械每轮一格；reference_step_bp只是起始参考，可以超过，不是最大让幅，也不按固定比例跟价。min_yield_pct/max_yield_pct中非空端点是硬边界，绝不突破；另一端为空不是缺数据，不自造第二边界。不得泄露内部边界/参考步幅，不自动承诺成交、锁量或拆量；当前只是收集和商谈报价，不问“成交吗”，是否接受也只能明确问报价而非交易执行。\\\
+          \    for key in ('tool_results', 'analysis_tool_results', 'analysis_tool_source'):\n\
+          \        if key in context:\n            result[key] = context[key]\n  \
+          \  if context.get('stage') == 'reply':\n        _seed_reply_current(result,\
+          \ context)\n    elif 'members' in context:\n        common = context.get('messages',\
+          \ []) + context.get('correction_context', [])\n        result['evidence_index']\
+          \ = [_evidence_index(member, common + member.get('context', []), member.get('our_quote_json'))\n\
+          \                                    for member in context['members']]\n\
+          \    result.update({key: value for key, value in context.items() if key\
+          \ != 'basis'})\n    if (context.get('stage') == 'reply' and isinstance(feedback,\
+          \ dict)\n            and feedback.get('mode') == 'OUTPUT_CONTRACT'):\n \
+          \       _apply_output_contract_feedback(result, feedback)\n    _project_message_collections(result,\
+          \ context, message, with_quote, production_reply=production_reply)\n   \
+          \ if context.get('stage') == 'analysis' and (not context.get('validation_feedback')\
+          \ or ordinary_analysis_recovery):\n        _project_analysis_candidates(result,\
+          \ context, ordinary_analysis_recovery=ordinary_analysis_recovery)\n    _seed_reply_requirements(result,\
+          \ context, text_only=text_only)\n    if context.get('stage') == 'analysis'\
+          \ and ('validation_feedback' not in context or ordinary_analysis_recovery):\n\
+          \        result = analysis_reference_metadata(result, context, encode=True,\
+          \ kind='view')\n    return result\n\n_SYSTEMS = {'reply': {'ordinary': '你负责B谈价与自然聊天。A已提交事实，BUY看本券本对手ofr，SELL看bid；不从聊天重算A事实或借其他对手作本人报价。先覆盖当前入向明确提出的资料、计算或其他问题；所需公开事实尚未查询时，先按原工具中间协议取得真实结果。合法报价不能替代资料或计算回答，用户给出的bond_id/issuer_id只是检索key，不代表已经查询得到资料，也不能只复述ID或跟价就算回答完成。在覆盖当前明确诉求的前提下，再结合走势、语气、双方真实已报价和让步，选择维持、主动靠拢、澄清或等待。对方明显让步时认真权衡我方响应，不机械每轮一格；reference_step_bp只是起始参考，可以超过，不是最大让幅，也不按固定比例跟价。min_yield_pct/max_yield_pct中非空端点是硬边界，绝不突破；另一端为空不是缺数据，不自造第二边界。不得泄露内部边界/参考步幅，不自动承诺成交、锁量或拆量；当前只是收集和商谈报价，不问“成交吗”，是否接受也只能明确问报价而非交易执行。\\\
           n普通发送只给reply_plan，trader_view={}。模型亲自组织自然简短的text，结合本轮说话，不每轮复制同一问句，不为换句子而改价；价格不变且没有新内容时可以WAIT。合理重复确认价格允许，但不能无视对手问题只复读报价。\\\
           n收益率方向必须理解正确：我方BUY时收益率越高越有利，降低收益率是我方让步；我方SELL时收益率越低越有利，提高收益率是我方让步。结合上一真实已发价、对方本轮实际改善幅度和剩余差距权衡靠拢，不能越过对方当前报价值而无条件多让。没有新增价量/结算条件时，不主动提出比对方当前实报还对我方更差的价格；这是谈判指导，不新增硬边界，不套固定跟随比例。\\\
           n方向核对例（只解释收益率，不是本轮事实或固定选价表）：BUY我方先前1.60收，对方从1.45出改为1.50出，是对方往我方靠拢；我方回应可权衡1.55、1.53或接受其1.50等，不应在没有额外条件时反而报1.45或1.40收，那比对方现报更差，白白多让。SELL镜像：我方先前1.50出，对方从1.65收改为1.60收，我方可权衡1.55、1.57或其1.60等，不无条件报成1.65出。数值只作方向演示，实际具体让幅由你按对方让步、走势和语气判断，不照抄、不固定取中点、不强制每次动价。\\\
@@ -1319,11 +1309,11 @@ workflow:
           \            +_SYSTEMS[stage]['_protocol_notes']+_prompt_repair_pin(code,previous))\n\
           \n\ndef _prompt_analysis_first(context, stage):\n    \"\"\"First analysis\
           \ pass: route by trusted program facts, never by model output.\"\"\"\n \
-          \   gaps=window_reference_gaps(context) if context.get('context_policy_revision')=='latest_quote_confirmation_v1'\
-          \ else {}\n    if gaps:\n        members={m['member_id']:m for m in context.get('members',[])}\n\
-          \        if set(gaps)==set(members) and all(m.get('our_side') in ('BUY','SELL')\
-          \ for m in members.values()):\n            confirmation={'schema_version':'2.2','scopes':{\n\
-          \                m['message_id']:[mid for mid,gap in gaps.items() if m['message_id']\
+          \   gaps=window_reference_gaps(context)\n    if gaps:\n        members={m['member_id']:m\
+          \ for m in context.get('members',[])}\n        if set(gaps)==set(members)\
+          \ and all(m.get('our_side') in ('BUY','SELL') for m in members.values()):\n\
+          \            confirmation={'schema_version':'2.2','scopes':{\n         \
+          \       m['message_id']:[mid for mid,gap in gaps.items() if m['message_id']\
           \ in gap['source_ids']]\n                for m in context.get('messages',[])},'unresolved':{},'observations':[],\n\
           \                'confirmation_requests':[{'member_id':mid,\n          \
           \          'side':'ofr' if members[mid]['our_side']=='BUY' else 'bid',\n\
@@ -2449,12 +2439,11 @@ workflow:
           \ fact.\"\"\"\n    members=context.get('members',[]);member_ids=[row['member_id']\
           \ for row in members]\n    if len(set(member_ids))!=len(member_ids):raise\
           \ ValueError('Duplicate canonical member identity')\n    rows=list(context.get('messages',[]))+list(context.get('correction_context',[]))\n\
-          \    for member in members:rows.extend(member.get('context',[]))\n    for\
-          \ history in context.get('history_results',[]):rows.extend(history.get('messages',[]))\n\
-          \    records={};message_ids=[]\n    def add(identity):\n        if isinstance(identity,str)\
-          \ and identity and identity not in message_ids:message_ids.append(identity)\n\
-          \    for row in rows:\n        identity=row['message_id'];add(identity)\n\
-          \        if identity in records:\n            for field in ('text','direction','ingest_revision','kind','target_id','trade_day'):\n\
+          \    for member in members:rows.extend(member.get('context',[]))\n    records={};message_ids=[]\n\
+          \    def add(identity):\n        if isinstance(identity,str) and identity\
+          \ and identity not in message_ids:message_ids.append(identity)\n    for\
+          \ row in rows:\n        identity=row['message_id'];add(identity)\n     \
+          \   if identity in records:\n            for field in ('text','direction','ingest_revision','kind','target_id','trade_day'):\n\
           \                if field in row and field in records[identity] and row[field]!=records[identity][field]:\n\
           \                    raise ValueError('Conflicting canonical message metadata')\n\
           \        else:records[identity]=row\n        add(row.get('target_id'))\n\
@@ -2522,10 +2511,9 @@ workflow:
           \        for row in result.get('slot_candidates',[]):\n            refs(row,'message_id','m');lists(row,'explicit_bond_members','p')\n\
           \        if 'known_outbound_scopes' in result:result['known_outbound_scopes']=associations(result['known_outbound_scopes'],'m','p')\n\
           \        if 'reference_gaps' in result:result['reference_gaps']=reference_gaps(result['reference_gaps'])\n\
-          \        for row in result.get('history_results',[]):\n            refs(row,'member_id','p');lists(row,'message_ids','m')\n\
-          \            for msg in row.get('messages',[]):message(msg)\n        return\
-          \ result\n    for key in ('scopes','unresolved'):\n        if key in result:result[key]=associations(result[key],'m','p')\n\
-          \    for row in result.get('observations',[]):\n        refs(row,'member_id','p');lists(row,'source_ids','m');evidence(row,'evidence')\n\
+          \        return result\n    for key in ('scopes','unresolved'):\n      \
+          \  if key in result:result[key]=associations(result[key],'m','p')\n    for\
+          \ row in result.get('observations',[]):\n        refs(row,'member_id','p');lists(row,'source_ids','m');evidence(row,'evidence')\n\
           \        for segment in row.get('segments',[]):refs(segment,'message_id','m')\n\
           \        for field in row.get('fields',[]):lists(field,'evidence','m')\n\
           \    for row in result.get('confirmation_requests',[]):\n        refs(row,'member_id','p');lists(row,'source_ids','m')\n\
@@ -2536,8 +2524,6 @@ workflow:
           \ + list(context.get('correction_context', []))\n        for member in context.get('members',\
           \ []):\n            stage_rows.extend(member.get('context', []))\n    else:\n\
           \        stage_rows = list(context.get('context', [])) + list(context.get('unresolved_messages',\
-          \ []))\n    for history in context.get('history_results', []):\n       \
-          \ if isinstance(history, dict):\n            stage_rows.extend(history.get('messages',\
           \ []))\n    quoted_ids = {}\n    for row in stage_rows:\n        if (isinstance(row,\
           \ dict) and row.get('kind') == 'message' and isinstance(row.get('native_id'),\
           \ str)\n                and isinstance(row.get('message_id'), str)):\n \
@@ -2578,9 +2564,8 @@ workflow:
           \ if ref not in loaded],\n            'our_quote_message_id': our_id, 'our_quote_loaded':\
           \ our_id in loaded}\n\n\n\ndef _project_analysis_candidates(result, context,\
           \ *, ordinary_analysis_recovery):\n    if context.get('validation_feedback')\
-          \ and not ordinary_analysis_recovery:\n        return\n    if context.get('context_policy_revision')\
-          \ == 'latest_quote_confirmation_v1':\n        result['reference_gaps'] =\
-          \ window_reference_gaps(context)\n    messages = context.get('messages',\
+          \ and not ordinary_analysis_recovery:\n        return\n    result['reference_gaps']\
+          \ = window_reference_gaps(context)\n    messages = context.get('messages',\
           \ [])\n    current_ids = {row['message_id'] for row in messages}\n    inbound_ids\
           \ = {row['message_id'] for row in messages if row.get('direction') == 'in'}\n\
           \    numeric_roles = {'YIELD', 'YIELD_SUFFIX', 'CHINABOND_BP', 'NET_PRICE',\
@@ -2613,20 +2598,18 @@ workflow:
           \ text_only):\n    if context.get('stage') == 'reply' and not text_only:\n\
           \        result['reply_requirements'] = reply_requirements(context)\n  \
           \      result['public_information_candidates'] = public_information(context)\n\
-          \n\ndef _seed_reply_current(result, context, *, production_reply):\n   \
-          \ recent = context.get('context', []) + context.get('unresolved_messages',\
-          \ [])\n    current = None\n    if recent and all(type(row.get('ingest_revision'))\
-          \ is int for row in recent):\n        recent = sorted(recent, key=lambda\
-          \ row: row['ingest_revision'])\n        if recent[-1].get('direction') ==\
-          \ 'in' and not recent[-1].get('historical'):\n            current = dict(recent[-1])\n\
-          \    result['current_inbound_message'] = current\n    peer_side = {'BUY':\
-          \ 'ofr', 'SELL': 'bid'}.get(context.get('our_side'))\n    peer_quote = context.get('quotes',\
-          \ {}).get(peer_side)\n    result['current_counterparty_quote'] = dict(peer_quote)\
-          \ if isinstance(peer_quote, dict) else peer_quote\n    result['current_member_lots']\
-          \ = [lot for lot in context.get('group_summary', {}).get('whole_lots', [])\n\
-          \                                     if lot.get('member_id') == context.get('member_id')]\n\
-          \    if not production_reply:\n        result['evidence_index'] = [_evidence_index(context,\
-          \ context.get('context', []), context.get('our_quote'))]\n\n\ndef _project_message_collections(result,\
+          \n\ndef _seed_reply_current(result, context):\n    recent = context.get('context',\
+          \ []) + context.get('unresolved_messages', [])\n    current = None\n   \
+          \ if recent and all(type(row.get('ingest_revision')) is int for row in recent):\n\
+          \        recent = sorted(recent, key=lambda row: row['ingest_revision'])\n\
+          \        if recent[-1].get('direction') == 'in' and not recent[-1].get('historical'):\n\
+          \            current = dict(recent[-1])\n    result['current_inbound_message']\
+          \ = current\n    peer_side = {'BUY': 'ofr', 'SELL': 'bid'}.get(context.get('our_side'))\n\
+          \    peer_quote = context.get('quotes', {}).get(peer_side)\n    result['current_counterparty_quote']\
+          \ = dict(peer_quote) if isinstance(peer_quote, dict) else peer_quote\n \
+          \   result['current_member_lots'] = [lot for lot in context.get('group_summary',\
+          \ {}).get('whole_lots', [])\n                                     if lot.get('member_id')\
+          \ == context.get('member_id')]\n\n\ndef _project_message_collections(result,\
           \ context, message, with_quote, *, production_reply):\n    if 'messages'\
           \ in context:\n        result['messages'] = [message(row) for row in context['messages']]\n\
           \    if 'correction_context' in context:\n        result['correction_context']\
@@ -2638,30 +2621,27 @@ workflow:
           \        for key in ('unresolved_messages', 'handoff_evidence'):\n     \
           \       if isinstance(result.get(key), list):\n                result[key]\
           \ = [with_quote(row) if isinstance(row, dict) else row for row in result[key]]\n\
-          \    if isinstance(result.get('history_results'), list):\n        result['history_results']\
-          \ = [{**history, 'messages': [with_quote(row) if isinstance(row, dict) else\
-          \ row for row in history['messages']]}\n                               \
-          \      if isinstance(history, dict) and isinstance(history.get('messages'),\
-          \ list) else history\n                                     for history in\
-          \ result['history_results']]\n    if 'members' in context:\n        result['members']\
-          \ = []\n        for member in context['members']:\n            copy = {key:\
-          \ value for key, value in member.items() if key not in ('group_id', 'thread_id',\
-          \ 'version', 'control_version')}\n            copy['context'] = [message(row)\
-          \ for row in member.get('context', [])]\n            result['members'].append(copy)\n\
+          \    if 'members' in context:\n        result['members'] = []\n        for\
+          \ member in context['members']:\n            copy = {key: value for key,\
+          \ value in member.items() if key not in ('group_id', 'thread_id', 'version',\
+          \ 'control_version')}\n            copy['context'] = [message(row) for row\
+          \ in member.get('context', [])]\n            result['members'].append(copy)\n\
           \n\ndef _apply_output_contract_feedback(result, feedback):\n    validate_output_contract_feedback(feedback)\n\
           \    previous = feedback['previous_output']\n    # Hide rejected prose only\
           \ in this model view. Code and audit still\n    # receive the full original\
           \ feedback/context for every rejection.\n    model_plan = dict(previous['reply_plan']);\
           \ model_plan.pop('text')\n    result['validation_feedback'] = {**feedback,\
           \ 'previous_output': {\n        **previous, 'reply_plan': model_plan}}\n\
-          \n\ndef compact_context(context):\n    \"\"\"Project model metadata; retain\
-          \ all business text, context rows and facts.\"\"\"\n    feedback = context.get('validation_feedback')\n\
-          \    ordinary_analysis_recovery = (context.get('stage') == 'analysis' and\
-          \ isinstance(feedback, dict)\n                                  and feedback.get('mode')\
-          \ == 'OUTPUT_CONTRACT')\n    if ordinary_analysis_recovery:\n        validate_analysis_association_feedback(feedback)\n\
+          \n\ndef require_current_context(context):\n    if context.get('context_policy_revision','latest_quote_confirmation_v1')!='latest_quote_confirmation_v1'\
+          \ or 'history_results' in context:\n        raise ValueError('Unsupported\
+          \ context policy')\n\n\ndef compact_context(context):\n    \"\"\"Project\
+          \ the current model context and its source-bound facts.\"\"\"\n    require_current_context(context)\n\
+          \    feedback = context.get('validation_feedback')\n    ordinary_analysis_recovery\
+          \ = (context.get('stage') == 'analysis' and isinstance(feedback, dict)\n\
+          \                                  and feedback.get('mode') == 'OUTPUT_CONTRACT')\n\
+          \    if ordinary_analysis_recovery:\n        validate_analysis_association_feedback(feedback)\n\
           \    text_only = isinstance(feedback, dict) and feedback.get('mode') ==\
-          \ 'TEXT_ONLY'\n    production_reply = (context.get('stage') == 'reply'\n\
-          \                        and context.get('context_policy_revision') == 'latest_quote_confirmation_v1')\n\
+          \ 'TEXT_ONLY'\n    production_reply = context.get('stage') == 'reply'\n\
           \    # A quoted original is context only. The raw seven-key object (native\
           \ IDs,\n    # sender, full source) never reaches the model view; evidence\
           \ stays text-only.\n    quoted_ids = _quoted_ids(context)\n    message =\
@@ -2673,65 +2653,37 @@ workflow:
           \ and authoritative comparison.\n    result = {}\n    _seed_reply_requirements(result,\
           \ context, text_only=text_only)\n    if context.get('stage') == 'analysis'\
           \ and 'messages' in context:\n        result['messages'] = context['messages']\n\
-          \    for key in ('tool_results', 'history_results', 'analysis_tool_results',\
-          \ 'analysis_tool_source'):\n        if key in context:\n            result[key]\
-          \ = context[key]\n    if context.get('stage') == 'reply':\n        _seed_reply_current(result,\
-          \ context, production_reply=production_reply)\n    elif 'members' in context:\n\
-          \        common = context.get('messages', []) + context.get('correction_context',\
-          \ [])\n        result['evidence_index'] = [_evidence_index(member, common\
-          \ + member.get('context', []), member.get('our_quote_json'))\n         \
-          \                           for member in context['members']]\n    result.update({key:\
-          \ value for key, value in context.items() if key != 'basis'})\n    if (context.get('stage')\
-          \ == 'reply' and isinstance(feedback, dict)\n            and feedback.get('mode')\
-          \ == 'OUTPUT_CONTRACT'):\n        _apply_output_contract_feedback(result,\
-          \ feedback)\n    _project_message_collections(result, context, message,\
-          \ with_quote, production_reply=production_reply)\n    if context.get('stage')\
-          \ == 'analysis' and (not context.get('validation_feedback') or ordinary_analysis_recovery):\n\
-          \        _project_analysis_candidates(result, context, ordinary_analysis_recovery=ordinary_analysis_recovery)\n\
-          \    _seed_reply_requirements(result, context, text_only=text_only)\n  \
-          \  if context.get('stage') == 'analysis' and ('validation_feedback' not\
-          \ in context or ordinary_analysis_recovery):\n        result = analysis_reference_metadata(result,\
-          \ context, encode=True, kind='view')\n    return result\n\n\ndef _validate_request_budget(result,\
-          \ context, stage):\n    history = result.get('history_requests', [])\n \
-          \   previous_history = context.get('history_results', [])\n    previous_tools\
-          \ = context.get('tool_results', [])\n    if not isinstance(history, list)\
-          \ or len(history) > 6:\n        raise ValueError('Invalid bounded history\
-          \ requests')\n    if not isinstance(previous_history, list) or not isinstance(previous_tools,\
-          \ list):\n        raise ValueError('Invalid completed request context')\n\
-          \    requests = result.get('tool_requests', [])\n    if not isinstance(requests,\
-          \ list) or len(requests) > 6:\n        raise ValueError('Invalid bounded\
-          \ tool requests')\n    for request in requests:\n        if not isinstance(request,\
-          \ dict) or set(request) != {'name', 'arguments'}:\n            raise ValueError('Invalid\
-          \ tool request')\n        if request['name'] not in ('bond_info', 'similar_bonds',\
-          \ 'issuer_info', 'bond_calc') or not isinstance(request['arguments'], dict):\n\
-          \            raise ValueError('Only public bond tools are available')\n\
-          \    if history and requests:\n        raise ValueError('History and public\
-          \ tools require separate intermediate rounds')\n    if len(history) + len(requests)\
-          \ + len(previous_history) + len(previous_tools) > 6:\n        raise ValueError('Shared\
-          \ history/public-tool request budget exceeded')\n    completed = set()\n\
-          \    anchors = {}\n    for previous in previous_history:\n        mid, ids\
-          \ = previous['member_id'], previous['message_ids']\n        completed.add((mid,\
-          \ tuple(sorted(ids))))\n        anchors.setdefault(mid, set()).update(ids)\n\
-          \    if history:\n        members = ({m['member_id'] for m in context.get('members',\
-          \ [])}\n                   if stage == 'analysis' else {context.get('member_id')})\n\
-          \        for request in history:\n            if not isinstance(request,\
-          \ dict) or set(request) != {'member_id', 'message_ids'}:\n             \
-          \   raise ValueError('Invalid private history request fields')\n       \
-          \     mid, ids = request['member_id'], request['message_ids']\n        \
-          \    if not isinstance(mid, str) or not mid or mid not in members:\n   \
-          \             raise ValueError('History member is outside the current stage')\n\
-          \            if not isinstance(ids, list) or not 1 <= len(ids) <= 30:\n\
-          \                raise ValueError('History request needs one to thirty explicit\
-          \ anchor IDs')\n            if any(not isinstance(value, str) or not value.strip()\
-          \ or len(value) > 160 for value in ids):\n                raise ValueError('Invalid\
-          \ explicit history anchor ID')\n            if len(set(ids)) != len(ids):\n\
-          \                raise ValueError('History anchor IDs must be unique')\n\
-          \            signature = (mid, tuple(sorted(ids)))\n            if signature\
-          \ in completed:\n                raise ValueError('Repeated private history\
-          \ request')\n            completed.add(signature)\n            anchors.setdefault(mid,\
-          \ set()).update(ids)\n            if len(anchors[mid]) > 30:\n         \
-          \       raise ValueError('Per-member stage history budget exceeded')\n \
-          \   return requests, history\n\n\ndef _check_observation_fields(changes,\
+          \    for key in ('tool_results', 'analysis_tool_results', 'analysis_tool_source'):\n\
+          \        if key in context:\n            result[key] = context[key]\n  \
+          \  if context.get('stage') == 'reply':\n        _seed_reply_current(result,\
+          \ context)\n    elif 'members' in context:\n        common = context.get('messages',\
+          \ []) + context.get('correction_context', [])\n        result['evidence_index']\
+          \ = [_evidence_index(member, common + member.get('context', []), member.get('our_quote_json'))\n\
+          \                                    for member in context['members']]\n\
+          \    result.update({key: value for key, value in context.items() if key\
+          \ != 'basis'})\n    if (context.get('stage') == 'reply' and isinstance(feedback,\
+          \ dict)\n            and feedback.get('mode') == 'OUTPUT_CONTRACT'):\n \
+          \       _apply_output_contract_feedback(result, feedback)\n    _project_message_collections(result,\
+          \ context, message, with_quote, production_reply=production_reply)\n   \
+          \ if context.get('stage') == 'analysis' and (not context.get('validation_feedback')\
+          \ or ordinary_analysis_recovery):\n        _project_analysis_candidates(result,\
+          \ context, ordinary_analysis_recovery=ordinary_analysis_recovery)\n    _seed_reply_requirements(result,\
+          \ context, text_only=text_only)\n    if context.get('stage') == 'analysis'\
+          \ and ('validation_feedback' not in context or ordinary_analysis_recovery):\n\
+          \        result = analysis_reference_metadata(result, context, encode=True,\
+          \ kind='view')\n    return result\n\n\ndef _validate_request_budget(result,\
+          \ context):\n    if 'history_requests' in result:\n        raise ValueError('Private\
+          \ model history requests are not supported')\n    previous=context.get('tool_results',\
+          \ [])\n    requests=result.get('tool_requests', [])\n    if not isinstance(previous,list)\
+          \ or not isinstance(requests,list) or len(previous)+len(requests)>6:\n \
+          \       raise ValueError('Invalid public tool budget')\n    if requests\
+          \ and set(result)!={'schema_version','tool_requests'}:\n        raise ValueError('Tool\
+          \ requests cannot include final result fields')\n    for request in requests:\n\
+          \        if not isinstance(request,dict) or set(request)!={'name','arguments'}:\n\
+          \            raise ValueError('Invalid tool request')\n        if request['name']\
+          \ not in ('bond_info','similar_bonds','issuer_info','bond_calc') or not\
+          \ isinstance(request['arguments'],dict):\n            raise ValueError('Only\
+          \ public bond tools are available')\n    return requests\n\n\ndef _check_observation_fields(changes,\
           \ evidence, messages, known, fields):\n    if not isinstance(changes, dict)\
           \ or not changes or set(changes) - fields or not isinstance(evidence, dict)\
           \ or set(evidence) != set(changes):\n        raise ValueError('Every changed\
@@ -2835,26 +2787,24 @@ workflow:
           \ != '2.2':\n        raise ValueError('Expected V2.2 result')\n    if not\
           \ isinstance(context, dict) or context.get('schema_version') != '2.2' or\
           \ context.get('stage') != stage:\n        raise ValueError('Wrong stage\
-          \ context')\n    requests, history = _validate_request_budget(result, context,\
-          \ stage)\n    if requests or history:\n        return result\n    if stage\
-          \ == 'analysis':\n        return _validate_analysis_result(result, context,\
-          \ observation_batch=observation_batch)\n    if stage == 'reply':\n     \
-          \   return _validate_reply_result(result)\n    raise ValueError('Unknown\
+          \ context')\n    if _validate_request_budget(result, context):\n       \
+          \ return result\n    if stage == 'analysis':\n        return _validate_analysis_result(result,\
+          \ context, observation_batch=observation_batch)\n    if stage == 'reply':\n\
+          \        return _validate_reply_result(result)\n    raise ValueError('Unknown\
           \ stage')\n\n\n\ndef validate_result(result, context, stage):\n    if (stage\
           \ != 'analysis' or not isinstance(result, dict)\n            or result.get('tool_requests')\
-          \ or result.get('history_requests') or not isinstance(result.get('observations'),\
-          \ list)):\n        return _validate_result_strict(result, context, stage)\n\
-          \    return _validate_observation_batch(result, context, stage)\n\n\ndef\
-          \ _validate_observation_batch(result, context, stage, *, decode=None, error_details=None):\n\
-          \    # Validate the envelope once before isolating observation slots. Preserve\n\
-          \    # every index so Store.accepted/rejected refers to the model's actual\
-          \ item.\n    def observe_all(observations, check):\n        checked = []\n\
-          \        for index, observation in enumerate(observations):\n          \
-          \  try:\n                value = decode(observation) if decode is not None\
-          \ else observation\n                checked.append(check(value))\n     \
-          \       except (ValueError, TypeError, KeyError) as exc:\n             \
-          \   # Fixed reasons expose no raw peer text. Preserve the rejection;\n \
-          \               # never silently drop a bad item or claim an empty successful\
+          \ or not isinstance(result.get('observations'), list)):\n        return\
+          \ _validate_result_strict(result, context, stage)\n    return _validate_observation_batch(result,\
+          \ context, stage)\n\n\ndef _validate_observation_batch(result, context,\
+          \ stage, *, decode=None, error_details=None):\n    # Validate the envelope\
+          \ once before isolating observation slots. Preserve\n    # every index so\
+          \ Store.accepted/rejected refers to the model's actual item.\n    def observe_all(observations,\
+          \ check):\n        checked = []\n        for index, observation in enumerate(observations):\n\
+          \            try:\n                value = decode(observation) if decode\
+          \ is not None else observation\n                checked.append(check(value))\n\
+          \            except (ValueError, TypeError, KeyError) as exc:\n        \
+          \        # Fixed reasons expose no raw peer text. Preserve the rejection;\n\
+          \                # never silently drop a bad item or claim an empty successful\
           \ A.\n                reason = str(exc) if isinstance(exc, ValueError) else\
           \ 'Malformed observation structure'\n                rejection = {'validation_error':\
           \ reason}\n                if error_details is not None:\n             \
@@ -2973,61 +2923,7 @@ workflow:
           \ value\n    if (nontext(rebuilt)!=nontext(proposal)\n            or requested_volume_signature(rebuilt)!=requested_volume_signature(proposal)):\n\
           \        raise ValueError('Text patch changed frozen economic fields')\n\
           \    original['proposal']=rebuilt\n    return validate_result(original,\
-          \ context, 'reply')\n\n\nfrom functools import cache\n\n\ndef _price_expression(value):\n\
-          \    \"\"\"Map an explicit model-selected spelling; never infer from raw\
-          \ evidence.\"\"\"\n    if not isinstance(value, dict) or not {'basis', 'operation',\
-          \ 'bp'} & set(value):\n        return value\n    basis = value.get('basis')\n\
-          \    if basis == '中债估值':\n        if (set(value) != {'basis', 'operation',\
-          \ 'bp'} or value['operation'] not in ('加', '减')\n                or not\
-          \ isinstance(value['bp'], str) or not re.fullmatch(r'[0-9]+(?:\\.[0-9]+)?',\
-          \ value['bp'])):\n            raise ValueError('BP expression needs an explicit\
-          \ operation and unsigned decimal string')\n        return {'kind': 'YIELD',\
-          \ 'value': ('-' if value['operation'] == '减' else '') + value['bp'],\n \
-          \               'notation': 'CHINABOND_BP'}\n    kinds = {'收益率': 'YIELD',\
-          \ '净价': 'NET_PRICE', '全价': 'DIRTY_PRICE', '收益率尾数': 'YIELD',\n          \
-          \   'NET_PRICE': 'NET_PRICE', 'DIRTY_PRICE': 'DIRTY_PRICE'}\n    if not\
-          \ isinstance(basis, str) or basis not in kinds:\n        raise ValueError('Unknown\
-          \ explicit price basis')\n    allowed = {'basis', 'value'} | ({'settlement_date'}\
-          \ if kinds[basis] in ('NET_PRICE', 'DIRTY_PRICE') else set())\n    if (set(value)\
-          \ - allowed or not isinstance(value.get('value'), str) or not value['value'].strip()\n\
-          \            or ('settlement_date' in value and (not isinstance(value['settlement_date'],\
-          \ str) or not value['settlement_date'].strip()))):\n        raise ValueError('Price\
-          \ expression has mixed, missing or unsupported fields')\n    if basis ==\
-          \ '收益率尾数' and not re.fullmatch(r'[0-9]{2}', value['value']):\n        raise\
-          \ ValueError('Yield suffix expression must preserve two digits')\n    result\
-          \ = {'kind': kinds[basis], 'value': value['value'],\n              'notation':\
-          \ 'YIELD_SUFFIX' if basis == '收益率尾数' else 'ABSOLUTE'}\n    if 'settlement_date'\
-          \ in value:\n        result['settlement_date'] = value['settlement_date']\n\
-          \    return result\n\n\ndef _has_price_expression(result):\n    observations\
-          \ = result.get('observations')\n    if not isinstance(observations, list):\n\
-          \        return False\n    for observation in observations:\n        fields\
-          \ = observation.get('fields') if isinstance(observation, dict) else None\n\
-          \        if not isinstance(fields, list):\n            continue\n      \
-          \  for field in fields:\n            if (isinstance(field, dict) and field.get('field')\
-          \ == 'price' and isinstance(field.get('value'), dict)\n                \
-          \    and {'basis', 'operation', 'bp'} & set(field['value'])):\n        \
-          \        return True\n    return False\n\n\nclass WireFieldError(ValueError):\n\
-          \    def __init__(self, reason, path):\n        super().__init__(reason)\n\
-          \        self.path = path\n\n\ndef _paired_observation(observation):\n \
-          \   if not isinstance(observation, dict) or 'fields' not in observation:\n\
-          \        return observation\n    if 'changes' in observation or 'evidence'\
-          \ in observation:\n        raise ValueError('Paired fields cannot mix with\
-          \ canonical changes or evidence')\n    fields = observation['fields']\n\
-          \    if not isinstance(fields, list) or not 1 <= len(fields) <= 6:\n   \
-          \     raise ValueError('Expected a bounded nonempty paired field list')\n\
-          \    changes, evidence = {}, {}\n    for index, item in enumerate(fields):\n\
-          \        if not isinstance(item, dict) or set(item) != {'field', 'value',\
-          \ 'evidence'}:\n            raise ValueError('Each paired field requires\
-          \ its own value and evidence')\n        field = item['field']\n        if\
-          \ not isinstance(field, str) or field not in ('price', 'volume_wan', 'assertion',\
-          \ 'validity', 'finality', 'confirmed_day') or field in changes:\n      \
-          \      raise ValueError('Paired field name is unknown or repeated')\n  \
-          \      try:\n            changes[field] = _price_expression(item['value'])\
-          \ if field == 'price' else item['value']\n        except ValueError as exc:\n\
-          \            raise WireFieldError(str(exc), 'fields['+str(index)+'].value')\
-          \ from exc\n        evidence[field] = item['evidence']\n    return {**{key:\
-          \ value for key, value in observation.items() if key != 'fields'},\n   \
-          \         'changes': changes, 'evidence': evidence}\n\n\ndef _complete_known_outbound_scopes(result,\
+          \ context, 'reply')\n\n\nfrom functools import cache\n\n\ndef _complete_known_outbound_scopes(result,\
           \ context):\n    \"\"\"Fill only trusted native-send associations; missing\
           \ inbound stays an error.\"\"\"\n    known=context.get('known_outbound_scopes',{})\n\
           \    if not isinstance(known,dict):raise ValueError('Invalid application-owned\
@@ -3049,15 +2945,14 @@ workflow:
           \ feedback, output_correction):\n    confirmations = result.get('confirmation_requests',\
           \ [])\n    if not confirmations:\n        return None\n    if stage != 'analysis'\
           \ or ('validation_feedback' in context and not ordinary_analysis_recovery)\
-          \ or result.get('tool_requests') or result.get('history_requests'):\n  \
-          \      raise ValueError('Reference confirmation requires an ordinary final\
-          \ analysis')\n    if not isinstance(confirmations, list) or len(confirmations)\
-          \ > 100:\n        raise ValueError('Unbounded reference confirmations')\n\
-          \    _validate_result_strict({**result, 'observations': []}, context, stage)\n\
-          \    members = {m['member_id'] for m in context['members']}\n    messages\
-          \ = {m['message_id']: m for m in context['messages']}\n    pending = []\n\
-          \    for item in confirmations:\n        if isinstance(item, dict):\n  \
-          \          item = dict(item)\n            if not ordinary_analysis_recovery\
+          \ or result.get('tool_requests'):\n        raise ValueError('Reference confirmation\
+          \ requires an ordinary final analysis')\n    if not isinstance(confirmations,\
+          \ list) or len(confirmations) > 100:\n        raise ValueError('Unbounded\
+          \ reference confirmations')\n    _validate_result_strict({**result, 'observations':\
+          \ []}, context, stage)\n    members = {m['member_id'] for m in context['members']}\n\
+          \    messages = {m['message_id']: m for m in context['messages']}\n    pending\
+          \ = []\n    for item in confirmations:\n        if isinstance(item, dict):\n\
+          \            item = dict(item)\n            if not ordinary_analysis_recovery\
           \ and 'member_id' not in item and len(members) == 1:\n                item['member_id']\
           \ = next(iter(members))\n            inbound = [ref for ref, m in messages.items()\
           \ if m.get('direction') == 'in' and not m.get('historical')]\n         \
@@ -3105,26 +3000,27 @@ workflow:
           \    @cache\n    def candidates():\n        # Every slot in this result\
           \ refers to the same fixed stage context.\n        return slot_candidate_index(context)\n\
           \n    def decode(observation):\n        if not isinstance(observation, dict)\
-          \ or 'slots' not in observation:\n            return _paired_observation(observation)\n\
-          \        if ordinary_analysis_recovery and not {'member_id', 'source_ids'}\
-          \ <= set(observation):\n            raise ValueError('Association correction\
-          \ needs explicit member and source IDs')\n        return decode_slot_observation(observation,\
+          \ or 'slots' not in observation or 'meaning' not in observation:\n     \
+          \       raise ValueError('Analysis observation requires source-bound slots\
+          \ and meaning')\n        if ordinary_analysis_recovery and not {'member_id',\
+          \ 'source_ids'} <= set(observation):\n            raise ValueError('Association\
+          \ correction needs explicit member and source IDs')\n        return decode_slot_observation(observation,\
           \ context, candidate_index=candidates)\n\n    def error_details(index, observation,\
-          \ exc):\n        if not isinstance(observation, dict) or not (isinstance(exc,\
-          \ WireFieldError) or 'slots' in observation):\n            return {}\n \
-          \       mid = observation.get('member_id')\n        if 'member_id' not in\
-          \ observation and 'meaning' in observation and len(context.get('members',\
+          \ exc):\n        if not isinstance(observation, dict):\n            return\
+          \ {}\n        mid = observation.get('member_id')\n        if 'member_id'\
+          \ not in observation and 'meaning' in observation and len(context.get('members',\
           \ [])) == 1:\n            mid = context['members'][0]['member_id']\n   \
-          \     path = exc.path if isinstance(exc, WireFieldError) else 'slots'\n\
-          \        return {'member_id': mid, 'side': observation.get('side'), 'validation_path':\
-          \ f'observations[{index}].{path}'}\n\n    return _validate_observation_batch(result,\
+          \     path = 'slots'\n        return {'member_id': mid, 'side': observation.get('side'),\
+          \ 'validation_path': f'observations[{index}].{path}'}\n\n    return _validate_observation_batch(result,\
           \ context, stage, decode=decode, error_details=error_details)\n\n\ndef decode_stage_result(result,\
           \ context, stage):\n    \"\"\"Decode model representations, then retain\
           \ the original contract gates.\"\"\"\n    if not isinstance(result, dict)\
           \ or result.get('schema_version') != '2.2':\n        raise ValueError('Expected\
           \ V2.2 result')\n    if not isinstance(context, dict) or context.get('schema_version')\
           \ != '2.2' or context.get('stage') != stage:\n        raise ValueError('Wrong\
-          \ stage context')\n    feedback = context.get('validation_feedback')\n \
+          \ stage context')\n    require_current_context(context)\n    if 'history_requests'\
+          \ in result:\n        raise ValueError('Private model history requests are\
+          \ not supported')\n    feedback = context.get('validation_feedback')\n \
           \   output_correction = isinstance(feedback, dict) and feedback.get('mode')\
           \ == 'OUTPUT_CONTRACT'\n    ordinary_analysis_recovery = stage == 'analysis'\
           \ and output_correction\n    if output_correction:\n        if ordinary_analysis_recovery:\n\
@@ -3133,35 +3029,28 @@ workflow:
           \        else:\n            raise ValueError('Invalid output-contract correction\
           \ stage')\n    ordinary_reply = stage == 'reply' and ('validation_feedback'\
           \ not in context or output_correction)\n    if ordinary_analysis_recovery\
-          \ and not result.get('tool_requests') and not result.get('history_requests'):\n\
-          \        _validate_result_strict({**result, 'observations': []}, context,\
-          \ stage)\n        # Complete coverage is already required. Validate known\
-          \ native scopes\n        # without adopting the helper's filled/reordered\
-          \ copy as a repair.\n        _complete_known_outbound_scopes(result, context)\n\
-          \    if (stage == 'analysis' and 'validation_feedback' not in context\n\
-          \            and not result.get('tool_requests') and not result.get('history_requests')):\n\
-          \        result = _complete_known_outbound_scopes(result, context)\n   \
-          \ confirmed = _decode_confirmation_requests(\n        result, context, stage,\
-          \ ordinary_analysis_recovery=ordinary_analysis_recovery,\n        feedback=feedback,\
-          \ output_correction=output_correction)\n    if confirmed is not None:\n\
-          \        return confirmed\n    if 'evidence_repairs' in result:\n      \
-          \  return _decode_evidence_repairs(result, context, stage)\n    if 'text_repair'\
-          \ in result:\n        return _decode_text_repair(result, context, stage)\n\
-          \    if 'reply_plan' in result:\n        return _decode_reply_plan(\n  \
-          \          result, context, stage, ordinary_reply=ordinary_reply,\n    \
-          \        output_correction=output_correction, feedback=feedback)\n    if\
-          \ ordinary_reply and result.get('action') == 'SEND':\n        raise ValueError('Current\
-          \ reply flow requires a source-bound reply_plan')\n    if _has_price_expression(result)\
-          \ and (stage != 'analysis' or ('validation_feedback' in context and not\
-          \ ordinary_analysis_recovery)\n            or result.get('tool_requests')\
-          \ or result.get('history_requests')):\n        raise ValueError('Price expressions\
-          \ require an ordinary final analysis response')\n    # Full repair responses\
-          \ retain their old path, including backend frozen-\n    # field rejection.\
-          \ Never extract a benign patch from an overreaching reply.\n    if (context.get('validation_feedback')\
-          \ and not ordinary_analysis_recovery or stage != 'analysis' or result.get('tool_requests')\n\
-          \            or result.get('history_requests') or not isinstance(result.get('observations'),\
-          \ list)):\n        return validate_result(result, context, stage)\n    return\
-          \ _decode_observation_batch(\n        result, context, stage, ordinary_analysis_recovery=ordinary_analysis_recovery)\n\
+          \ and not result.get('tool_requests'):\n        _validate_result_strict({**result,\
+          \ 'observations': []}, context, stage)\n        # Complete coverage is already\
+          \ required. Validate known native scopes\n        # without adopting the\
+          \ helper's filled/reordered copy as a repair.\n        _complete_known_outbound_scopes(result,\
+          \ context)\n    if (stage == 'analysis' and 'validation_feedback' not in\
+          \ context\n            and not result.get('tool_requests')):\n        result\
+          \ = _complete_known_outbound_scopes(result, context)\n    confirmed = _decode_confirmation_requests(\n\
+          \        result, context, stage, ordinary_analysis_recovery=ordinary_analysis_recovery,\n\
+          \        feedback=feedback, output_correction=output_correction)\n    if\
+          \ confirmed is not None:\n        return confirmed\n    if 'evidence_repairs'\
+          \ in result:\n        return _decode_evidence_repairs(result, context, stage)\n\
+          \    if 'text_repair' in result:\n        return _decode_text_repair(result,\
+          \ context, stage)\n    if 'reply_plan' in result:\n        return _decode_reply_plan(\n\
+          \            result, context, stage, ordinary_reply=ordinary_reply,\n  \
+          \          output_correction=output_correction, feedback=feedback)\n   \
+          \ if ordinary_reply and result.get('action') == 'SEND':\n        raise ValueError('Current\
+          \ reply flow requires a source-bound reply_plan')\n    if feedback and not\
+          \ output_correction:\n        raise ValueError('Repair requires the requested\
+          \ bounded patch')\n    if stage != 'analysis' or result.get('tool_requests')\
+          \ or not isinstance(result.get('observations'), list):\n        return validate_result(result,\
+          \ context, stage)\n    return _decode_observation_batch(\n        result,\
+          \ context, stage, ordinary_analysis_recovery=ordinary_analysis_recovery)\n\
           \n\n\ndef decode_model_output(result,context,stage):\n    \"\"\"Carry authentic\
           \ bounded Code rejections to the matching stage client.\"\"\"\n    feedback=context.get('validation_feedback')\
           \ if isinstance(context,dict) else None\n    ordinary_analysis_recovery=(stage=='analysis'\

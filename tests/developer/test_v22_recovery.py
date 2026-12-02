@@ -19,7 +19,7 @@ def test_rejected_price_can_prompt_clarification_instead_of_stalling_forever(tmp
                 'kind':'CLARIFY','question':'NONE','text':'请再确认这只券的可做价格和数量。'})['proposal']}
     flows=Flows()
     app=create_app(submission_guard=lambda _owner: None, database_url='sqlite:///'+str(tmp_path/'recovery.db'),enable_background=False,
-        chatflows=flows,aggregation=Aggregation(0,0,1000,'synthetic-fixture'),auth_config=AuthConfig(clock=lambda:1792202400))
+        chatflows=flows,aggregation=Aggregation(0,0,1000,'synthetic-fixture'),auth_config=AuthConfig(clock=lambda:1792202400, state_dir=str(tmp_path / "state")))
     service=app.state.inquiry;store=app.state.repository;owner='synthetic-owner'
     store.bind_account(owner,'synthetic-account','synthetic-wb')
     preview=service.preview(owner,'preview',[{'code':'SYN-A','our_side':'BUY','volume_wan':'1000',

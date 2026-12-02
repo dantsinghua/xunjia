@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_production_flow import OWNER, Clock, FakeFlows, FakeNative, User, confirm, desk, draft, item, raw
+from tests.cutover.test_production_flow import OWNER, Clock, FakeFlows, FakeNative, User, confirm, desk, draft, item, raw
 from fastapi.testclient import TestClient
 from server.app import create_app
 from server.auth import AuthConfig
@@ -278,7 +278,7 @@ def test_model_snapshot_does_not_swallow_message_arriving_during_analysis(desk):
 def test_default_dispatches_confirmed_command_with_a_capable_transport(tmp_path):
     clock, flows, transport = Clock(), FakeFlows(), FakeNative()
     app = create_app(submission_guard=lambda _owner:None, database_url="sqlite:///" + str(tmp_path / "default-off.db"),
-        auth_config=AuthConfig(sso_secret="synthetic-sso", session_secret="synthetic-session-at-least-32-characters", clock=clock),
+        auth_config=AuthConfig(sso_secret="synthetic-sso", session_secret="synthetic-session-at-least-32-characters", clock=clock, state_dir=str(tmp_path / "state")),
         enable_background=False, chatflows=flows, transport=transport,
         aggregation=Aggregation(0, 0, 1000, "synthetic-fixture-only"))
     app.state.repository.bind_account(OWNER, "synthetic-account", "synthetic-wb")

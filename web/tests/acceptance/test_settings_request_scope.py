@@ -36,7 +36,7 @@ def test_qt_late_poll_after_save(settings, old_result):
     page, url = settings
     reads, held = [], []
     reload_latest = False
-    initial = dict(host="old.example", port=8010, revision="first", qt_account_ids=[], stats={})
+    initial = dict(host="old.example", port=8010, revision="first", qt_account_ids=[], stats={},can_manage=True)
     updated = dict(initial, host="new.example", revision="second")
     latest = dict(updated, host="latest.example", revision="third")
 

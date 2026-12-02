@@ -43,17 +43,33 @@ def freeze_report(store, job_id):
         db.execute('BEGIN IMMEDIATE')
         if _generation(db,job_id) != generation:
             return None
-        old = db.execute('SELECT value FROM setting WHERE key=?',('log_delivery:'+job_id,)).fetchone()
-        prior = json.loads(old[0]) if old else {}
-        delivery = {}
-        migrated = db.execute('SELECT 1 FROM upgrade_log_outbox WHERE job_id=? LIMIT 1',(job_id,)).fetchone()
-        if not migrated and 'generation' not in prior and prior.get('state') in ('uploaded','sending','unknown'):
-            delivery = {**prior, 'generation':generation}
-            if prior['state']=='uploaded' and prior.get('sha256')!=digest:
-                delivery.update(state='unknown',code='PREVIOUS_LOG_CONTENT_UNCONFIRMED')
+        delivery=_prior_attempt_without_receipt(db,job_id,table_exists=True)
         db.execute('INSERT OR IGNORE INTO upgrade_log_outbox VALUES(?,?,?,?,?)',
                    (job_id,generation,digest,raw,json.dumps(delivery)))
     return generation
+
+
+def _prior_attempt_without_receipt(db, job_id, *, table_exists):
+    if table_exists and db.execute('SELECT 1 FROM upgrade_log_outbox WHERE job_id=? LIMIT 1',(job_id,)).fetchone():
+        return {}
+    prior=db.execute("SELECT 1 FROM setting WHERE key=?",('log_delivery:'+job_id,)).fetchone()
+    if prior:
+        # Keep the existing evidence intact. Without a current receipt another upload is unsafe.
+        return {'state':'unknown','code':'PREVIOUS_LOG_CONTENT_UNCONFIRMED'}
+    return {}
+
+
+def report_status(store, job_id):
+    """The page and the sender observe the same generation in the outbox."""
+    with store.db() as db:
+        db.execute('BEGIN')
+        exists=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='upgrade_log_outbox'").fetchone())
+        if exists:
+            generation=_generation(db,job_id)
+            row=db.execute('SELECT delivery FROM upgrade_log_outbox WHERE job_id=? AND generation=?',
+                           (job_id,generation)).fetchone()
+            if row:return delivery_status(json.loads(row[0])) or {'state':'pending'}
+        return _prior_attempt_without_receipt(db,job_id,table_exists=exists) or {'state':'pending'}
 
 
 def delivery_status(record):
@@ -61,12 +77,9 @@ def delivery_status(record):
 
 
 def _save(db, job_id, generation, record):
-    from .upgrade_control import set_setting
     db.execute('UPDATE upgrade_log_outbox SET delivery=?,body=CASE WHEN ? THEN NULL ELSE body END '
                'WHERE job_id=? AND generation=?',
                (json.dumps(record),record['state']=='uploaded',job_id,generation))
-    if _generation(db,job_id)==generation:
-        set_setting(db,'log_delivery:'+job_id,delivery_status(record))
 
 
 def claim(store, job_id, generation, queue):

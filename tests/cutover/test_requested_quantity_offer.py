@@ -9,7 +9,7 @@ from server.negotiation.engine import Engine
 from server.negotiation.prices import InvalidFact
 from server.negotiation.reply_render import render_reply_plan
 from server.negotiation.slots import collect_candidates
-from test_reference_window_policy import OWNER, Desk
+from tests.cutover.test_reference_window_policy import OWNER, Desk
 from tests.negotiation_support import store_group
 
 

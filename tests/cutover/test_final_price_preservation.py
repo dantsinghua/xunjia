@@ -5,7 +5,7 @@ import pytest
 
 from server.negotiation.engine import Engine
 from server.negotiation.prices import InvalidFact
-from test_production_flow import OWNER, desk, draft, confirm, item, raw
+from tests.cutover.test_production_flow import OWNER, desk, draft, confirm, item, raw
 from test_acceptance_contract import observation, parser, current
 
 

@@ -25,7 +25,6 @@ class InstitutionTransport(FileGatewayTransport):
         self.store.codec = self.codec
         self.incoming_kinds = self.incoming_kinds | {"manifest"}
         self.outgoing_kinds = self.outgoing_kinds | {"manifest"}
-        self.background_errors = {}
         self.online_guard = None
         self.manifest_handler = None
         self.active_guard = None

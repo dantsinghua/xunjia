@@ -1,4 +1,5 @@
 """R6-120 A2: authenticated poison isolation and retry barriers, offline only."""
+from tests.tls_material import ready_collector
 import sqlite3
 
 import pytest
@@ -21,9 +22,9 @@ def sources(receiver):
 
 
 def restarted(receiver):
-    return InstitutionTransport(receiver.binding, receiver.inbound, receiver.outbound,
+    return ready_collector(InstitutionTransport(receiver.binding, receiver.inbound, receiver.outbound,
                                 receiver.store.path, role=receiver.role,
-                                institution_owner=receiver.institution_owner, clock=receiver.clock)
+                                institution_owner=receiver.institution_owner, clock=receiver.clock))
 
 
 @pytest.mark.parametrize("bad_at", [0, 1, 2])

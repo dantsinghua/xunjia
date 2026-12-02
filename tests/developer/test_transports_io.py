@@ -8,7 +8,7 @@ from tests.mq_fixtures import MQWire
 
 B=Binding('owner-a','account-a','wb-a',b's'*32,b'h'*32)
 def cmd(route='oss'):
-    return dict(command_id='cmd-1',owner_user_id=B.owner_user_id,account_uid=B.account_uid,workbench_id=B.workbench_id,peer_id='peer-a',content_hash='a'*64,control_version=1,expires_at=200,text='合成询价',transport=route)
+    return dict(account_epoch=0, source_watermark=0, business_version='2.2', kind='send_text', op='send_text', command_id='cmd-1',owner_user_id=B.owner_user_id,account_uid=B.account_uid,workbench_id=B.workbench_id,peer_id='peer-a',content_hash='a'*64,control_version=1,expires_at=200,text='合成询价',transport=route)
 def test_router_never_falls_back_or_accepts_unconfigured_route(tmp_path):
     class Fail:
         binding=B

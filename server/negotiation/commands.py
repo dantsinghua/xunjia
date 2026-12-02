@@ -364,7 +364,7 @@ class Commands:
             raise StaleDecision('Reply job lease is expired, replaced, or outside this request')
 
     def propose(self, owner, member_id, *, basis, request_id, proposal, validator, expires_at,
-                reply_job_id=None, reply_lease_token=None):
+                reply_job_id=None, reply_lease_token=None, on_result=None):
         """Transaction B. A server-supplied validator runs BEFORE the DB lock.
         A failure creates an inspectable decision record, not a rollback of
         transaction A. Tests may supply a synthetic validator; production must
@@ -392,7 +392,8 @@ class Commands:
             if previous:
                 if digest != previous["content_hash"] or encoded(basis) != previous["basis_json"]:
                     raise InvalidFact("Idempotent request changed its text or factual basis")
-                return {"state": previous["state"], "command_id": previous["command_id"], "replayed": True}
+                result={"state": previous["state"], "command_id": previous["command_id"], "replayed": True}
+                return on_result(tx,result) if on_result else result
             reason = self._scope_gate(tx, owner, member_id, basis, body) if body else None
             if error is None and reason:
                 error = {"reason": reason}
@@ -403,7 +404,8 @@ class Commands:
                       "command_id": command_id, "error": error}
             tx.execute("INSERT INTO xj2_decision(decision_id,member_id,basis_json,state,result_json,created_at,command_id) VALUES(?,?,?,?,?,?,?)",
                        (decision_id, member_id, encoded(basis), result["state"], encoded(result), self.store.clock(), command_id))
-            return result
+            # A model decision, command and its lease outcome commit or roll back together.
+            return on_result(tx,result) if on_result else result
     def _cancel_unsubmitted(self, tx, row, reason):
         tx.execute("UPDATE xj2_command SET state='CANCELLED',result_json=? WHERE command_id=? AND state='QUEUED'", (encoded({"reason": reason}), row["command_id"]))
         tx.execute("UPDATE xj2_peer SET pending_command_id=NULL WHERE pending_command_id=?", (row["command_id"],))
@@ -430,13 +432,22 @@ class Commands:
             # has stopped. Keep a barrier across workbenches for this physical
             # account/counterparty, including retired owners. Only a boolean
             # escapes this check; old owners retain exclusive evidence access.
-            busy = self._physical_busy(tx, thread, command_id)
+            busy = self._physical_busy(tx, thread, command_id, manual=row if body['kind']=='MANUAL' else None)
             if busy:
                 return None
             thread = self.store._thread(tx, owner, row["thread_id"])
-            dispatch_version=thread['dispatch_version']+1
+            binding=tx.execute('SELECT config_json FROM xj2_binding WHERE owner_id=?',(owner,)).fetchone()
+            prefs=json.loads(binding['config_json']) if binding else {}
+            peer=prefs.get('context_peers',{}).get(thread['peer_uid'],{})
+            floor=peer.get('min_control_version',1)
+            if type(floor) is not int or not 1<=floor<=2147483647:
+                raise InvalidFact('Invalid collector control version floor')
+            # A resumed seat can already have this conversation. Its stored
+            # sequence may predate the collector's authenticated cancellation floor.
+            dispatch_version=max(thread['dispatch_version']+1,floor)
             tx.execute('UPDATE xj2_thread SET dispatch_version=? WHERE thread_id=?',(dispatch_version,row['thread_id']))
-            result = {"dispatch_watermark": thread["ingest_revision"],"source_watermark":thread['source_watermark'],"dispatch_version":dispatch_version}
+            result = {"dispatch_watermark": thread["ingest_revision"],"source_watermark":thread['source_watermark'],
+                      "dispatch_version":dispatch_version,"dispatch_claimed_at":self.store.clock()}
             tx.execute("UPDATE xj2_command SET state='PENDING',result_json=? WHERE command_id=?", (encoded(result), command_id))
             return {**row, "state": "PENDING", "body": body, "basis": basis, **result,
                     "account_uid": thread["account_uid"], "peer_uid": thread["peer_uid"]}
@@ -448,14 +459,15 @@ class Commands:
                 return False
             thread=self.store._thread(tx,owner,row['thread_id'])
             if row['account_epoch']!=self.store.thread_epoch(tx,thread):return False
-            if self._physical_busy(tx, thread, command_id):return False
-            reason = self._scope_gate(tx, owner, row["member_id"], json.loads(row["basis_json"]), json.loads(row["body_json"]), command_id=command_id)
+            body=json.loads(row['body_json'])
+            if self._physical_busy(tx, thread, command_id, manual=row if body['kind']=='MANUAL' else None):return False
+            reason = self._scope_gate(tx, owner, row["member_id"], json.loads(row["basis_json"]), body, command_id=command_id)
             if reason or row["expires_at"] <= self.store.clock():
                 tx.execute("UPDATE xj2_command SET cancel_requested=1 WHERE command_id=?", (command_id,))
                 return False
             return True
 
-    def _physical_busy(self, tx, thread, command_id):
+    def _physical_busy(self, tx, thread, command_id, *, manual=None):
         lock = ' FOR UPDATE' if tx.mysql else ''
         # The unique physical binding serializes claims with account handover.
         # Locking reads also avoid an older MySQL repeatable-read snapshot.
@@ -463,8 +475,15 @@ class Commands:
                              (thread['account_uid'],)).fetchone()
         if (binding and binding['owner_id'] != thread['owner_id']
                 or not self.store.thread_is_current(tx, thread)):return True
-        return tx.execute("SELECT c.command_id FROM xj2_command c JOIN xj2_thread t ON t.thread_id=c.thread_id WHERE t.account_uid=? AND t.peer_uid=? AND c.state IN ('PENDING','UNKNOWN') AND c.command_id<>? LIMIT 1" + lock,
-                          (thread['account_uid'],thread['peer_uid'],command_id)).fetchone() is not None
+        sql=("SELECT c.command_id FROM xj2_command c JOIN xj2_thread t ON t.thread_id=c.thread_id "
+             "WHERE t.account_uid=? AND t.peer_uid=? AND c.state IN ('PENDING','UNKNOWN') AND c.command_id<>?")
+        args=[thread['account_uid'],thread['peer_uid'],command_id]
+        if binding and manual:
+            # A distinct, explicit manual request in this same conversation may
+            # proceed after an unknown outcome. PENDING still serializes execution.
+            sql+=" AND NOT (c.state='UNKNOWN' AND c.thread_id=? AND c.account_epoch=? AND c.request_id<>?)"
+            args.extend((manual['thread_id'],manual['account_epoch'],manual['request_id']))
+        return tx.execute(sql+' LIMIT 1'+lock,tuple(args)).fetchone() is not None
 
     def _record_native_send(self, tx, owner, row, native_id, occurred_at, *, historical=False):
         """Only an actual native receipt can become 'our last sent quote'."""

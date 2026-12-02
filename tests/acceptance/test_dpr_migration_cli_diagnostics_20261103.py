@@ -16,7 +16,7 @@ from server.upgrade_diagnostics import event,log_text,snapshot
 from tests.release.test_incremental_capsule import sample,seal,write,load
 
 ROOT=Path(__file__).resolve().parents[2]
-CONFLICT='QA_HISTORY_SQLITE_TARGET_CONFLICT'
+CONFLICT='QA_HISTORY_DATABASE_IDENTITY_MISMATCH'
 
 
 @pytest.fixture
@@ -47,14 +47,7 @@ def diagnostic_capsule(tmp_path):
     tid,_=history.claim('owner',sid,'request-one','SOURCE_PRIVATE_QUESTION')
     history.finish('owner',tid,{'answer':'SOURCE_PRIVATE_ANSWER'})
     target=prefix/'state/target.sqlite'
-    with sqlite3.connect(target) as db:
-        for name,columns in migration.SCHEMA.items():
-            db.execute('CREATE TABLE '+name+' ('+','.join('`'+key+'` '+('REAL' if kind=='double' else 'TEXT')+
-                (' PRIMARY KEY' if key==next(iter(columns)) else '') for key,(kind,length) in columns.items())+')')
-        with migration.sqlite_source(history.path) as source:
-            for name,row in migration.source_rows(source):
-                if name=='xj2_qa_turn':row['result']=json.dumps({'answer':'TARGET_PRIVATE_ANSWER'})
-                db.execute('INSERT INTO '+name+' ('+','.join('`'+key+'`' for key in row)+') VALUES ('+','.join('?' for _ in row)+')',tuple(row.values()))
+    target.write_bytes(b'synthetic target sentinel')
     store=UpgradeStore(prefix/'state/upgrade')
     with store.db() as db:
         db.execute('INSERT INTO job(id,state,owner,created_at,updated_at) VALUES(?,?,?,?,?)',(jid,'verifying','owner',1,1))
@@ -75,10 +68,7 @@ def test_self_contained_cli_preserves_only_genuine_controlled_migration_code(dia
     metadata=json.loads(lines[0])
     assert metadata['code']==lines[1]==expected
     assert metadata['phase']=='preflight' and metadata['error_type'] in ('ValueError','MigrationError')
-    if kind=='real-conflict':
-        origin=json.loads((prefix/'state/exception-origin.json').read_text())
-        assert origin['type']=='MigrationError' and origin['code']==CONFLICT
-        assert Path(origin['source_module']).is_relative_to(old.parent/('xunjia-update-'+('b'*16)))
+    assert source.is_file() and target.is_file()
     with pytest.raises(ValueError) as failure:apply_capsule(stage,old,prefix,apply=False)
     assert str(failure.value)==expected
     store.update(jid,'failed',code=expected);event(store,jid,'preflight',expected)
