@@ -432,7 +432,7 @@ class Commands:
             # has stopped. Keep a barrier across workbenches for this physical
             # account/counterparty, including retired owners. Only a boolean
             # escapes this check; old owners retain exclusive evidence access.
-            busy = self._physical_busy(tx, thread, command_id, manual=row if body['kind']=='MANUAL' else None)
+            busy = self._physical_busy(tx, thread, command_id, manual=row if body['kind'] in ('MANUAL','INITIAL') else None)
             if busy:
                 return None
             thread = self.store._thread(tx, owner, row["thread_id"])
@@ -460,7 +460,7 @@ class Commands:
             thread=self.store._thread(tx,owner,row['thread_id'])
             if row['account_epoch']!=self.store.thread_epoch(tx,thread):return False
             body=json.loads(row['body_json'])
-            if self._physical_busy(tx, thread, command_id, manual=row if body['kind']=='MANUAL' else None):return False
+            if self._physical_busy(tx, thread, command_id, manual=row if body['kind'] in ('MANUAL','INITIAL') else None):return False
             reason = self._scope_gate(tx, owner, row["member_id"], json.loads(row["basis_json"]), body, command_id=command_id)
             if reason or row["expires_at"] <= self.store.clock():
                 tx.execute("UPDATE xj2_command SET cancel_requested=1 WHERE command_id=?", (command_id,))
@@ -479,8 +479,8 @@ class Commands:
              "WHERE t.account_uid=? AND t.peer_uid=? AND c.state IN ('PENDING','UNKNOWN') AND c.command_id<>?")
         args=[thread['account_uid'],thread['peer_uid'],command_id]
         if binding and manual:
-            # A distinct, explicit manual request in this same conversation may
-            # proceed after an unknown outcome. PENDING still serializes execution.
+            # A distinct user-requested INITIAL or MANUAL in this conversation
+            # may follow UNKNOWN; the original is never retried. PENDING still serializes.
             sql+=" AND NOT (c.state='UNKNOWN' AND c.thread_id=? AND c.account_epoch=? AND c.request_id<>?)"
             args.extend((manual['thread_id'],manual['account_epoch'],manual['request_id']))
         return tx.execute(sql+' LIMIT 1'+lock,tuple(args)).fetchone() is not None

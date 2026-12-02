@@ -283,6 +283,31 @@ class Inquiry:
                 b=self.repo.require_binding(tx,owner)
                 self._require_route(b);self._require_fence(b,binding_fence)
                 return self._commit_batch(tx,owner,row,b,preview,expected_version,fresh)
+    def _retire_expired_initial_round(self, tx, owner, group_id):
+        """A fresh user request may replace a round proven never dispatched; keep its evidence."""
+        group = self.repo._group(tx, owner, group_id)
+        if group['state'] != 'OPEN' or group['archived'] or self.repo.group_is_retired(tx, owner, group_id):
+            return False
+        peers = tx.execute('SELECT member_id,thread_id,pending_command_id FROM xj2_peer WHERE group_id=?', (group_id,)).fetchall()
+        rows = tx.execute("""SELECT DISTINCT c.* FROM xj2_command c
+            LEFT JOIN xj2_command_member cm ON cm.command_id=c.command_id
+            LEFT JOIN xj2_peer p ON p.member_id=cm.member_id
+            WHERE c.group_id=? OR p.group_id=?""", (group_id, group_id)).fetchall()
+        covered = set()
+        if not peers or not rows or any(p['pending_command_id'] for p in peers):return False
+        for row in rows:
+            body, result = json.loads(row['body_json']), json.loads(row['result_json'])
+            if (row['state'] != 'CANCELLED' or body.get('kind') != 'INITIAL'
+                    or result != {'reason': 'EXPIRED_BEFORE_DISPATCH'}
+                    or row['native_id'] is not None or row['sent_at'] is not None):return False
+            covered.update(body.get('scope_members', [row['member_id']]))
+        if not {p['member_id'] for p in peers} <= covered:return False
+        for peer in peers:self.repo.require_current_thread(tx, owner, peer['thread_id'])
+        tx.execute("UPDATE xj2_group SET archived=1,send_allowed=0,version=version+1,control_version=control_version+1 WHERE group_id=?", (group_id,))
+        self.repo.audit(tx, owner, 'expired_initial_round_replaced', group_id,
+                        {'command_ids': [row['command_id'] for row in rows]})
+        return True
+
     def _commit_batch(self,tx,owner,row,b,preview,expected_version,fresh):
         batch_id=row['batch_id']
         epoch=self.repo.account_epoch(tx,owner,b['account_uid'],require_complete=True)
@@ -306,13 +331,13 @@ class Inquiry:
         for item in preview['items']:
             plan=item['plan']
             for peer in plan['peer_ids']:
-                clash=tx.execute("""SELECT g.group_id FROM xj2_group g
+                clashes=tx.execute("""SELECT g.group_id FROM xj2_group g
                     JOIN xj2_peer p ON p.group_id=g.group_id
                     JOIN xj2_thread t ON t.thread_id=p.thread_id
                     WHERE g.owner_id=? AND g.bond_code=? AND g.our_side=? AND g.archived=0 AND g.state='OPEN'
-                      AND t.account_uid=? AND t.peer_uid=? LIMIT 1""",
-                    (owner,plan['code'],plan['our_side'],b['account_uid'],peer)).fetchone()
-                if clash:
+                      AND t.account_uid=? AND t.peer_uid=?""",
+                    (owner,plan['code'],plan['our_side'],b['account_uid'],peer)).fetchall()
+                if any(not self._retire_expired_initial_round(tx,owner,c['group_id']) for c in clashes):
                     raise InvalidFact(f"{plan['code']} 已向同一对手以相同方向询价中；如需调整，请更新原询价，或先停止并归档原询价组")
         # One capacity check for the whole batch instead of one scan per new member.
         self.repo._ensure_peer_capacity(tx,owner,b['account_uid'],{peer for item in preview['items'] for peer in item['plan']['peer_ids']})
